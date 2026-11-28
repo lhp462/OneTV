@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Android%20TV%208.0%2B-3DDC84?style=flat-square)](#多芯片电视盒子兼容矩阵)
 [![Engine](https://img.shields.io/badge/Player-Media3%201.9%20%2B%20FFmpeg-2563EB?style=flat-square)](#核心架构与特性)
 [![Native](https://img.shields.io/badge/Native-Rust%20SIMD%20%2F%20RPU%20%2F%20FIR-F97316?style=flat-square)](#rust-原生加速引擎-rust_core)
-[![Release](https://img.shields.io/badge/Release-v2.2.4-F59E0B?style=flat-square)](https://github.com/lhp462/OneTV/releases)
+[![Release](https://img.shields.io/badge/Release-v2.3.0-F59E0B?style=flat-square)](https://github.com/lhp462/OneTV/releases)
 
 OneTV 采用受 Apple tvOS 启发的克制暗黑毛玻璃海报墙设计，原生支持 **Emby / Jellyfin 多服聚合、WebDAV / Alist / SMB 局域网直连、TMDB 自动中文刮削、手机扫码远程快配与空投字幕**；并内置自研 **Adaptive Dolby Vision 引擎** 与 **Rust 原生加速核心**，彻底解决各类 Android TV 盒子（含无杜比授权的 Amlogic / Rockchip / Allwinner / MediaTek 等芯片）播放 **4K HEVC 杜比视界 Profile 5 / Profile 7 / Profile 8** 时的画面泛绿、发紫、软解掉帧、无声及音画不同步问题。
 
@@ -32,6 +32,7 @@ OneTV 采用受 Apple tvOS 启发的克制暗黑毛玻璃海报墙设计，原�
 - **多源聚合海报墙**：支持同时挂载多台 **Emby / Jellyfin** 服务器，自动聚合首页精选、继续观看（自动按剧集去重不重复刷屏）、接下来播放与各媒体库；支持 **WebDAV / Alist / SMB** 局域网共享与本地内置 SMB HTTP Range 流式代理 + **TMDB** 并行刮削。
 - **手机扫码远程快配与字幕空投**：内置 Ktor 局域网 Web 配置台，手机扫码免遥控器输入服务器账号、推送测试流或空投 `.srt`/`.ass` 字幕（自动识别 GB18030 / GBK / UTF-16 转码 UTF-8 防乱码）。
 - **剧集详情与追剧体验**：顶部「当前在看」状态条、当前集高亮金框、集号优先防截断、「定位当前集」一键直达、退播 0ms 乐观同步进度，以及每剧独立片头/片尾跳过设置与自动连播下一集。
+- **开机自动检查 GitHub Release 更新**：每次启动静默检测最新正式版，发现新版本在「设置」标签显示琥珀色红点提示；支持在「设置 → 应用更新」查看更新日志并一键下载安装（内置安装包完整性校验与 `FileProvider` 系统升级拉起）。
 
 ---
 
@@ -104,11 +105,11 @@ OneTV/
 ## 编译与安装
 
 ### 直接下载安装（推荐）
-前往 [GitHub Releases](https://github.com/lhp462/OneTV/releases) 下载最新 `OneTV-v2.2.4-release.apk`，通过 U 盘或 ADB 安装到电视盒子：
+前往 [GitHub Releases](https://github.com/lhp462/OneTV/releases) 下载最新 `OneTV-v2.3.0-release.apk`，通过 U 盘或 ADB 安装到电视盒子：
 
 ```powershell
 adb connect <电视盒子局域网IP>:5555
-adb install -r OneTV-v2.2.4-release.apk
+adb install -r OneTV-v2.3.0-release.apk
 ```
 
 ### 从源码自行编译

@@ -4,8 +4,14 @@ import android.app.Application
 import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.onetv.BuildConfig
 import com.onetv.core.player.AdaptivePlayerController
 import com.onetv.core.portal.LanConfigPortalServer
+import com.onetv.core.update.AppUpdateManager
+import com.onetv.core.update.AppUpdateParser
+import com.onetv.core.update.AppUpdateUiState
+import com.onetv.core.update.InstallLaunchResult
+import com.onetv.core.update.UpdateStatus
 import com.onetv.data.remote.SmartFilenameParser
 import com.onetv.data.repo.HomeDashboardData
 import com.onetv.data.repo.MediaRepository
@@ -162,6 +168,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val updateManager = AppUpdateManager(application)
+    private val _updateState = MutableStateFlow(AppUpdateUiState())
+    val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+
     private val portalServer = LanConfigPortalServer(
         settingsStore = settingsStore,
         embyClient = repository.embyClient,
@@ -192,6 +204,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showToast(notice)
         }
         startPortal()
+        viewModelScope.launch(Dispatchers.IO) { updateManager.cleanupStaleApks() }
+        checkForUpdates(userInitiated = false)
         // Instant <100ms cold-start Home render from local snapshot cache, then silent background sync!
         viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) { repository.loadCachedHomeDashboard() }
@@ -213,6 +227,145 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    fun checkForUpdates(userInitiated: Boolean = true) {
+        val currentStatus = _updateState.value.status
+        if (currentStatus == UpdateStatus.DOWNLOADING || currentStatus == UpdateStatus.CHECKING) return
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            _updateState.value = _updateState.value.copy(
+                status = UpdateStatus.CHECKING,
+                errorMessage = null
+            )
+            val result = updateManager.fetchLatestRelease(BuildConfig.VERSION_NAME)
+            val nowMs = System.currentTimeMillis()
+            result.onSuccess { release ->
+                if (release != null && AppUpdateParser.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) {
+                    val alreadyPath = _updateState.value.downloadedApkPath?.takeIf {
+                        _updateState.value.latestRelease?.tagName == release.tagName && java.io.File(it).exists()
+                    }
+                    _updateState.value = _updateState.value.copy(
+                        status = if (alreadyPath != null) UpdateStatus.READY_TO_INSTALL else UpdateStatus.AVAILABLE,
+                        latestRelease = release,
+                        totalBytes = release.apkSizeBytes,
+                        downloadedApkPath = alreadyPath,
+                        errorMessage = null,
+                        lastCheckedAtMs = nowMs
+                    )
+                    if (!userInitiated) {
+                        showToast("发现新版本 ${release.tagName}，可前往「设置 → 应用更新」升级")
+                    } else {
+                        showToast("发现新版本 ${release.tagName}")
+                    }
+                } else {
+                    _updateState.value = _updateState.value.copy(
+                        status = UpdateStatus.UP_TO_DATE,
+                        latestRelease = release,
+                        downloadedApkPath = null,
+                        errorMessage = null,
+                        lastCheckedAtMs = nowMs
+                    )
+                    if (userInitiated) {
+                        showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                    }
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage?.take(120) ?: "网络连接失败"
+                _updateState.value = _updateState.value.copy(
+                    status = if (userInitiated) UpdateStatus.ERROR else UpdateStatus.IDLE,
+                    errorMessage = if (userInitiated) "检查更新失败：$msg" else null,
+                    lastCheckedAtMs = nowMs
+                )
+                if (userInitiated) {
+                    showToast("检查更新失败，请检查网络连接")
+                }
+            }
+        }
+    }
+
+    fun startDownloadOrInstallUpdate() {
+        val state = _updateState.value
+        val release = state.latestRelease ?: return
+        if (state.status == UpdateStatus.DOWNLOADING) return
+
+        val readyFile = state.downloadedApkPath?.let { java.io.File(it) }
+        if (state.status == UpdateStatus.READY_TO_INSTALL && readyFile != null && readyFile.exists()) {
+            triggerInstallFile(readyFile)
+            return
+        }
+
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _updateState.value = _updateState.value.copy(
+                status = UpdateStatus.DOWNLOADING,
+                downloadProgress = 0f,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes,
+                errorMessage = null
+            )
+            val dlResult = updateManager.downloadReleaseApk(release) { downloaded, total ->
+                val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                _updateState.value = _updateState.value.copy(
+                    status = UpdateStatus.DOWNLOADING,
+                    downloadProgress = frac,
+                    downloadedBytes = downloaded,
+                    totalBytes = total
+                )
+            }
+            dlResult.onSuccess { apkFile ->
+                _updateState.value = _updateState.value.copy(
+                    status = UpdateStatus.READY_TO_INSTALL,
+                    downloadProgress = 1f,
+                    downloadedBytes = apkFile.length(),
+                    totalBytes = apkFile.length(),
+                    downloadedApkPath = apkFile.absolutePath,
+                    errorMessage = null
+                )
+                triggerInstallFile(apkFile)
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _updateState.value = _updateState.value.copy(
+                        status = UpdateStatus.AVAILABLE,
+                        downloadProgress = 0f,
+                        downloadedBytes = 0L,
+                        errorMessage = null
+                    )
+                } else {
+                    val msg = err.localizedMessage?.take(120) ?: "下载中断"
+                    _updateState.value = _updateState.value.copy(
+                        status = UpdateStatus.ERROR,
+                        errorMessage = "下载失败：$msg"
+                    )
+                    showToast("更新包下载失败：$msg")
+                }
+            }
+        }
+    }
+
+    fun cancelDownloadUpdate() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        val cur = _updateState.value
+        if (cur.status == UpdateStatus.DOWNLOADING) {
+            _updateState.value = cur.copy(
+                status = if (cur.latestRelease != null) UpdateStatus.AVAILABLE else UpdateStatus.IDLE,
+                downloadProgress = 0f,
+                downloadedBytes = 0L
+            )
+            showToast("已取消下载")
+        }
+    }
+
+    private fun triggerInstallFile(apkFile: java.io.File) {
+        when (updateManager.launchApkInstaller(apkFile)) {
+            InstallLaunchResult.LAUNCHED ->
+                showToast("正在拉起系统安装界面，请按遥控器确认更新")
+            InstallLaunchResult.NEEDS_UNKNOWN_SOURCE_PERMISSION ->
+                showToast("请先允许 OneTV 安装未知来源应用，授权后返回再点击「立即安装」")
+            InstallLaunchResult.FAILED ->
+                showToast("无法拉起系统安装器，请检查盒子权限设置")
+        }
     }
 
     fun onAppForegrounded() {

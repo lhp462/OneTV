@@ -141,6 +141,7 @@ fun OneTvTopNavBar(
     onOpenServerSwitcher: () -> Unit,
     onOpenQrModal: () -> Unit,
     onRefresh: () -> Unit,
+    hasAppUpdate: Boolean = false,
     activeTabFocusRequester: FocusRequester? = null,
     contentEntryFocusRequester: FocusRequester? = null
 ) {
@@ -260,12 +261,25 @@ fun OneTvTopNavBar(
                         selected -> Color.White
                         else -> OneTvColors.TextSecondary
                     }
-                    Text(
-                        text = tab.label,
-                        color = tint,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected || isFocused) FontWeight.SemiBold else FontWeight.Normal
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = tab.label,
+                            color = tint,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected || isFocused) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                        if (tab == NavTab.SETTINGS && hasAppUpdate) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isFocused) OneTvColors.FocusInk else OneTvColors.AccentGold)
+                            )
+                        }
+                    }
                 }
             }
         }

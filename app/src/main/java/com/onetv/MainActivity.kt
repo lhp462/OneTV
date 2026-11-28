@@ -168,6 +168,7 @@ private fun OneTvRootApp(
     val showServerSwitcher by viewModel.showServerSwitcher.collectAsState()
     val showQrModal by viewModel.showQrModal.collectAsState()
     val toast by viewModel.toastMessage.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
 
     var rootExitConfirmVisible by remember { mutableStateOf(false) }
     var lastRootExitBackMs by remember { mutableLongStateOf(0L) }
@@ -240,6 +241,7 @@ private fun OneTvRootApp(
                                 viewModel.activeCatalogFilter.value
                             )
                         },
+                        hasAppUpdate = updateState.hasUpdate,
                         activeTabFocusRequester = topNavFocus,
                         contentEntryFocusRequester = contentEntryFocus
                     )
@@ -290,6 +292,7 @@ private fun OneTvRootApp(
                         onOpenServerSwitcher = { viewModel.setServerSwitcherVisible(true) },
                         onOpenQrModal = { viewModel.setQrModalVisible(true) },
                         onRefresh = { viewModel.refreshHome() },
+                        hasAppUpdate = updateState.hasUpdate,
                         activeTabFocusRequester = topNavFocus,
                         contentEntryFocusRequester = contentEntryFocus
                     )

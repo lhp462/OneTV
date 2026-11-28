@@ -32,7 +32,9 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -64,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import com.onetv.core.update.UpdateStatus
 import com.onetv.model.AudioPassthroughMode
 import com.onetv.model.DvColorMode
 import com.onetv.model.GpuSamplerMode
@@ -593,6 +596,7 @@ private enum class SettingsSection(val title: String, val subtitle: String) {
     DECODER_GPU("解码与渲染", "硬件加速与 GPU 采样"),
     AUDIO_BUFFER("音频与缓冲", "源码直通与高码率预载"),
     PLAYBACK_SCRAPE("观影与刮削", "连播跳过与 TMDB 密钥"),
+    APP_UPDATE("应用更新", "GitHub Release 在线升级"),
     ABOUT_DEVICE("设备信息", "硬件解码器与显示能力")
 }
 
@@ -607,8 +611,13 @@ fun DecoderSettingsScreen(
 ) {
     val focusManager = LocalFocusManager.current
     val settings by viewModel.settingsStore.settings.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
     val hwCaps = viewModel.playerController.hardwareCaps
-    var selectedSection by remember { mutableStateOf(SettingsSection.DOVI_COLOR) }
+    var selectedSection by remember {
+        mutableStateOf(
+            if (viewModel.updateState.value.hasUpdate) SettingsSection.APP_UPDATE else SettingsSection.DOVI_COLOR
+        )
+    }
     var tmdbKeyDraft by remember(settings.tmdbApiKey) { mutableStateOf(settings.tmdbApiKey) }
     val localActiveCatFocus = remember { FocusRequester() }
     val activeCategoryFocus = contentEntryFocusRequester ?: localActiveCatFocus
@@ -659,12 +668,24 @@ fun DecoderSettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) { isFocused ->
                     Column {
-                        Text(
-                            text = sec.title,
-                            color = if (isFocused) OneTvColors.FocusInk else Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = sec.title,
+                                color = if (isFocused) OneTvColors.FocusInk else Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (sec == SettingsSection.APP_UPDATE && updateState.hasUpdate) {
+                                SpecBadgePill(
+                                    text = "新版本",
+                                    accentColor = if (isFocused) OneTvColors.FocusInk else OneTvColors.AccentGold,
+                                    filled = !isFocused
+                                )
+                            }
+                        }
                         Text(
                             text = sec.subtitle,
                             color = if (isFocused) Color(0xFF52525B) else OneTvColors.TextMuted,
@@ -943,6 +964,174 @@ fun DecoderSettingsScreen(
                                         viewModel.updatePlayerSettings { it.copy(tmdbApiKey = tmdbKeyDraft.trim()) }
                                         viewModel.showToast("已保存 TMDB 密钥")
                                     }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.APP_UPDATE -> {
+                    item {
+                        val rel = updateState.latestRelease
+                        val statusBadgeText = when (updateState.status) {
+                            UpdateStatus.IDLE -> "尚未检查"
+                            UpdateStatus.CHECKING -> "正在检查..."
+                            UpdateStatus.UP_TO_DATE -> "已是最新"
+                            UpdateStatus.AVAILABLE -> "发现新版本 ${rel?.tagName.orEmpty()}"
+                            UpdateStatus.DOWNLOADING -> "下载中 ${(updateState.downloadProgress * 100f).toInt()}%"
+                            UpdateStatus.READY_TO_INSTALL -> "安装包就绪"
+                            UpdateStatus.ERROR -> "检查或下载异常"
+                        }
+                        val statusBadgeColor = when (updateState.status) {
+                            UpdateStatus.UP_TO_DATE -> OneTvColors.StatusOnline
+                            UpdateStatus.AVAILABLE, UpdateStatus.DOWNLOADING, UpdateStatus.READY_TO_INSTALL -> OneTvColors.AccentGold
+                            UpdateStatus.ERROR -> OneTvColors.Danger
+                            else -> OneTvColors.TextSecondary
+                        }
+
+                        SettingGroupBlock(
+                            title = "OneTV 在线更新（GitHub Release）",
+                            description = "每次启动自动静默检测 GitHub 正式版，随时可在此查看更新日志并一键覆盖升级"
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "当前版本：v${updateState.currentVersionName} (Build ${updateState.currentVersionCode})",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                SpecBadgePill(
+                                    text = statusBadgeText,
+                                    accentColor = statusBadgeColor,
+                                    filled = updateState.hasUpdate
+                                )
+                            }
+
+                            if (rel != null) {
+                                val sizeMb = if (rel.apkSizeBytes > 0L) {
+                                    String.format("%.2f MB", rel.apkSizeBytes / (1024.0 * 1024.0))
+                                } else "未知大小"
+                                val dateStr = rel.publishedAt.take(10).ifBlank { "-" }
+                                InfoLine("最新正式版", "${rel.title} (${rel.tagName})")
+                                InfoLine("安装包信息", "${rel.apkName} · $sizeMb · 发布于 $dateStr")
+                            }
+
+                            if (updateState.status == UpdateStatus.DOWNLOADING) {
+                                val dlMb = updateState.downloadedBytes / (1024.0 * 1024.0)
+                                val totMb = updateState.totalBytes / (1024.0 * 1024.0)
+                                val pct = (updateState.downloadProgress * 100f).toInt().coerceIn(0, 100)
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = if (totMb > 0.0) {
+                                            String.format("正在下载安装包：%.2f MB / %.2f MB (%d%%)", dlMb, totMb, pct)
+                                        } else {
+                                            String.format("正在下载安装包：%.2f MB", dlMb)
+                                        },
+                                        color = OneTvColors.AccentGold,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(Color(0x28FFFFFF))
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(updateState.downloadProgress.coerceIn(0.02f, 1f))
+                                                .fillMaxHeight()
+                                                .background(OneTvColors.AccentGold)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (!updateState.errorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = updateState.errorMessage!!,
+                                    color = OneTvColors.Danger,
+                                    fontSize = 13.sp
+                                )
+                            }
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                when (updateState.status) {
+                                    UpdateStatus.AVAILABLE -> {
+                                        TvActionButton(
+                                            text = "立即下载并更新 (${rel?.tagName.orEmpty()})",
+                                            icon = Icons.Default.SystemUpdate,
+                                            isPrimary = true,
+                                            focusRequester = firstRightSettingFocus,
+                                            onClick = { viewModel.startDownloadOrInstallUpdate() }
+                                        )
+                                        TvActionButton(
+                                            text = "重新检查",
+                                            icon = Icons.Default.Refresh,
+                                            onClick = { viewModel.checkForUpdates(userInitiated = true) }
+                                        )
+                                    }
+                                    UpdateStatus.READY_TO_INSTALL -> {
+                                        TvActionButton(
+                                            text = "立即安装 (${rel?.tagName.orEmpty()})",
+                                            icon = Icons.Default.SystemUpdate,
+                                            isPrimary = true,
+                                            focusRequester = firstRightSettingFocus,
+                                            onClick = { viewModel.startDownloadOrInstallUpdate() }
+                                        )
+                                        TvActionButton(
+                                            text = "重新检查",
+                                            icon = Icons.Default.Refresh,
+                                            onClick = { viewModel.checkForUpdates(userInitiated = true) }
+                                        )
+                                    }
+                                    UpdateStatus.DOWNLOADING -> {
+                                        TvActionButton(
+                                            text = "取消下载",
+                                            focusRequester = firstRightSettingFocus,
+                                            onClick = { viewModel.cancelDownloadUpdate() }
+                                        )
+                                    }
+                                    else -> {
+                                        TvActionButton(
+                                            text = if (updateState.status == UpdateStatus.CHECKING) "检查中..." else "检查更新",
+                                            icon = Icons.Default.Refresh,
+                                            isPrimary = true,
+                                            focusRequester = firstRightSettingFocus,
+                                            onClick = { viewModel.checkForUpdates(userInitiated = true) }
+                                        )
+                                        if (rel != null && updateState.status == UpdateStatus.ERROR) {
+                                            TvActionButton(
+                                                text = "重试下载",
+                                                icon = Icons.Default.SystemUpdate,
+                                                onClick = { viewModel.startDownloadOrInstallUpdate() }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val notes = updateState.latestRelease?.releaseNotes.orEmpty()
+                    if (notes.isNotBlank()) {
+                        item {
+                            SettingGroupBlock(
+                                title = "版本更新说明 (${updateState.latestRelease?.tagName.orEmpty()})",
+                                description = "来源：github.com/lhp462/OneTV/releases"
+                            ) {
+                                Text(
+                                    text = notes.take(1800),
+                                    color = OneTvColors.TextSecondary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 20.sp
                                 )
                             }
                         }
