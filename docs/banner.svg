@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#09090B" />
+      <stop offset="55%" stop-color="#111116" />
+      <stop offset="100%" stop-color="#18181F" />
+    </linearGradient>
+    <radialGradient id="amberGlow" cx="78%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#F59E0B" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="coolGlow" cx="18%" cy="22%" r="42%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="60%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="iconBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22222A" />
+      <stop offset="100%" stop-color="#121217" />
+    </linearGradient>
+  </defs>
+
+  <!-- Base Obsidian Card -->
+  <rect width="1200" height="320" rx="24" fill="url(#bgGrad)" />
+  <rect width="1200" height="320" rx="24" fill="url(#amberGlow)" />
+  <rect width="1200" height="320" rx="24" fill="url(#coolGlow)" />
+  <rect x="1" y="1" width="1198" height="318" rx="23" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1.5" />
+
+  <!-- Subtle cinema grid accents on right -->
+  <g opacity="0.08" stroke="#FFFFFF" stroke-width="1">
+    <line x1="760" y1="0" x2="1080" y2="320" />
+    <line x1="860" y1="0" x2="1180" y2="320" />
+    <line x1="960" y1="0" x2="1200" y2="240" />
+  </g>
+
+  <!-- App Icon Tile -->
+  <g transform="translate(88, 96)">
+    <rect width="128" height="128" rx="30" fill="url(#iconBg)" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5" />
+    <path d="M46,36 L46,92 L92,64 Z" fill="#FAFAFA" />
+    <path d="M46,77 L64,66 L64,92 L46,92 Z" fill="#F59E0B" />
+  </g>
+
+  <!-- Wordmark & Tagline -->
+  <g transform="translate(254, 146)">
+    <text x="0" y="0" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="-1.5">OneTV</text>
+    <circle cx="232" cy="-10" r="8" fill="#F59E0B" />
+    <rect x="2" y="18" width="260" height="3" rx="1.5" fill="url(#accentBar)" />
+    <text x="2" y="54" fill="#D4D4D8" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="22" font-weight="500">Android TV 极简影院级媒体中心 · 自适配 4K 杜比视界播放器</text>
+    <text x="2" y="84" fill="#8A8A96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="15" font-weight="500" letter-spacing="0.4">4K HEVC Dolby Vision P5/P7/P8  ·  GLES 3.0 3D-LUT  ·  Rust Native Core  ·  Emby / Jellyfin / SMB / WebDAV</text>
+  </g>
+
+  <!-- Right Spec Pills -->
+  <g transform="translate(955, 86)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">
+    <rect x="0" y="0" width="156" height="34" rx="17" fill="#F59E0B" fill-opacity="0.16" stroke="#F59E0B" stroke-opacity="0.55" />
+    <text x="78" y="22" text-anchor="middle" fill="#FBBF24">DOLBY VISION</text>
+
+    <rect x="0" y="48" width="156" height="34" rx="17" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.16" />
+    <text x="78" y="70" text-anchor="middle" fill="#E4E4E7">4K 60FPS HDR10</text>
+
+    <rect x="0" y="96" width="156" height="34" rx="17" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.16" />
+    <text x="78" y="118" text-anchor="middle" fill="#E4E4E7">TRUEHD / ATMOS</text>
+  </g>
+</svg>
