@@ -1,0 +1,1934 @@
+package com.onetv.ui.screens
+
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.ColorLens
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.onetv.core.player.AdaptivePlayerController
+import com.onetv.core.player.PlaybackUiState
+import com.onetv.core.player.dv.AdaptiveDvGlSurfaceView
+import com.onetv.core.player.dv.DvPipelineStrategy
+import com.onetv.model.DvColorMode
+import com.onetv.model.GpuSamplerMode
+import com.onetv.model.MediaItemModel
+import com.onetv.model.TonemapCurve
+import com.onetv.model.VideoAspectMode
+import com.onetv.ui.MainViewModel
+import com.onetv.ui.ScreenRoute
+import com.onetv.ui.components.LiveWallClockText
+import com.onetv.ui.components.SpecBadgePill
+import com.onetv.ui.components.TvActionButton
+import com.onetv.ui.components.formatDurationMs
+import com.onetv.ui.theme.OneTvColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private enum class OsdDrawerTab(val label: String) {
+    DOVI_COLOR("杜比色彩"),
+    AUDIO("音轨"),
+    SUBTITLE("字幕"),
+    SPEED_ASPECT("倍速画面"),
+    CHAPTERS("章节"),
+    VERSIONS("版本"),
+    EPISODES("选集")
+}
+
+private fun formatNetworkSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return ""
+    val mb = bytesPerSec / (1024.0 * 1024.0)
+    return if (mb >= 1.0) {
+        String.format("%.1f MB/s", mb)
+    } else {
+        val kb = (bytesPerSec / 1024L).coerceAtLeast(1L)
+        "${kb} KB/s"
+    }
+}
+
+@Composable
+fun AdaptiveVideoPlayerScreen(
+    viewModel: MainViewModel,
+    route: ScreenRoute.Player
+) {
+    val controller = viewModel.playerController
+    val uiState by controller.uiState.collectAsState()
+    val activeStrategy by remember(controller) {
+        controller.sessionBridge.telemetry.map { it.activeStrategy }.distinctUntilChanged()
+    }.collectAsState(initial = controller.sessionBridge.telemetry.value.activeStrategy)
+    val settings by viewModel.settingsStore.settings.collectAsState()
+
+    var osdVisible by remember { mutableStateOf(false) }
+    var activeDrawer by remember { mutableStateOf<OsdDrawerTab?>(null) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var osdInteractionTick by remember { mutableLongStateOf(0L) }
+    var hasEverStartedPlaying by remember(route.item.id, route.selectedSource.id) { mutableStateOf(false) }
+    var pauseCleanScreenMode by remember(route.item.id, route.selectedSource.id) { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.isPlaying) {
+        if (uiState.isPlaying) {
+            hasEverStartedPlaying = true
+            pauseCleanScreenMode = false
+        }
+    }
+
+    // Debounced accelerating remote scrubbing state (glides smoothly without HTTP/decoder thrash!)
+    var seekHudVisible by remember { mutableStateOf(false) }
+    var scrubPending by remember { mutableStateOf(false) }
+    var scrubBasePosMs by remember { mutableLongStateOf(0L) }
+    var scrubTargetPosMs by remember { mutableLongStateOf(0L) }
+    var scrubStepCount by remember { mutableIntStateOf(0) }
+    var seekHudTick by remember { mutableLongStateOf(0L) }
+
+    // Hold Center/OK key for instant 2.0x speed boost (release to restore!)
+    var centerKeyHeld by remember { mutableStateOf(false) }
+    var centerKeyPressTick by remember { mutableLongStateOf(0L) }
+    var centerLongPressConsumed by remember { mutableStateOf(false) }
+
+    // Double-press Back exit guard + initial resume banner + end-of-episode countdown dismiss state
+    var exitConfirmVisible by remember { mutableStateOf(false) }
+    var lastExitBackAttemptMs by remember { mutableLongStateOf(0L) }
+    var nextUpDismissed by remember(route.item.id, route.selectedSource.id) { mutableStateOf(false) }
+    var nextUpActiveNow by remember(route.item.id, route.selectedSource.id) { mutableStateOf(false) }
+    var resumeHintText by remember(route.item.id, route.selectedSource.id) {
+        val rMs = route.item.resumePositionMs
+        mutableStateOf(if (rMs > 10_000L) "已从 ${formatDurationMs(rMs)} 继续播放" else null)
+    }
+
+    val rootFocusRequester = remember { FocusRequester() }
+    val playPauseFocusRequester = remember { FocusRequester() }
+    val settingsFocusRequester = remember { FocusRequester() }
+    val drawerFirstItemFocus = remember { FocusRequester() }
+
+    var hadOpenDrawer by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeDrawer) {
+        if (activeDrawer != null) {
+            hadOpenDrawer = true
+            delay(70L)
+            requestFocusSafely(drawerFirstItemFocus)
+        } else if (hadOpenDrawer && osdVisible) {
+            hadOpenDrawer = false
+            delay(50L)
+            requestFocusSafely(settingsFocusRequester)
+        }
+    }
+
+    val useGlRenderer = activeStrategy.requiresGlRenderer
+    val wantHdr10GlSurface = activeStrategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10
+
+    LaunchedEffect(resumeHintText) {
+        if (resumeHintText != null) {
+            delay(4200L)
+            resumeHintText = null
+        }
+    }
+
+    LaunchedEffect(exitConfirmVisible, lastExitBackAttemptMs) {
+        if (exitConfirmVisible) {
+            delay(2500L)
+            exitConfirmVisible = false
+        }
+    }
+
+    LaunchedEffect(osdVisible) {
+        if (osdVisible) {
+            if (scrubPending) {
+                controller.seekTo(scrubTargetPosMs)
+                scrubPending = false
+                scrubStepCount = 0
+            }
+            seekHudVisible = false
+        }
+        delay(60L)
+        if (osdVisible) {
+            runCatching { settingsFocusRequester.requestFocus() }
+        } else {
+            runCatching { rootFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(osdVisible, activeDrawer, osdInteractionTick, uiState.isPlaying) {
+        if (osdVisible && activeDrawer == null && uiState.isPlaying) {
+            delay(5500L)
+            osdVisible = false
+        }
+    }
+
+    // 1. Commit ONE clean seek 360ms after user stops pressing Left/Right
+    LaunchedEffect(seekHudTick) {
+        if (scrubPending) {
+            delay(360L)
+            controller.seekTo(scrubTargetPosMs)
+            scrubPending = false
+            scrubStepCount = 0
+        }
+    }
+
+    // 2. Auto-hide Scrub HUD cleanly after scrubbing settles (separate effect so scrubPending -> false won't cancel hide!)
+    LaunchedEffect(seekHudVisible, scrubPending, seekHudTick) {
+        if (seekHudVisible && !scrubPending) {
+            delay(1100L)
+            seekHudVisible = false
+        }
+    }
+
+    // Fallback timer for remotes that don't emit key repeat events while holding OK (only while playing!)
+    LaunchedEffect(centerKeyHeld, centerKeyPressTick, uiState.isPlaying) {
+        if (centerKeyHeld && !osdVisible && uiState.isPlaying) {
+            delay(360L)
+            if (centerKeyHeld && !osdVisible && uiState.isPlaying) {
+                centerLongPressConsumed = true
+                controller.setTemporarySpeedBoost(true)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            controller.setTemporarySpeedBoost(false)
+        }
+    }
+
+    fun triggerSmoothScrub(direction: Int) {
+        val tl = controller.timelineState.value
+        val dur = tl.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        if (!scrubPending) {
+            scrubBasePosMs = tl.positionMs.coerceAtLeast(0L)
+            scrubTargetPosMs = scrubBasePosMs
+            scrubStepCount = 0
+        }
+        scrubStepCount += 1
+        val stepMs = when {
+            scrubStepCount <= 4 -> 10_000L
+            scrubStepCount <= 12 -> 20_000L
+            else -> 45_000L
+        }
+        scrubTargetPosMs = (scrubTargetPosMs + direction * stepMs).coerceIn(0L, dur)
+        scrubPending = true
+        seekHudVisible = true
+        seekHudTick += 1L
+    }
+
+    fun handlePlayerBack() {
+        val isPausedAfterStart = hasEverStartedPlaying && !uiState.isPlaying
+        when {
+            activeDrawer != null -> {
+                activeDrawer = null
+                requestFocusSafely(settingsFocusRequester)
+            }
+            osdVisible -> {
+                osdVisible = false
+                if (isPausedAfterStart) {
+                    // Dismissing OSD while paused reveals a 100% unobstructed paused frame
+                    pauseCleanScreenMode = true
+                    seekHudVisible = false
+                    showDiagnostics = false
+                    resumeHintText = null
+                    exitConfirmVisible = false
+                }
+            }
+            isPausedAfterStart && (!pauseCleanScreenMode || seekHudVisible || showDiagnostics || resumeHintText != null) -> {
+                // First Back while paused clears every overlay so the paused frame has zero obstruction
+                pauseCleanScreenMode = true
+                scrubPending = false
+                scrubStepCount = 0
+                seekHudVisible = false
+                showDiagnostics = false
+                resumeHintText = null
+                exitConfirmVisible = false
+            }
+            seekHudVisible -> {
+                scrubPending = false
+                scrubStepCount = 0
+                seekHudVisible = false
+            }
+            nextUpActiveNow && !nextUpDismissed -> {
+                nextUpDismissed = true
+                nextUpActiveNow = false
+                controller.autoNextCancelledForSession = true
+                viewModel.showToast("已取消本集自动连播下一集")
+            }
+            else -> {
+                val now = System.currentTimeMillis()
+                if (exitConfirmVisible && now - lastExitBackAttemptMs <= 2500L) {
+                    exitConfirmVisible = false
+                    viewModel.navigateBack()
+                } else {
+                    lastExitBackAttemptMs = now
+                    exitConfirmVisible = true
+                }
+            }
+        }
+    }
+
+    BackHandler {
+        handlePlayerBack()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .focusRequester(rootFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                val isCenterKey = event.key == Key.DirectionCenter ||
+                    event.key == Key.Enter ||
+                    event.key == Key.NumPadEnter ||
+                    event.key == Key.ButtonA
+
+                if (!osdVisible && isCenterKey) {
+                    if (event.type == KeyEventType.KeyDown) {
+                        val rep = event.nativeKeyEvent.repeatCount
+                        if (rep == 0) {
+                            centerKeyHeld = true
+                            centerLongPressConsumed = false
+                            centerKeyPressTick += 1L
+                        } else if (rep >= 1 && !centerLongPressConsumed && uiState.isPlaying) {
+                            centerLongPressConsumed = true
+                            controller.setTemporarySpeedBoost(true)
+                        }
+                        return@onPreviewKeyEvent true
+                    } else if (event.type == KeyEventType.KeyUp) {
+                        val wasBoosted = centerLongPressConsumed || uiState.isTempBoost2x
+                        centerKeyHeld = false
+                        centerLongPressConsumed = false
+                        if (wasBoosted) {
+                            controller.setTemporarySpeedBoost(false)
+                        } else {
+                            // Short-press OK immediately toggles Play / Pause!
+                            controller.togglePlayPause()
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                }
+
+                if (event.type == KeyEventType.KeyDown) {
+                    osdInteractionTick = System.currentTimeMillis()
+                    when (event.key) {
+                        Key.Menu, Key.Info -> {
+                            showDiagnostics = !showDiagnostics
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaAudioTrack -> {
+                            osdVisible = true
+                            activeDrawer = OsdDrawerTab.AUDIO
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.Captions -> {
+                            osdVisible = true
+                            activeDrawer = OsdDrawerTab.SUBTITLE
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaPlayPause -> {
+                            controller.togglePlayPause()
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaPlay -> {
+                            controller.play()
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaPause -> {
+                            controller.pause()
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaStop -> {
+                            viewModel.navigateBack()
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaNext, Key.ChannelUp, Key.PageUp -> {
+                            if (route.episodePlaylist.size > 1 && route.currentEpisodeIndex >= 0) {
+                                osdVisible = false
+                                viewModel.playNextEpisode()
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                        Key.MediaPrevious, Key.ChannelDown, Key.PageDown -> {
+                            if (route.episodePlaylist.size > 1 && route.currentEpisodeIndex >= 0) {
+                                osdVisible = false
+                                viewModel.playPreviousEpisode()
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                        Key.MediaFastForward -> {
+                            if (osdVisible) controller.seekBy(15_000L) else triggerSmoothScrub(1)
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.MediaRewind -> {
+                            if (osdVisible) controller.seekBy(-15_000L) else triggerSmoothScrub(-1)
+                            return@onPreviewKeyEvent true
+                        }
+                        Key.Spacebar -> {
+                            if (!osdVisible) {
+                                controller.togglePlayPause()
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                        Key.Escape -> {
+                            handlePlayerBack()
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+
+                    if (!osdVisible) {
+                        when (event.key) {
+                            Key.DirectionLeft -> {
+                                triggerSmoothScrub(-1)
+                                return@onPreviewKeyEvent true
+                            }
+                            Key.DirectionRight -> {
+                                triggerSmoothScrub(1)
+                                return@onPreviewKeyEvent true
+                            }
+                            Key.DirectionDown -> {
+                                // Press Down to summon OSD settings dock!
+                                osdInteractionTick = System.currentTimeMillis()
+                                osdVisible = true
+                                return@onPreviewKeyEvent true
+                            }
+                            Key.DirectionUp -> {
+                                when {
+                                    nextUpActiveNow && !nextUpDismissed -> {
+                                        nextUpDismissed = true
+                                        nextUpActiveNow = false
+                                        viewModel.playNextEpisode()
+                                    }
+                                    uiState.activeIntroPromptEndMs != null -> {
+                                        controller.skipActiveIntroPrompt()
+                                    }
+                                    else -> {
+                                        osdInteractionTick = System.currentTimeMillis()
+                                        osdVisible = true
+                                    }
+                                }
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                    }
+                }
+                false
+            }
+    ) {
+        // 1. Adaptive Video Output Surface (Thread-Safe Main-Thread Marshaled!)
+        if (useGlRenderer) {
+            var glSurfaceRef by remember(wantHdr10GlSurface) { mutableStateOf<AdaptiveDvGlSurfaceView?>(null) }
+
+            DisposableEffect(wantHdr10GlSurface) {
+                onDispose {
+                    controller.setGlFramePtsListener(null)
+                    glSurfaceRef = null
+                }
+            }
+
+            LaunchedEffect(uiState.videoWidth, uiState.videoHeight, uiState.aspectMode, glSurfaceRef) {
+                glSurfaceRef?.updateVideoDimensions(
+                    uiState.videoWidth,
+                    uiState.videoHeight,
+                    uiState.aspectMode
+                )
+            }
+
+            LaunchedEffect(settings, glSurfaceRef) {
+                glSurfaceRef?.requestRender()
+            }
+
+            AndroidView(
+                factory = { ctx ->
+                    AdaptiveDvGlSurfaceView(
+                        context = ctx,
+                        sessionBridge = controller.sessionBridge,
+                        wantHdr10Surface = wantHdr10GlSurface,
+                        onDecoderSurfaceReady = { surf ->
+                            controller.attachSurface(surf)
+                        },
+                        onDecoderSurfaceDestroyed = { oldSurf ->
+                            controller.clearSurface(oldSurf)
+                        }
+                    ).also { view ->
+                        glSurfaceRef = view
+                        controller.setGlFramePtsListener { ptsUs, relNs -> view.notifyFramePts(ptsUs, relNs) }
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            val surfaceAspectModifier = when (uiState.aspectMode) {
+                VideoAspectMode.STRETCH, VideoAspectMode.ZOOM -> Modifier.fillMaxSize()
+                VideoAspectMode.RATIO_16_9 -> Modifier.aspectRatio(16f / 9f).align(Alignment.Center)
+                VideoAspectMode.RATIO_21_9 -> Modifier.aspectRatio(21f / 9f).align(Alignment.Center)
+                VideoAspectMode.FIT -> {
+                    if (uiState.videoWidth > 0 && uiState.videoHeight > 0) {
+                        Modifier
+                            .aspectRatio(uiState.videoWidth.toFloat() / uiState.videoHeight.toFloat())
+                            .align(Alignment.Center)
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+                }
+            }
+
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                controller.setGlFramePtsListener(null)
+                                controller.attachSurface(holder.surface)
+                            }
+
+                            override fun surfaceChanged(
+                                holder: SurfaceHolder,
+                                format: Int,
+                                width: Int,
+                                height: Int
+                            ) = Unit
+
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                controller.clearSurface(holder.surface)
+                            }
+                        })
+                    }
+                },
+                modifier = surfaceAspectModifier
+            )
+        }
+
+        // 2. Isolated Cinema-Grade Subtitle Overlay (hidden in paused clean-frame view for 0% screen obstruction)
+        if (!uiState.subtitlesDisabled && !pauseCleanScreenMode) {
+            PlayerSubtitleOverlay(
+                controller = controller,
+                subtitleSizeSp = settings.subtitleSizeSp,
+                bottomMarginPercent = settings.subtitleBottomMarginPercent,
+                bgOpacity = settings.subtitleBgOpacity,
+                colorHex = settings.subtitleColorHex,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+
+        // 3. Isolated Buffering Spinner + Real-Time Network Speed Indicator
+        if (uiState.isBuffering) {
+            PlayerBufferingOverlay(
+                controller = controller,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        // 3a. Minimal Paused Play Icon (no text caption; press Back to dismiss completely for unobstructed frame viewing)
+        AnimatedVisibility(
+            visible = hasEverStartedPlaying &&
+                !uiState.isPlaying &&
+                !uiState.isBuffering &&
+                !osdVisible &&
+                !pauseCleanScreenMode &&
+                !seekHudVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xC0121216))
+                    .border(1.5.dp, Color(0x55FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "已暂停",
+                    tint = Color.White,
+                    modifier = Modifier.size(38.dp)
+                )
+            }
+        }
+
+        // 3b. Floating 2.0x Hold-Boost Pill
+        AnimatedVisibility(
+            visible = uiState.isTempBoost2x,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 28.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xE6141418))
+                    .border(1.dp, OneTvColors.AccentGold, RoundedCornerShape(50))
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "⚡ 2.0x 倍速快看中 · 松开确定键恢复",
+                    color = OneTvColors.AccentGold,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // 3c. Bottom-Center High-Visibility Exit Confirmation & Resume Hint Pill
+        val bottomBannerMsg = when {
+            exitConfirmVisible -> "再按一次返回键退出播放"
+            resumeHintText != null && !osdVisible && !pauseCleanScreenMode -> resumeHintText
+            else -> null
+        }
+        AnimatedVisibility(
+            visible = bottomBannerMsg != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 60.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xF218181E))
+                    .border(1.5.dp, Color(0x55FFFFFF), RoundedCornerShape(50))
+                    .padding(horizontal = 26.dp, vertical = 11.dp)
+            ) {
+                Text(
+                    text = bottomBannerMsg.orEmpty(),
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (uiState.errorMessage != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 74.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xE07F1D1D))
+                    .padding(horizontal = 22.dp, vertical = 10.dp)
+            ) {
+                Text(text = uiState.errorMessage!!, color = Color.White, fontSize = 13.sp)
+            }
+        }
+
+        // 4. Smooth Accelerating Scrub HUD
+        AnimatedVisibility(
+            visible = seekHudVisible && !osdVisible,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 54.dp)
+        ) {
+            val timeline by controller.timelineState.collectAsState()
+            val displayPos = if (scrubPending) scrubTargetPosMs else timeline.positionMs
+            val deltaSec = ((displayPos - scrubBasePosMs) / 1000L)
+            val sign = if (deltaSec >= 0) "+" else ""
+            val frac = if (timeline.durationMs > 0L) {
+                (displayPos.toFloat() / timeline.durationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+
+            Column(
+                modifier = Modifier
+                    .width(340.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xEB121216))
+                    .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 22.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "${sign}${deltaSec}s",
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "${formatDurationMs(displayPos)} / ${formatDurationMs(timeline.durationMs)}",
+                        color = OneTvColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0x38FFFFFF))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(frac)
+                            .fillMaxHeight()
+                            .background(OneTvColors.AccentGold)
+                    )
+                }
+            }
+        }
+
+        // 5. Skip Intro Pill
+        if (uiState.activeIntroPromptEndMs != null && !osdVisible && !pauseCleanScreenMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 48.dp, bottom = 54.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xE8F4F4F5))
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = "按上键跳过片头",
+                    color = OneTvColors.FocusInk,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // 5b. End-of-Episode Next-Up Countdown Card (isolated timeline subscriber -> zero full-screen recomposition!)
+        val nextEpisodeInPlaylist = if (route.currentEpisodeIndex >= 0 &&
+            route.currentEpisodeIndex + 1 < route.episodePlaylist.size
+        ) {
+            route.episodePlaylist[route.currentEpisodeIndex + 1]
+        } else null
+        if (nextEpisodeInPlaylist != null && settings.autoPlayNextEpisode && !osdVisible && !nextUpDismissed && !pauseCleanScreenMode) {
+            PlayerNextEpisodeCountdownOverlay(
+                controller = controller,
+                nextEpisode = nextEpisodeInPlaylist,
+                onVisibleChanged = { visible -> nextUpActiveNow = visible },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 48.dp, bottom = 54.dp)
+            )
+        }
+
+        // 6. Isolated Real-Time Decoder Stats Overlay
+        AnimatedVisibility(
+            visible = showDiagnostics,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 44.dp, top = 28.dp)
+        ) {
+            PlayerDiagnosticsOverlay(
+                controller = controller,
+                uiState = uiState,
+                toneExposureGain = settings.toneExposureGain,
+                useGlRenderer = useGlRenderer
+            )
+        }
+
+        // 7. Cinema OSD Console
+        AnimatedVisibility(
+            visible = osdVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            val timeline by controller.timelineState.collectAsState()
+            val telemetry by controller.sessionBridge.telemetry.collectAsState()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color(0xCC09090B),
+                            0.24f to Color.Transparent,
+                            0.60f to Color.Transparent,
+                            1.0f to Color(0xEB09090B)
+                        )
+                    )
+            ) {
+                // Top Header
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .padding(horizontal = 48.dp, vertical = 28.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        val titleStr = if (route.item.seriesName != null && route.item.indexNumber != null) {
+                            "${route.item.seriesName} · S${route.item.parentIndexNumber ?: 1}E${route.item.indexNumber} ${route.item.title}"
+                        } else {
+                            route.item.title
+                        }
+                        Text(
+                            text = titleStr,
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (route.item.serverName.isNotBlank()) {
+                                SpecBadgePill(route.item.serverName, Color.White, filled = true)
+                            }
+                            SpecBadgePill(telemetry.streamDetectedRange.badge, OneTvColors.AccentGold, filled = true)
+                            SpecBadgePill(telemetry.activeStrategy.title, Color(0xFFE4E4E7))
+                            Text(
+                                text = route.selectedSource.name,
+                                color = OneTvColors.TextMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    val remainMs = (timeline.durationMs - timeline.positionMs).coerceAtLeast(0L)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x99141418))
+                            .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(50))
+                            .padding(horizontal = 16.dp, vertical = 7.dp)
+                    ) {
+                        LiveWallClockText(
+                            remainingDurationMs = remainMs,
+                            color = Color(0xFFE4E4E7),
+                            fontSizeSp = 13
+                        )
+                    }
+                }
+
+                // Bottom Control Dock
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 48.dp, vertical = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    AnimatedContent(
+                        targetState = activeDrawer,
+                        transitionSpec = {
+                            (fadeIn() + slideInVertically { it / 4 }) togetherWith
+                                (fadeOut() + slideOutVertically { it / 4 })
+                        },
+                        label = "osdDrawerAnim"
+                    ) { drawer ->
+                        if (drawer != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(Color(0xF2141418))
+                                    .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(18.dp))
+                                    .padding(20.dp)
+                            ) {
+                                when (drawer) {
+                                    OsdDrawerTab.DOVI_COLOR -> DoviColorDrawerContent(viewModel, drawerFirstItemFocus)
+                                    OsdDrawerTab.AUDIO -> AudioDrawerContent(viewModel, drawerFirstItemFocus)
+                                    OsdDrawerTab.SUBTITLE -> SubtitleDrawerContent(viewModel, drawerFirstItemFocus)
+                                    OsdDrawerTab.SPEED_ASPECT -> SpeedAndAspectDrawerContent(viewModel, drawerFirstItemFocus)
+                                    OsdDrawerTab.CHAPTERS -> ChaptersDrawerContent(route, drawerFirstItemFocus) { posMs ->
+                                        controller.seekTo(posMs)
+                                        activeDrawer = null
+                                    }
+                                    OsdDrawerTab.VERSIONS -> VersionsDrawerContent(viewModel, route, drawerFirstItemFocus) {
+                                        activeDrawer = null
+                                    }
+                                    OsdDrawerTab.EPISODES -> EpisodesDrawerContent(viewModel, route, drawerFirstItemFocus) {
+                                        activeDrawer = null
+                                        osdVisible = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    TvInteractiveSeekBar(
+                        positionMs = timeline.positionMs,
+                        bufferedPositionMs = timeline.bufferedPositionMs,
+                        durationMs = timeline.durationMs,
+                        onSeekTo = { targetMs ->
+                            osdInteractionTick = System.currentTimeMillis()
+                            controller.seekTo(targetMs)
+                        },
+                        onTogglePlay = { controller.togglePlayPause() }
+                    )
+
+                    val isSeriesEpisode = route.episodePlaylist.size > 1 && route.currentEpisodeIndex >= 0
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            TvActionButton(
+                                text = if (uiState.isPlaying) "暂停" else "播放",
+                                icon = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                isPrimary = true,
+                                compact = isSeriesEpisode,
+                                focusRequester = playPauseFocusRequester,
+                                onClick = { controller.togglePlayPause() }
+                            )
+                            if (isSeriesEpisode) {
+                                TvActionButton(
+                                    text = "上一集",
+                                    icon = Icons.Default.SkipPrevious,
+                                    compact = true,
+                                    onClick = {
+                                        osdInteractionTick = System.currentTimeMillis()
+                                        if (route.currentEpisodeIndex > 0) osdVisible = false
+                                        viewModel.playPreviousEpisode()
+                                    }
+                                )
+                                TvActionButton(
+                                    text = "下一集",
+                                    icon = Icons.Default.SkipNext,
+                                    compact = true,
+                                    onClick = {
+                                        osdInteractionTick = System.currentTimeMillis()
+                                        if (route.currentEpisodeIndex + 1 < route.episodePlaylist.size) osdVisible = false
+                                        viewModel.playNextEpisode()
+                                    }
+                                )
+                            } else {
+                                TvActionButton(
+                                    text = "-15s",
+                                    icon = Icons.Default.FastRewind,
+                                    compact = true,
+                                    onClick = { controller.seekBy(-15_000L) }
+                                )
+                                TvActionButton(
+                                    text = "+15s",
+                                    icon = Icons.Default.FastForward,
+                                    compact = true,
+                                    onClick = { controller.seekBy(15_000L) }
+                                )
+                            }
+                            TvActionButton(
+                                text = "从头",
+                                icon = Icons.Default.Replay,
+                                compact = true,
+                                onClick = {
+                                    controller.seekTo(0L)
+                                    osdVisible = false
+                                }
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            if (isSeriesEpisode) {
+                                TvActionButton(
+                                    text = "选集",
+                                    compact = true,
+                                    isSelected = activeDrawer == OsdDrawerTab.EPISODES,
+                                    onClick = {
+                                        activeDrawer = if (activeDrawer == OsdDrawerTab.EPISODES) null else OsdDrawerTab.EPISODES
+                                    }
+                                )
+                            }
+                            TvActionButton(
+                                text = "色彩",
+                                icon = Icons.Default.ColorLens,
+                                compact = true,
+                                focusRequester = settingsFocusRequester,
+                                isSelected = activeDrawer == OsdDrawerTab.DOVI_COLOR,
+                                onClick = {
+                                    activeDrawer = if (activeDrawer == OsdDrawerTab.DOVI_COLOR) null else OsdDrawerTab.DOVI_COLOR
+                                }
+                            )
+                            TvActionButton(
+                                text = "音轨",
+                                icon = Icons.Default.GraphicEq,
+                                compact = true,
+                                isSelected = activeDrawer == OsdDrawerTab.AUDIO,
+                                onClick = {
+                                    activeDrawer = if (activeDrawer == OsdDrawerTab.AUDIO) null else OsdDrawerTab.AUDIO
+                                }
+                            )
+                            TvActionButton(
+                                text = "字幕",
+                                icon = Icons.Default.ClosedCaption,
+                                compact = true,
+                                isSelected = activeDrawer == OsdDrawerTab.SUBTITLE,
+                                onClick = {
+                                    activeDrawer = if (activeDrawer == OsdDrawerTab.SUBTITLE) null else OsdDrawerTab.SUBTITLE
+                                }
+                            )
+                            TvActionButton(
+                                text = if (uiState.playbackSpeed == 1.0f) "倍速画面" else "${uiState.playbackSpeed}x",
+                                icon = Icons.Default.Speed,
+                                compact = true,
+                                isSelected = activeDrawer == OsdDrawerTab.SPEED_ASPECT,
+                                onClick = {
+                                    activeDrawer = if (activeDrawer == OsdDrawerTab.SPEED_ASPECT) null else OsdDrawerTab.SPEED_ASPECT
+                                }
+                            )
+                            if (route.item.chapters.isNotEmpty()) {
+                                TvActionButton(
+                                    text = "章节",
+                                    compact = true,
+                                    isSelected = activeDrawer == OsdDrawerTab.CHAPTERS,
+                                    onClick = {
+                                        activeDrawer = if (activeDrawer == OsdDrawerTab.CHAPTERS) null else OsdDrawerTab.CHAPTERS
+                                    }
+                                )
+                            }
+                            if (route.item.mediaSources.size > 1) {
+                                TvActionButton(
+                                    text = "版本",
+                                    compact = true,
+                                    isSelected = activeDrawer == OsdDrawerTab.VERSIONS,
+                                    onClick = {
+                                        activeDrawer = if (activeDrawer == OsdDrawerTab.VERSIONS) null else OsdDrawerTab.VERSIONS
+                                    }
+                                )
+                            }
+                            TvActionButton(
+                                text = "信息",
+                                icon = Icons.Default.BugReport,
+                                compact = true,
+                                isSelected = showDiagnostics,
+                                onClick = { showDiagnostics = !showDiagnostics }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvInteractiveSeekBar(
+    positionMs: Long,
+    bufferedPositionMs: Long,
+    durationMs: Long,
+    onSeekTo: (Long) -> Unit,
+    onTogglePlay: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val isFocused by interaction.collectIsFocusedAsState()
+    val barHeight by animateDpAsState(
+        targetValue = if (isFocused) 8.dp else 5.dp,
+        label = "seekBarHeight"
+    )
+    var trackWidthPx by remember { mutableIntStateOf(1) }
+    val density = LocalDensity.current
+
+    // Debounced SeekBar scrubbing so holding Left/Right on SeekBar also glides without HTTP thrashing!
+    var isScrubbingBar by remember { mutableStateOf(false) }
+    var barPreviewPosMs by remember { mutableLongStateOf(positionMs) }
+    var barStepCount by remember { mutableIntStateOf(0) }
+    var barScrubTick by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(isFocused) {
+        if (!isFocused && isScrubbingBar) {
+            isScrubbingBar = false
+            barStepCount = 0
+            onSeekTo(barPreviewPosMs)
+        }
+    }
+
+    LaunchedEffect(isScrubbingBar, barScrubTick) {
+        if (isScrubbingBar) {
+            delay(360L)
+            onSeekTo(barPreviewPosMs)
+            isScrubbingBar = false
+            barStepCount = 0
+        }
+    }
+
+    val effectivePosMs = if (isScrubbingBar) barPreviewPosMs else positionMs
+
+    val progress = if (durationMs > 0L) {
+        (effectivePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    val buffered = if (durationMs > 0L) {
+        (bufferedPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(20.dp)
+                .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
+                .onKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown) {
+                        val maxDur = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                        when (event.key) {
+                            Key.DirectionLeft, Key.DirectionRight -> {
+                                val dir = if (event.key == Key.DirectionRight) 1 else -1
+                                if (!isScrubbingBar) {
+                                    barPreviewPosMs = positionMs
+                                    barStepCount = 0
+                                }
+                                barStepCount += 1
+                                val step = when {
+                                    barStepCount <= 4 -> 15_000L
+                                    barStepCount <= 12 -> 30_000L
+                                    else -> 60_000L
+                                }
+                                barPreviewPosMs = (barPreviewPosMs + dir * step).coerceIn(0L, maxDur)
+                                isScrubbingBar = true
+                                barScrubTick += 1L
+                                true
+                            }
+                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                                if (isScrubbingBar) {
+                                    isScrubbingBar = false
+                                    barStepCount = 0
+                                    onSeekTo(barPreviewPosMs)
+                                } else {
+                                    onTogglePlay()
+                                }
+                                true
+                            }
+                            else -> false
+                        }
+                    } else false
+                }
+                .focusable(interactionSource = interaction),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(barHeight)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (isFocused) Color(0x55FFFFFF) else Color(0x32FFFFFF))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(buffered)
+                        .fillMaxHeight()
+                        .background(Color(0x44FFFFFF))
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progress)
+                        .fillMaxHeight()
+                        .background(if (isFocused) Color.White else OneTvColors.AccentGold)
+                )
+            }
+
+            val thumbSizeDp = if (isFocused) 16.dp else 10.dp
+            val thumbSizePx = with(density) { thumbSizeDp.toPx() }
+            val xOffsetPx = ((trackWidthPx * progress) - thumbSizePx / 2f)
+                .coerceIn(0f, (trackWidthPx - thumbSizePx).coerceAtLeast(0f))
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(xOffsetPx.roundToInt(), 0) }
+                    .size(thumbSizeDp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            val leftHint = if (isFocused) {
+                "${formatDurationMs(effectivePosMs)}  (左右键快进快退 · 确定键暂停/继续)"
+            } else {
+                formatDurationMs(effectivePosMs)
+            }
+            Text(
+                text = leftHint,
+                color = if (isFocused) Color.White else OneTvColors.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "-${formatDurationMs((durationMs - effectivePosMs).coerceAtLeast(0L))} / ${formatDurationMs(durationMs)}",
+                color = OneTvColors.TextSecondary,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun DoviColorDrawerContent(
+    viewModel: MainViewModel,
+    firstFocusRequester: FocusRequester? = null
+) {
+    val settings by viewModel.settingsStore.settings.collectAsState()
+    val exposurePresets = listOf(
+        0.85f to "柔和暗房",
+        1.00f to "自然均衡",
+        1.12f to "客厅适中",
+        1.25f to "通透提亮",
+        1.40f to "强光增亮"
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            text = "杜比视界与画面曝光调节",
+            color = Color.White,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "画面曝光 ${(settings.toneExposureGain * 100).roundToInt()}%",
+                color = OneTvColors.TextMuted,
+                fontSize = 12.sp
+            )
+            val selectedPresetIdx = exposurePresets
+                .indexOfFirst { abs(settings.toneExposureGain - it.first) < 0.03f }
+                .let { if (it >= 0) it else 1 }
+            exposurePresets.forEachIndexed { idx, (value, label) ->
+                val isSelected = abs(settings.toneExposureGain - value) < 0.03f
+                TvActionButton(
+                    text = label,
+                    focusRequester = if (idx == selectedPresetIdx) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = isSelected,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(toneExposureGain = value) }
+                    }
+                )
+            }
+            TvActionButton("-5%", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(toneExposureGain = (it.toneExposureGain - 0.05f).coerceIn(0.70f, 1.80f))
+                }
+            })
+            TvActionButton("+5%", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(toneExposureGain = (it.toneExposureGain + 0.05f).coerceIn(0.70f, 1.80f))
+                }
+            })
+        }
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(DvColorMode.entries) { mode ->
+                TvActionButton(
+                    text = mode.label,
+                    compact = true,
+                    isSelected = settings.dvColorMode == mode,
+                    onClick = {
+                        viewModel.updatePlayerSettings(restartIfNeeded = true) {
+                            it.copy(dvColorMode = mode)
+                        }
+                    }
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("映射曲线", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            TonemapCurve.entries.forEach { curve ->
+                TvActionButton(
+                    text = curve.label,
+                    compact = true,
+                    isSelected = settings.tonemapCurve == curve,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(tonemapCurve = curve) }
+                    }
+                )
+            }
+
+            Spacer(Modifier.width(8.dp))
+            Text("高光上限 ${settings.sdrTargetPeakNits.toInt()} nits", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            TvActionButton("-25", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(sdrTargetPeakNits = (it.sdrTargetPeakNits - 25f).coerceAtLeast(130f))
+                }
+            })
+            TvActionButton("+25", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(sdrTargetPeakNits = (it.sdrTargetPeakNits + 25f).coerceAtMost(400f))
+                }
+            })
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("采样模式", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            GpuSamplerMode.entries.forEach { mode ->
+                TvActionButton(
+                    text = mode.label,
+                    compact = true,
+                    isSelected = settings.gpuSamplerMode == mode,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(gpuSamplerMode = mode) }
+                    }
+                )
+            }
+            TvActionButton(
+                text = if (settings.swapUvChroma) "UV互换: 开" else "UV互换: 关",
+                compact = true,
+                isSelected = settings.swapUvChroma,
+                onClick = {
+                    viewModel.updatePlayerSettings { it.copy(swapUvChroma = !it.swapUvChroma) }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AudioDrawerContent(
+    viewModel: MainViewModel,
+    firstFocusRequester: FocusRequester? = null
+) {
+    val controller = viewModel.playerController
+    val uiState by controller.uiState.collectAsState()
+    val settings by viewModel.settingsStore.settings.collectAsState()
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("音轨选择与音量增益", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        if (uiState.audioTracks.isEmpty()) {
+            Text("当前片源仅包含默认音轨", color = OneTvColors.TextMuted, fontSize = 13.sp)
+        } else {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(uiState.audioTracks, key = { _, it -> it.id }) { idx, track ->
+                    TvActionButton(
+                        text = track.label,
+                        focusRequester = if (idx == 0) firstFocusRequester else null,
+                        compact = true,
+                        isSelected = track.isSelected,
+                        onClick = { controller.selectAudioTrack(track) }
+                    )
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("输出模式", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(com.onetv.model.AudioPassthroughMode.entries) { idx, mode ->
+                    TvActionButton(
+                        text = mode.label,
+                        focusRequester = if (uiState.audioTracks.isEmpty() && idx == 0) firstFocusRequester else null,
+                        compact = true,
+                        isSelected = settings.audioOutputMode == mode,
+                        onClick = {
+                            viewModel.updatePlayerSettings(restartIfNeeded = true) {
+                                it.copy(audioOutputMode = mode)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("人声响度增强", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            listOf(100, 130, 160, 200, 250).forEach { pct ->
+                TvActionButton(
+                    text = "${pct}%",
+                    compact = true,
+                    isSelected = settings.audioBoostPercent == pct,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(audioBoostPercent = pct) }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtitleDrawerContent(
+    viewModel: MainViewModel,
+    firstFocusRequester: FocusRequester? = null
+) {
+    val controller = viewModel.playerController
+    val uiState by controller.uiState.collectAsState()
+    val settings by viewModel.settingsStore.settings.collectAsState()
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("字幕选择与样式调节", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                TvActionButton(
+                    text = "关闭字幕",
+                    focusRequester = if (uiState.subtitleTracks.isEmpty()) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = uiState.subtitlesDisabled,
+                    onClick = { controller.selectSubtitleTrack(null) }
+                )
+            }
+            itemsIndexed(uiState.subtitleTracks, key = { _, it -> it.id }) { idx, sub ->
+                TvActionButton(
+                    text = sub.label,
+                    focusRequester = if (idx == 0) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = sub.isSelected && !uiState.subtitlesDisabled,
+                    onClick = { controller.selectSubtitleTrack(sub) }
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("字号 ${settings.subtitleSizeSp.toInt()}", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            TvActionButton("A-", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(subtitleSizeSp = (it.subtitleSizeSp - 2f).coerceAtLeast(18f))
+                }
+            })
+            TvActionButton("A+", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(subtitleSizeSp = (it.subtitleSizeSp + 2f).coerceAtMost(44f))
+                }
+            })
+
+            Spacer(Modifier.width(6.dp))
+            Text("位置 ${settings.subtitleBottomMarginPercent}%", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            TvActionButton("下移", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent - 2).coerceAtLeast(2))
+                }
+            })
+            TvActionButton("上移", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent + 2).coerceAtMost(24))
+                }
+            })
+
+            Spacer(Modifier.width(6.dp))
+            Text("底框", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            listOf(0f to "无底", 0.40f to "半透", 0.72f to "深色").forEach { (alpha, label) ->
+                TvActionButton(
+                    text = label,
+                    compact = true,
+                    isSelected = abs(settings.subtitleBgOpacity - alpha) < 0.12f,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(subtitleBgOpacity = alpha) }
+                    }
+                )
+            }
+
+            Spacer(Modifier.width(6.dp))
+            Text("颜色", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            listOf(0xFFFFFFFFL to "纯白", 0xFFFFE082L to "暖黄").forEach { (hex, label) ->
+                TvActionButton(
+                    text = label,
+                    compact = true,
+                    isSelected = settings.subtitleColorHex == hex,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(subtitleColorHex = hex) }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedAndAspectDrawerContent(
+    viewModel: MainViewModel,
+    firstFocusRequester: FocusRequester? = null
+) {
+    val controller = viewModel.playerController
+    val uiState by controller.uiState.collectAsState()
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("倍速", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f).forEachIndexed { idx, spd ->
+                TvActionButton(
+                    text = "${spd}x",
+                    focusRequester = if (idx == 1) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = uiState.playbackSpeed == spd,
+                    onClick = { controller.setPlaybackSpeed(spd) }
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("比例", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            VideoAspectMode.entries.forEach { mode ->
+                TvActionButton(
+                    text = mode.label,
+                    compact = true,
+                    isSelected = uiState.aspectMode == mode,
+                    onClick = { controller.setAspectMode(mode) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChaptersDrawerContent(
+    route: ScreenRoute.Player,
+    firstFocusRequester: FocusRequester? = null,
+    onJumpToMs: (Long) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("章节快速跳转", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(route.item.chapters) { idx, ch ->
+                val chTitle = ch.name.ifBlank { "章节 ${idx + 1}" }
+                TvActionButton(
+                    text = "$chTitle · ${formatDurationMs(ch.startPositionMs)}",
+                    focusRequester = if (idx == 0) firstFocusRequester else null,
+                    compact = true,
+                    onClick = { onJumpToMs(ch.startPositionMs) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VersionsDrawerContent(
+    viewModel: MainViewModel,
+    route: ScreenRoute.Player,
+    firstFocusRequester: FocusRequester? = null,
+    onSelected: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("切换片源版本", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(route.item.mediaSources) { idx, src ->
+                val badge = listOf(src.videoSpec.resolutionBadge, src.videoSpec.dynamicRange.badge)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+                val label = if (badge.isNotBlank()) "${src.name} ($badge)" else src.name
+                TvActionButton(
+                    text = label,
+                    focusRequester = if (idx == 0) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = src.id == route.selectedSource.id,
+                    onClick = {
+                        onSelected()
+                        viewModel.startPlayback(route.item, idx, route.episodePlaylist, fromBeginning = false)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodesDrawerContent(
+    viewModel: MainViewModel,
+    route: ScreenRoute.Player,
+    firstFocusRequester: FocusRequester? = null,
+    onSelected: () -> Unit
+) {
+    val settings by viewModel.settingsStore.settings.collectAsState()
+    val listState = rememberLazyListState()
+    val focusIdx = route.currentEpisodeIndex.coerceIn(0, (route.episodePlaylist.size - 1).coerceAtLeast(0))
+    val hasMultipleSeasons = remember(route.episodePlaylist) {
+        route.episodePlaylist.mapNotNull { it.parentIndexNumber }.distinct().size > 1
+    }
+
+    LaunchedEffect(route.item.id, route.episodePlaylist.size) {
+        if (focusIdx > 0) {
+            runCatching { listState.scrollToItem((focusIdx - 1).coerceAtLeast(0)) }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "快速选集 (${focusIdx + 1}/${route.episodePlaylist.size})",
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            TvActionButton(
+                text = if (settings.autoPlayNextEpisode) "播完自动下一集：开" else "播完自动下一集：关",
+                compact = true,
+                isSelected = settings.autoPlayNextEpisode,
+                onClick = {
+                    viewModel.updatePlayerSettings { it.copy(autoPlayNextEpisode = !it.autoPlayNextEpisode) }
+                }
+            )
+        }
+        LazyRow(
+            state = listState,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            itemsIndexed(route.episodePlaylist, key = { _, it -> it.id }) { idx, ep ->
+                val epLabel = when {
+                    hasMultipleSeasons && ep.parentIndexNumber != null && ep.indexNumber != null ->
+                        "S${ep.parentIndexNumber}E${ep.indexNumber} · ${ep.title}"
+                    ep.indexNumber != null ->
+                        "第${ep.indexNumber}集 · ${ep.title}"
+                    else -> ep.title
+                }
+                TvActionButton(
+                    text = epLabel,
+                    focusRequester = if (idx == focusIdx) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = ep.id == route.item.id,
+                    onClick = {
+                        onSelected()
+                        viewModel.selectEpisodeFromPlayer(ep)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerSubtitleOverlay(
+    controller: AdaptivePlayerController,
+    subtitleSizeSp: Float,
+    bottomMarginPercent: Int,
+    bgOpacity: Float,
+    colorHex: Long,
+    modifier: Modifier = Modifier
+) {
+    val activeCues by controller.activeCues.collectAsState()
+    if (activeCues.isEmpty()) return
+
+    val bottomFraction = (bottomMarginPercent / 100f).coerceIn(0.02f, 0.30f)
+    val subTextStyle = remember(subtitleSizeSp, colorHex) {
+        TextStyle(
+            color = Color(colorHex),
+            fontSize = subtitleSizeSp.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            shadow = Shadow(
+                color = Color(0xEE000000),
+                offset = Offset(0f, 2f),
+                blurRadius = 6f
+            )
+        )
+    }
+    Column(
+        modifier = modifier
+            .fillMaxWidth(0.86f)
+            .padding(bottom = (bottomFraction * 520f).dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        activeCues.forEach { cue ->
+            val bmp = cue.bitmap
+            val txt = cue.text?.toString()?.trim()
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxWidth(0.65f)
+                )
+            } else if (!txt.isNullOrEmpty()) {
+                val bgAlpha = bgOpacity.coerceIn(0f, 0.85f)
+                Box(
+                    modifier = if (bgAlpha > 0.02f) {
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = bgAlpha))
+                            .padding(horizontal = 16.dp, vertical = 5.dp)
+                    } else {
+                        Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                    }
+                ) {
+                    Text(text = txt, style = subTextStyle)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerBufferingOverlay(
+    controller: AdaptivePlayerController,
+    modifier: Modifier = Modifier
+) {
+    val speedBytes by controller.networkSpeedBytesPerSec.collectAsState()
+    val speedStr = formatNetworkSpeed(speedBytes)
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xCC09090B))
+            .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 24.dp, vertical = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(34.dp), strokeWidth = 3.dp)
+        Text(
+            text = if (speedStr.isNotEmpty()) "缓冲中 · $speedStr" else "正在缓冲...",
+            color = Color(0xFFE4E4E7),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+@Composable
+private fun PlayerNextEpisodeCountdownOverlay(
+    controller: AdaptivePlayerController,
+    nextEpisode: MediaItemModel,
+    onVisibleChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val timeline by controller.timelineState.collectAsState()
+    val remainingMs = (timeline.durationMs - timeline.positionMs).coerceAtLeast(0L)
+    val shouldShow = timeline.durationMs > 90_000L && remainingMs in 1_000L..12_500L
+
+    LaunchedEffect(shouldShow) {
+        onVisibleChanged(shouldShow)
+    }
+
+    AnimatedVisibility(
+        visible = shouldShow,
+        enter = fadeIn() + slideInVertically { it / 3 },
+        exit = fadeOut(),
+        modifier = modifier
+    ) {
+        val remainSec = ((remainingMs + 500L) / 1000L).coerceAtLeast(1L)
+        val epTag = when {
+            nextEpisode.parentIndexNumber != null && nextEpisode.indexNumber != null ->
+                "S${nextEpisode.parentIndexNumber}E${nextEpisode.indexNumber}"
+            nextEpisode.indexNumber != null -> "第${nextEpisode.indexNumber}集"
+            else -> "下一集"
+        }
+        Column(
+            modifier = Modifier
+                .width(330.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xEB121216))
+                .border(1.5.dp, OneTvColors.AccentGold.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "即将自动播放下一集",
+                    color = OneTvColors.AccentGold,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "${remainSec}s",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text(
+                text = "$epTag · ${nextEpisode.title}",
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            Text(
+                text = "按上键立即播放  ·  按返回键取消连播",
+                color = OneTvColors.TextSecondary,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerDiagnosticsOverlay(
+    controller: AdaptivePlayerController,
+    uiState: PlaybackUiState,
+    toneExposureGain: Float,
+    useGlRenderer: Boolean
+) {
+    val telemetry by controller.sessionBridge.telemetry.collectAsState()
+    val netBytes by controller.networkSpeedBytesPerSec.collectAsState()
+    val droppedFrames by controller.droppedFrames.collectAsState()
+    val netSpeed = formatNetworkSpeed(netBytes)
+    Column(
+        modifier = Modifier
+            .width(450.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xE8101014))
+            .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(14.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = "播放诊断信息",
+            color = Color.White,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        DiagLine("色彩管线", "${telemetry.activeStrategy.title} (曝光 ${(toneExposureGain * 100).roundToInt()}%)")
+        DiagLine(
+            "片源动态范围",
+            "${telemetry.streamDetectedRange.badge} (Profile=${telemetry.detectedDvProfile ?: "-"}, Compat=${telemetry.detectedDvCompatId ?: "-"})"
+        )
+        DiagLine("码流重映射", "${telemetry.videoMimeIn} → ${telemetry.videoMimeOut}")
+        DiagLine("视频解码器", telemetry.decoderName.ifBlank { "正在初始化" })
+        DiagLine("音频解码器", telemetry.audioDecoderName.ifBlank { "PCM / 直通" })
+        if (telemetry.audioOutputSummary.isNotBlank()) {
+            DiagLine("音频输出", telemetry.audioOutputSummary)
+        }
+        DiagLine(
+            "渲染输出",
+            if (useGlRenderer) {
+                "GLES30 3D-LUT (EXT_YUV=${telemetry.glExtYuvTargetActive})"
+            } else {
+                "Hardware Overlay (SurfaceView 直通)"
+            }
+        )
+        DiagLine(
+            "原生加速引擎",
+            if (telemetry.rustNativeCoreActive) "Rust Native (SIMD / RPU / FIR / 拼音)" else "Kotlin 引擎"
+        )
+        DiagLine(
+            "RPU 动态元数据",
+            "${telemetry.parsedRpuFrames} 帧 | L1 Max=${telemetry.currentSceneMaxNits.toInt()} nits"
+        )
+        val mbps = if (uiState.videoBitrateBps > 0) {
+            String.format("%.1f Mbps", uiState.videoBitrateBps / 1_000_000.0)
+        } else "自适应"
+        val speedSuffix = if (netSpeed.isNotEmpty()) " | 网速 $netSpeed" else ""
+        DiagLine(
+            "视频流统计",
+            "${uiState.videoWidth}x${uiState.videoHeight} @ ${String.format("%.2f", uiState.frameRate)}fps | $mbps | 丢帧 $droppedFrames$speedSuffix"
+        )
+    }
+}
+
+@Composable
+private fun DiagLine(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            color = OneTvColors.TextMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.width(105.dp)
+        )
+        Text(
+            text = value,
+            color = Color(0xFFE4E4E7),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End
+        )
+    }
+}

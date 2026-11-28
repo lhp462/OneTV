@@ -1,0 +1,887 @@
+package com.onetv.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.onetv.model.MediaItemType
+import com.onetv.ui.MainViewModel
+import com.onetv.ui.components.LiveWallClockText
+import com.onetv.ui.components.MediaSpecBadgesRow
+import com.onetv.ui.components.TvActionButton
+import com.onetv.ui.components.TvFocusableBox
+import com.onetv.ui.components.TvLandscapeCard
+import com.onetv.ui.components.TvShimmerBlock
+import com.onetv.ui.components.formatDurationMs
+import com.onetv.ui.theme.OneTvColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun ItemDetailScreen(viewModel: MainViewModel) {
+    val state by viewModel.detailState.collectAsState()
+    val servers by viewModel.settingsStore.servers.collectAsState()
+    val skipConfigs by viewModel.settingsStore.skipConfigs.collectAsState()
+    val item = state.item
+    var showSkipEditor by remember(item?.id) { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val playButtonFocus = remember { FocusRequester() }
+    val backButtonFocus = remember { FocusRequester() }
+    val skipEditorFirstFocus = remember { FocusRequester() }
+    val targetEpisodeFocus = remember { FocusRequester() }
+
+    val isShowingSkeleton = item == null ||
+        (state.isLoading && item.type == MediaItemType.EPISODE && !item.seriesId.isNullOrBlank())
+
+    BackHandler(enabled = showSkipEditor) {
+        showSkipEditor = false
+        requestFocusSafely(playButtonFocus)
+    }
+
+    LaunchedEffect(item?.id, isShowingSkeleton) {
+        if (!isShowingSkeleton) {
+            delay(80L)
+            requestFocusSafely(playButtonFocus)
+        }
+    }
+
+    LaunchedEffect(showSkipEditor) {
+        if (showSkipEditor) {
+            delay(60L)
+            requestFocusSafely(skipEditorFirstFocus)
+        }
+    }
+
+    if (isShowingSkeleton || item == null) {
+        DetailScreenSkeleton()
+        return
+    }
+
+    val context = LocalContext.current
+    val selectedSource = item.mediaSources.getOrNull(state.selectedSourceIndex)
+        ?: item.mediaSources.firstOrNull()
+    val seriesTargetEp = if (item.type == MediaItemType.SERIES) {
+        state.resumeTargetEpisode
+            ?: state.episodes.firstOrNull { it.resumePositionMs > 5_000L }
+            ?: state.episodes.firstOrNull { !it.isPlayed }
+            ?: state.episodes.firstOrNull()
+    } else null
+    val activeVideoSpec = selectedSource?.videoSpec ?: seriesTargetEp?.videoSpec ?: item.videoSpec
+    val activeAudioSpec = selectedSource?.audioStreams?.firstOrNull()
+        ?: seriesTargetEp?.primaryAudioSpec
+        ?: item.primaryAudioSpec
+    val remainingMs = if (seriesTargetEp != null && seriesTargetEp.durationMs > 0L) {
+        (seriesTargetEp.durationMs - seriesTargetEp.resumePositionMs).coerceAtLeast(0L)
+    } else {
+        (item.durationMs - item.resumePositionMs).coerceAtLeast(0L)
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(OneTvColors.BackgroundDeep)) {
+        val backdrop = item.backdropUrl ?: item.posterUrl
+        if (!backdrop.isNullOrBlank()) {
+            val backdropReq = remember(backdrop) {
+                ImageRequest.Builder(context)
+                    .data(backdrop)
+                    .size(1280, 720)
+                    .allowRgb565(true)
+                    .build()
+            }
+            AsyncImage(
+                model = backdropReq,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = 0.42f,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.horizontalGradient(
+                        0.0f to Color(0xF509090B),
+                        0.55f to Color(0xDC09090B),
+                        1.0f to Color(0x9909090B)
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color(0x4009090B),
+                        0.65f to Color(0xCC09090B),
+                        1.0f to OneTvColors.BackgroundDeep
+                    )
+                )
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(26.dp)
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        TvActionButton(
+                            text = "← 返回",
+                            focusRequester = backButtonFocus,
+                            compact = true,
+                            onClick = { viewModel.navigateBack() },
+                            modifier = Modifier.onKeyEvent { event ->
+                                if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
+                                    requestFocusSafely(playButtonFocus)
+                                    true
+                                } else false
+                            }
+                        )
+                        if (state.isLoading) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    LiveWallClockText(
+                        remainingDurationMs = remainingMs,
+                        color = OneTvColors.TextSecondary,
+                        fontSizeSp = 13
+                    )
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(34.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(200.dp)
+                            .aspectRatio(2f / 3f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(14.dp))
+                            .background(OneTvColors.BackgroundElevated)
+                    ) {
+                        if (!item.posterUrl.isNullOrBlank()) {
+                            val posterReq = remember(item.posterUrl) {
+                                ImageRequest.Builder(context)
+                                    .data(item.posterUrl)
+                                    .size(400, 600)
+                                    .allowRgb565(true)
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = posterReq,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (!item.logoUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = item.logoUrl,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Fit,
+                                alignment = Alignment.CenterStart,
+                                modifier = Modifier
+                                    .height(64.dp)
+                                    .fillMaxWidth(0.48f)
+                            )
+                        } else {
+                            Text(
+                                text = item.title,
+                                color = Color.White,
+                                fontSize = 34.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (item.originalTitle.isNotBlank() && item.originalTitle != item.title) {
+                            Text(
+                                text = item.originalTitle,
+                                color = OneTvColors.TextMuted,
+                                fontSize = 13.sp
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            val metaParts = buildList {
+                                item.productionYear?.let { add(it.toString()) }
+                                item.communityRating?.takeIf { it > 0f }?.let { add("★ ${String.format("%.1f", it)}") }
+                                if (item.runtimeMinutes > 0) add("${item.runtimeMinutes} 分钟")
+                                item.officialRating?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                if (item.genres.isNotEmpty()) add(item.genres.take(4).joinToString(" / "))
+                            }
+                            if (metaParts.isNotEmpty()) {
+                                Text(
+                                    text = metaParts.joinToString("  ·  "),
+                                    color = Color(0xFFD4D4D8),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+
+                            MediaSpecBadgesRow(
+                                videoSpec = activeVideoSpec,
+                                audioSpec = activeAudioSpec,
+                                serverName = if (servers.size > 1) item.serverName else ""
+                            )
+                        }
+
+                        if (item.tagline.isNotBlank()) {
+                            Text(
+                                text = item.tagline,
+                                color = OneTvColors.TextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        if (item.overview.isNotBlank()) {
+                            Text(
+                                text = item.overview,
+                                color = Color(0xFFA1A1AA),
+                                fontSize = 13.sp,
+                                lineHeight = 21.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth(0.92f)
+                            )
+                        }
+
+                        // High-visibility Currently-Watching Episode Status Strip for TV Series
+                        val epCode = seriesTargetEp?.let { ep ->
+                            val eNum = ep.indexNumber
+                            val sNum = ep.parentIndexNumber
+                            when {
+                                sNum != null && eNum != null && (state.seasons.size > 1 || sNum > 1) -> "S${sNum}E${eNum}"
+                                eNum != null -> "第${eNum}集"
+                                else -> ""
+                            }
+                        }.orEmpty()
+                        val hasSeriesMidProgress = seriesTargetEp != null &&
+                            seriesTargetEp.resumePositionMs > 5_000L &&
+                            (seriesTargetEp.durationMs <= 0L || seriesTargetEp.resumePositionMs < seriesTargetEp.durationMs - 15_000L)
+
+                        if (item.type == MediaItemType.SERIES && seriesTargetEp != null) {
+                            val watchedCountInSeason = state.episodes.count { it.isPlayed }
+                            val epPosInSeason = state.episodes.indexOfFirst { it.id == seriesTargetEp.id }
+                            val seasonPrefix = seriesTargetEp.parentIndexNumber
+                                ?.takeIf { state.seasons.size > 1 || it > 1 }
+                                ?.let { "第${it}季 · " }
+                                .orEmpty()
+                            val epNumLabel = seriesTargetEp.indexNumber?.let { "第 $it 集" } ?: epCode.ifBlank { "当前集" }
+                            val epTitleClean = seriesTargetEp.title
+                                .takeIf { it.isNotBlank() && it != epNumLabel && it != "第${seriesTargetEp.indexNumber}集" }
+                                ?.let { "「$it」" }
+                                .orEmpty()
+                            val progressFrac = when {
+                                seriesTargetEp.durationMs > 0L && seriesTargetEp.resumePositionMs > 0L ->
+                                    (seriesTargetEp.resumePositionMs.toFloat() / seriesTargetEp.durationMs.toFloat()).coerceIn(0f, 1f)
+                                seriesTargetEp.playedPercentage > 0f -> (seriesTargetEp.playedPercentage / 100f).coerceIn(0f, 1f)
+                                else -> 0f
+                            }
+                            val statusMeta = when {
+                                hasSeriesMidProgress && seriesTargetEp.durationMs > 0L ->
+                                    "已看 ${formatDurationMs(seriesTargetEp.resumePositionMs)} / ${formatDurationMs(seriesTargetEp.durationMs)} (${(progressFrac * 100).toInt()}%)"
+                                hasSeriesMidProgress ->
+                                    "已看至 ${formatDurationMs(seriesTargetEp.resumePositionMs)}"
+                                epPosInSeason >= 0 && state.episodes.isNotEmpty() ->
+                                    "本季第 ${epPosInSeason + 1}/${state.episodes.size} 集 · 已看 $watchedCountInSeason 集"
+                                seriesTargetEp.runtimeMinutes > 0 ->
+                                    "时长 ${seriesTargetEp.runtimeMinutes} 分钟"
+                                else -> ""
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.92f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xCC181612))
+                                    .border(1.dp, OneTvColors.AccentGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(OneTvColors.AccentGold)
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = if (hasSeriesMidProgress) "当前在看" else "当前待看",
+                                                color = OneTvColors.FocusInk,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            text = "$seasonPrefix$epNumLabel$epTitleClean",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (statusMeta.isNotBlank()) {
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = statusMeta,
+                                            color = OneTvColors.AccentGold,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                if (hasSeriesMidProgress && progressFrac > 0.01f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(Color(0x30FFFFFF))
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(progressFrac)
+                                                .fillMaxHeight()
+                                                .background(OneTvColors.AccentGold)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(4.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.onKeyEvent { event ->
+                                if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp) {
+                                    if (!focusManager.moveFocus(FocusDirection.Up)) {
+                                        requestFocusSafely(backButtonFocus)
+                                    }
+                                    true
+                                } else false
+                            }
+                        ) {
+                            val playText = when {
+                                item.type == MediaItemType.SERIES && hasSeriesMidProgress && seriesTargetEp != null -> {
+                                    val prefix = if (epCode.isNotBlank()) "继续播放 $epCode" else "继续播放"
+                                    "$prefix · ${formatDurationMs(seriesTargetEp.resumePositionMs)}"
+                                }
+                                item.type == MediaItemType.SERIES && epCode.isNotBlank() -> "播放 $epCode"
+                                item.type == MediaItemType.SERIES -> "播放"
+                                item.resumePositionMs > 5_000L -> "继续播放 ${formatDurationMs(item.resumePositionMs)}"
+                                else -> "播放"
+                            }
+                            TvActionButton(
+                                text = playText,
+                                icon = Icons.Default.PlayArrow,
+                                isPrimary = true,
+                                focusRequester = playButtonFocus,
+                                onClick = {
+                                    if (item.type == MediaItemType.SERIES && seriesTargetEp != null) {
+                                        viewModel.startPlayback(
+                                            item = seriesTargetEp,
+                                            sourceIndex = state.selectedSourceIndex,
+                                            episodePlaylist = state.episodes,
+                                            fromBeginning = !hasSeriesMidProgress
+                                        )
+                                    } else {
+                                        viewModel.startPlayback(
+                                            item = item,
+                                            sourceIndex = state.selectedSourceIndex,
+                                            episodePlaylist = state.episodes
+                                        )
+                                    }
+                                }
+                            )
+
+                            if (item.type == MediaItemType.SERIES && hasSeriesMidProgress && seriesTargetEp != null) {
+                                TvActionButton(
+                                    text = "本集从头",
+                                    icon = Icons.Default.Replay,
+                                    onClick = {
+                                        viewModel.startPlayback(
+                                            item = seriesTargetEp,
+                                            sourceIndex = state.selectedSourceIndex,
+                                            episodePlaylist = state.episodes,
+                                            fromBeginning = true
+                                        )
+                                    }
+                                )
+                            } else if (item.resumePositionMs > 5_000L && item.type != MediaItemType.SERIES) {
+                                TvActionButton(
+                                    text = "从头播放",
+                                    icon = Icons.Default.Replay,
+                                    onClick = {
+                                        viewModel.startPlayback(
+                                            item = item,
+                                            sourceIndex = state.selectedSourceIndex,
+                                            episodePlaylist = state.episodes,
+                                            fromBeginning = true
+                                        )
+                                    }
+                                )
+                            }
+
+                            TvActionButton(
+                                text = if (item.isFavorite) "已收藏" else "收藏",
+                                icon = if (item.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                isSelected = item.isFavorite,
+                                onClick = { viewModel.toggleDetailFavorite() }
+                            )
+
+                            TvActionButton(
+                                text = if (item.isPlayed) "已看" else "标记已看",
+                                icon = Icons.Default.CheckCircle,
+                                isSelected = item.isPlayed,
+                                onClick = { viewModel.toggleDetailPlayed() }
+                            )
+
+                            TvActionButton(
+                                text = "片头片尾",
+                                icon = Icons.Default.SkipNext,
+                                isSelected = showSkipEditor,
+                                onClick = { showSkipEditor = !showSkipEditor }
+                            )
+                        }
+
+                        if (item.mediaSources.size > 1) {
+                            Spacer(Modifier.height(4.dp))
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(item.mediaSources) { idx, src ->
+                                    val sizeGb = if (src.sizeBytes > 0) {
+                                        String.format(" · %.1f GB", src.sizeBytes / 1_073_741_824.0)
+                                    } else ""
+                                    TvActionButton(
+                                        text = "${src.name} (${src.videoSpec.dynamicRange.badge}$sizeGb)",
+                                        compact = true,
+                                        isSelected = idx == state.selectedSourceIndex,
+                                        onClick = { viewModel.selectMediaSourceInDetail(idx) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (showSkipEditor) {
+                            val seriesKey = item.seriesId ?: item.id
+                            val existing = skipConfigs[seriesKey]
+                            var introSec by remember(seriesKey, showSkipEditor) { mutableIntStateOf(existing?.introSkipSec ?: 0) }
+                            var outroSec by remember(seriesKey, showSkipEditor) { mutableIntStateOf(existing?.outroSkipSec ?: 0) }
+
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF16161A))
+                                    .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(12.dp))
+                                    .padding(14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("片头 ${introSec}s", color = Color.White, fontSize = 13.sp)
+                                TvActionButton("-10s", focusRequester = skipEditorFirstFocus, compact = true, onClick = { introSec = (introSec - 10).coerceAtLeast(0) })
+                                TvActionButton("+10s", compact = true, onClick = { introSec = (introSec + 10).coerceAtMost(300) })
+                                Spacer(Modifier.width(6.dp))
+                                Text("片尾 ${outroSec}s", color = Color.White, fontSize = 13.sp)
+                                TvActionButton("-10s", compact = true, onClick = { outroSec = (outroSec - 10).coerceAtLeast(0) })
+                                TvActionButton("+10s", compact = true, onClick = { outroSec = (outroSec + 10).coerceAtMost(300) })
+                                TvActionButton(
+                                    text = "保存",
+                                    isPrimary = true,
+                                    compact = true,
+                                    onClick = {
+                                        viewModel.saveSeriesSkip(seriesKey, introSec, outroSec)
+                                        showSkipEditor = false
+                                        requestFocusSafely(playButtonFocus)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (item.type == MediaItemType.SERIES) {
+                if (state.seasons.isNotEmpty()) {
+                    item {
+                        LazyRow(
+                            contentPadding = PaddingValues(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(state.seasons, key = { it.id }) { season ->
+                                val isWatchingSeason = seriesTargetEp != null && (
+                                    (!seriesTargetEp.seasonId.isNullOrBlank() && seriesTargetEp.seasonId == season.id) ||
+                                        (seriesTargetEp.parentIndexNumber != null && season.indexNumber == seriesTargetEp.parentIndexNumber)
+                                    )
+                                val seasonLabel = if (state.seasons.size > 1 && isWatchingSeason) {
+                                    "${season.title} · 在看"
+                                } else {
+                                    season.title
+                                }
+                                TvActionButton(
+                                    text = seasonLabel,
+                                    compact = true,
+                                    isSelected = season.id == state.selectedSeasonId,
+                                    onClick = { viewModel.selectSeasonInDetail(season.id) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (state.episodes.isNotEmpty()) {
+                    item {
+                        val episodeListState = rememberLazyListState()
+                        val targetEpId = seriesTargetEp?.id
+                        val targetIdx = remember(state.episodes, targetEpId) {
+                            if (targetEpId != null) state.episodes.indexOfFirst { it.id == targetEpId } else -1
+                        }
+                        val watchedCount = remember(state.episodes) {
+                            state.episodes.count { it.isPlayed }
+                        }
+                        LaunchedEffect(state.selectedSeasonId, state.episodes.size, targetEpId) {
+                            runCatching {
+                                if (targetIdx >= 0) {
+                                    episodeListState.scrollToItem((targetIdx - 1).coerceAtLeast(0))
+                                } else {
+                                    episodeListState.scrollToItem(0)
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "剧集 (${state.episodes.size})",
+                                        color = Color.White,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (watchedCount > 0) {
+                                        Text(
+                                            text = "已看 $watchedCount/${state.episodes.size} 集",
+                                            color = OneTvColors.TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    if (seriesTargetEp != null) {
+                                        val curEpShort = when {
+                                            seriesTargetEp.parentIndexNumber != null && seriesTargetEp.indexNumber != null &&
+                                                (state.seasons.size > 1 || seriesTargetEp.parentIndexNumber > 1) ->
+                                                "S${seriesTargetEp.parentIndexNumber}E${seriesTargetEp.indexNumber}"
+                                            seriesTargetEp.indexNumber != null -> "第 ${seriesTargetEp.indexNumber} 集"
+                                            else -> seriesTargetEp.title
+                                        }
+                                        val curProg = if (seriesTargetEp.resumePositionMs > 5_000L) {
+                                            " · 已看 ${formatDurationMs(seriesTargetEp.resumePositionMs)}"
+                                        } else ""
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(OneTvColors.AccentGold.copy(alpha = 0.22f))
+                                                .border(1.dp, OneTvColors.AccentGold.copy(alpha = 0.7f), RoundedCornerShape(50))
+                                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                                        ) {
+                                            Text(
+                                                text = "当前所在：$curEpShort$curProg",
+                                                color = OneTvColors.AccentGold,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (targetIdx >= 0 && state.episodes.size > 3) {
+                                    TvActionButton(
+                                        text = "定位当前集",
+                                        icon = Icons.Default.MyLocation,
+                                        compact = true,
+                                        onClick = {
+                                            coroutineScope.launch {
+                                                runCatching {
+                                                    episodeListState.animateScrollToItem((targetIdx - 1).coerceAtLeast(0))
+                                                }
+                                                delay(80L)
+                                                requestFocusSafely(targetEpisodeFocus)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                            LazyRow(
+                                state = episodeListState,
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(18.dp)
+                            ) {
+                                items(state.episodes, key = { it.id }) { ep ->
+                                    val isCurrentTarget = targetEpId != null && ep.id == targetEpId
+                                    val epNumTag = when {
+                                        ep.indexNumber != null && state.seasons.size > 1 && ep.parentIndexNumber != null ->
+                                            "S${ep.parentIndexNumber}E${String.format("%02d", ep.indexNumber)}"
+                                        ep.indexNumber != null -> "第 ${ep.indexNumber} 集"
+                                        else -> ""
+                                    }
+                                    val epCleanTitle = ep.title
+                                        .takeIf { it.isNotBlank() && it != "第${ep.indexNumber}集" && it != "第 ${ep.indexNumber} 集" }
+                                    val cardTitle = when {
+                                        epNumTag.isNotBlank() && epCleanTitle != null -> "$epNumTag · $epCleanTitle"
+                                        epNumTag.isNotBlank() -> epNumTag
+                                        else -> ep.title
+                                    }
+                                    val highlightLabel = if (ep.resumePositionMs > 5_000L) "当前在看" else "当前待看"
+                                    TvLandscapeCard(
+                                        item = ep,
+                                        focusRequester = if (isCurrentTarget) targetEpisodeFocus else null,
+                                        showServerTag = false,
+                                        isHighlighted = isCurrentTarget,
+                                        episodeCodeOverride = epNumTag,
+                                        highlightBadgeText = highlightLabel,
+                                        titleOverride = cardTitle,
+                                        subtitleOverride = ep.overview.ifBlank { "${ep.runtimeMinutes} 分钟" },
+                                        onClick = {
+                                            viewModel.startPlayback(
+                                                item = ep,
+                                                sourceIndex = 0,
+                                                episodePlaylist = state.episodes
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (item.people.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text("演职员", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Text("点击任意影人可查看其参演作品", color = OneTvColors.TextMuted, fontSize = 12.sp)
+                        }
+                        LazyRow(
+                            contentPadding = PaddingValues(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            items(item.people, key = { "${it.id}_${it.name}_${it.role}" }) { person ->
+                                TvFocusableBox(
+                                    onClick = { viewModel.searchByPerson(person.name, person.id, item.serverId) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    backgroundColor = Color(0x10FFFFFF),
+                                    focusedBackgroundColor = Color(0x24FFFFFF),
+                                    unfocusedBorderColor = Color.Transparent,
+                                    focusedBorderColor = Color.White,
+                                    contentPadding = PaddingValues(12.dp),
+                                    modifier = Modifier.width(120.dp)
+                                ) { isFocused ->
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(72.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFF1F1F25)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (!person.imageUrl.isNullOrBlank()) {
+                                                val avatarReq = remember(person.imageUrl) {
+                                                    ImageRequest.Builder(context)
+                                                        .data(person.imageUrl)
+                                                        .size(160, 160)
+                                                        .allowRgb565(true)
+                                                        .build()
+                                                }
+                                                AsyncImage(
+                                                    model = avatarReq,
+                                                    contentDescription = person.name,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.Person,
+                                                    contentDescription = null,
+                                                    tint = OneTvColors.TextMuted,
+                                                    modifier = Modifier.size(30.dp)
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = person.name,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (isFocused) "查看全部作品" else person.role.ifBlank { person.type },
+                                            color = if (isFocused) OneTvColors.AccentGold else OneTvColors.TextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailScreenSkeleton() {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneTvColors.BackgroundDeep)
+            .padding(horizontal = 48.dp, vertical = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(26.dp)
+    ) {
+        TvShimmerBlock(modifier = Modifier.width(86.dp).height(34.dp), shape = RoundedCornerShape(50))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(34.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            TvShimmerBlock(modifier = Modifier.width(200.dp).aspectRatio(2f / 3f), shape = RoundedCornerShape(14.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                TvShimmerBlock(modifier = Modifier.width(260.dp).height(44.dp), shape = RoundedCornerShape(8.dp))
+                TvShimmerBlock(modifier = Modifier.width(360.dp).height(18.dp), shape = RoundedCornerShape(6.dp))
+                TvShimmerBlock(modifier = Modifier.fillMaxWidth(0.85f).height(64.dp), shape = RoundedCornerShape(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvShimmerBlock(modifier = Modifier.width(160.dp).height(42.dp), shape = RoundedCornerShape(50))
+                    TvShimmerBlock(modifier = Modifier.width(110.dp).height(42.dp), shape = RoundedCornerShape(50))
+                    TvShimmerBlock(modifier = Modifier.width(96.dp).height(42.dp), shape = RoundedCornerShape(50))
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            repeat(4) {
+                TvShimmerBlock(modifier = Modifier.width(256.dp).aspectRatio(16f / 9f), shape = RoundedCornerShape(12.dp))
+            }
+        }
+    }
+}

@@ -1,0 +1,16 @@
+.gradle/
+.idea/
+.kotlin/
+build/
+app/build/
+rust_core/target/
+archive/
+local.properties
+*.iml
+*.jks
+*.keystore
+keystore.properties
+*.apk
+*.aab
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1832 @@
+package com.onetv.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SpaceBar
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.onetv.data.repo.HomeDashboardData
+import com.onetv.model.MediaItemModel
+import com.onetv.model.MediaLibraryView
+import com.onetv.model.MediaServerConfig
+import com.onetv.model.SERVER_SCOPE_ALL
+import com.onetv.model.ServerType
+import com.onetv.ui.MainViewModel
+import com.onetv.ui.NavTab
+import com.onetv.ui.components.LiveWallClockText
+import com.onetv.ui.components.MediaSpecBadgesRow
+import com.onetv.ui.components.SpecBadgePill
+import com.onetv.ui.components.TvActionButton
+import com.onetv.ui.components.TvFocusableBox
+import com.onetv.ui.components.TvLandscapeCard
+import com.onetv.ui.components.TvLibraryCoverCard
+import com.onetv.ui.components.TvPosterCard
+import com.onetv.ui.components.TvShimmerBlock
+import com.onetv.ui.theme.OneTvColors
+import kotlinx.coroutines.delay
+
+fun Modifier.escapeUpToTopNav(
+    focusManager: FocusManager,
+    topNavFocusRequester: FocusRequester?
+): Modifier = this.onKeyEvent { event ->
+    if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp) {
+        val moved = focusManager.moveFocus(FocusDirection.Up)
+        if (!moved && topNavFocusRequester != null) {
+            runCatching { topNavFocusRequester.requestFocus() }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fun requestFocusSafely(requester: FocusRequester?): Boolean {
+    if (requester == null) return false
+    return runCatching {
+        requester.requestFocus()
+        true
+    }.getOrDefault(false)
+}
+
+/**
+ * Floating translucent tvOS / Infuse style top navigation bar.
+ * Sits cleanly over full-bleed cinema backdrops without cutting off the top of the screen.
+ */
+@Composable
+fun OneTvTopNavBar(
+    selectedTab: NavTab?,
+    servers: List<MediaServerConfig>,
+    selectedScope: String,
+    onSelectTab: (NavTab) -> Unit,
+    onOpenServerSwitcher: () -> Unit,
+    onOpenQrModal: () -> Unit,
+    onRefresh: () -> Unit,
+    activeTabFocusRequester: FocusRequester? = null,
+    contentEntryFocusRequester: FocusRequester? = null
+) {
+    val focusManager = LocalFocusManager.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    0.0f to Color(0xCC09090B),
+                    0.68f to Color(0x5509090B),
+                    1.0f to Color.Transparent
+                )
+            )
+            .padding(horizontal = 48.dp, vertical = 20.dp)
+            .onKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
+                    if (!requestFocusSafely(contentEntryFocusRequester)) {
+                        focusManager.moveFocus(FocusDirection.Down)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+    ) {
+        // Left: Minimalist Brand Wordmark + Multi-Server Switcher Pill
+        Row(
+            modifier = Modifier.align(Alignment.CenterStart),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "OneTV",
+                color = Color.White,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.4.sp
+            )
+
+            val scopeLabel = when {
+                servers.isEmpty() -> "添加媒体源"
+                selectedScope == SERVER_SCOPE_ALL && servers.size > 1 -> "全部服务器 (${servers.size})"
+                else -> servers.firstOrNull { it.id == selectedScope }?.name
+                    ?: servers.first().name
+            }
+
+            TvFocusableBox(
+                onClick = onOpenServerSwitcher,
+                shape = RoundedCornerShape(50),
+                focusScale = 1.04f,
+                backgroundColor = Color(0x22FFFFFF),
+                focusedBackgroundColor = OneTvColors.FocusFill,
+                unfocusedBorderColor = Color(0x1CFFFFFF),
+                focusedBorderWidth = 0.dp,
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 6.dp)
+            ) { isFocused ->
+                val fg = if (isFocused) OneTvColors.FocusInk else Color(0xFFE4E4E7)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (servers.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isFocused) OneTvColors.FocusInk else OneTvColors.StatusOnline
+                                )
+                        )
+                    }
+                    Text(
+                        text = scopeLabel,
+                        color = fg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+
+        // Center: Floating Smoked-Glass Segmented Capsule
+        Row(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .clip(RoundedCornerShape(50))
+                .background(Color(0xA6141418))
+                .border(1.dp, Color(0x1CFFFFFF), RoundedCornerShape(50))
+                .padding(horizontal = 5.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val effectiveSelectedTab = selectedTab ?: NavTab.HOME
+            NavTab.entries.forEach { tab ->
+                val selected = effectiveSelectedTab == tab
+                TvFocusableBox(
+                    onClick = { onSelectTab(tab) },
+                    focusRequester = if (selected) activeTabFocusRequester else null,
+                    shape = RoundedCornerShape(50),
+                    focusScale = 1.03f,
+                    backgroundColor = if (selected) Color(0x28FFFFFF) else Color.Transparent,
+                    focusedBackgroundColor = OneTvColors.FocusFill,
+                    unfocusedBorderColor = Color.Transparent,
+                    focusedBorderWidth = 0.dp,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 7.dp)
+                ) { isFocused ->
+                    val tint = when {
+                        isFocused -> OneTvColors.FocusInk
+                        selected -> Color.White
+                        else -> OneTvColors.TextSecondary
+                    }
+                    Text(
+                        text = tab.label,
+                        color = tint,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected || isFocused) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                }
+            }
+        }
+
+        // Right: QR Quick-Setup + Refresh + Clean Wall Clock
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            TvFocusableBox(
+                onClick = onOpenQrModal,
+                shape = CircleShape,
+                backgroundColor = Color(0x1EFFFFFF),
+                focusedBackgroundColor = OneTvColors.FocusFill,
+                unfocusedBorderColor = Color.Transparent,
+                focusedBorderWidth = 0.dp,
+                contentPadding = PaddingValues(8.dp)
+            ) { isFocused ->
+                Icon(
+                    imageVector = Icons.Default.QrCode2,
+                    contentDescription = "手机扫码快配",
+                    tint = if (isFocused) OneTvColors.FocusInk else Color(0xFFE4E4E7),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            TvFocusableBox(
+                onClick = onRefresh,
+                shape = CircleShape,
+                backgroundColor = Color(0x1EFFFFFF),
+                focusedBackgroundColor = OneTvColors.FocusFill,
+                unfocusedBorderColor = Color.Transparent,
+                focusedBorderWidth = 0.dp,
+                contentPadding = PaddingValues(8.dp)
+            ) { isFocused ->
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "刷新",
+                    tint = if (isFocused) OneTvColors.FocusInk else Color(0xFFE4E4E7),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            Spacer(Modifier.width(4.dp))
+            LiveWallClockText(color = Color(0xFFE4E4E7), fontSizeSp = 14)
+        }
+    }
+}
+
+@Composable
+private fun AmbientCinemaBackdrop(targetUrl: String?) {
+    val context = LocalContext.current
+    var settledUrl by remember { mutableStateOf(targetUrl) }
+
+    // Debounce rapid D-Pad focus sweeps (260ms) so holding Left/Right never floods Coil or stalls Mali GPU!
+    LaunchedEffect(targetUrl) {
+        if (settledUrl == null) {
+            settledUrl = targetUrl
+        } else if (targetUrl != settledUrl) {
+            delay(260L)
+            settledUrl = targetUrl
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.74f)
+    ) {
+        Crossfade(
+            targetState = settledUrl,
+            animationSpec = tween(520),
+            label = "cinemaStageBackdrop"
+        ) { bgUrl ->
+            if (!bgUrl.isNullOrBlank()) {
+                val req = remember(bgUrl) {
+                    ImageRequest.Builder(context)
+                        .data(bgUrl)
+                        .size(1280, 720)
+                        .allowRgb565(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = req,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        // Left-to-right editorial vignette for crisp typography legibility
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.horizontalGradient(
+                        0.0f to Color(0xEB09090B),
+                        0.46f to Color(0x9E09090B),
+                        0.82f to Color(0x2609090B),
+                        1.0f to Color(0x1009090B)
+                    )
+                )
+        )
+        // Bottom melt into deep obsidian canvas
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color(0x3809090B),
+                        0.52f to Color(0x4009090B),
+                        0.82f to Color(0xDB09090B),
+                        1.0f to OneTvColors.BackgroundDeep
+                    )
+                )
+        )
+    }
+}
+
+@Composable
+fun HomeDashboardScreen(
+    viewModel: MainViewModel,
+    dashboard: HomeDashboardData,
+    isLoading: Boolean,
+    topNavFocusRequester: FocusRequester? = null,
+    contentEntryFocusRequester: FocusRequester? = null
+) {
+    val focusManager = LocalFocusManager.current
+    val servers by viewModel.settingsStore.servers.collectAsState()
+    val isMultiServer = servers.size > 1
+    var ambientBackdropUrl by remember { mutableStateOf<String?>(null) }
+    var heroIndex by remember { mutableIntStateOf(0) }
+    val localPlayFocus = remember { FocusRequester() }
+    val initialPlayFocus = contentEntryFocusRequester ?: localPlayFocus
+    val savedItemFocus = remember { FocusRequester() }
+    val savedFocusKey = remember { viewModel.savedHomeFocusKey }
+    var requestedInitialFocus by remember { mutableStateOf(false) }
+
+    val homeListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = viewModel.savedHomeScrollIndex,
+        initialFirstVisibleItemScrollOffset = viewModel.savedHomeScrollOffset
+    )
+
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.savedHomeScrollIndex = homeListState.firstVisibleItemIndex
+            viewModel.savedHomeScrollOffset = homeListState.firstVisibleItemScrollOffset
+        }
+    }
+
+    LaunchedEffect(dashboard.heroItems, dashboard.resumeItems.size, dashboard.libraryRows.size) {
+        if (heroIndex >= dashboard.heroItems.size) heroIndex = 0
+        val hasContent = dashboard.heroItems.isNotEmpty() || dashboard.resumeItems.isNotEmpty() || dashboard.libraryRows.isNotEmpty()
+        if (hasContent && !requestedInitialFocus) {
+            requestedInitialFocus = true
+            delay(85L)
+            if (savedFocusKey != null && requestFocusSafely(savedItemFocus)) {
+                // Restored exact focus onto the card the user previously opened!
+            } else {
+                requestFocusSafely(initialPlayFocus)
+            }
+        }
+    }
+
+    // Pause Hero auto-rotation whenever the user has scrolled down or focused a lower poster card!
+    LaunchedEffect(dashboard.heroItems) {
+        if (dashboard.heroItems.size > 1) {
+            while (true) {
+                delay(12_000L)
+                if (homeListState.firstVisibleItemIndex == 0 && ambientBackdropUrl == null) {
+                    heroIndex = (heroIndex + 1) % dashboard.heroItems.size
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneTvColors.BackgroundDeep)
+            .escapeUpToTopNav(focusManager, topNavFocusRequester)
+    ) {
+        // Full-bleed edge-to-edge top cinema stage (debounced & RGB565 memory-capped in isolated composable!)
+        val stageBackdrop = ambientBackdropUrl
+            ?: dashboard.heroItems.getOrNull(heroIndex.coerceAtLeast(0))?.backdropUrl
+            ?: dashboard.heroItems.getOrNull(heroIndex.coerceAtLeast(0))?.posterUrl
+        AmbientCinemaBackdrop(targetUrl = stageBackdrop)
+
+        if (servers.isEmpty() && dashboard.resumeItems.isEmpty()) {
+            MinimalWelcomeStage(viewModel, initialPlayFocus)
+        } else if (isLoading && dashboard.heroItems.isEmpty() && dashboard.libraryRows.isEmpty()) {
+            HomeDashboardSkeleton()
+        } else {
+            val attachEntryToResume = dashboard.heroItems.isEmpty() && dashboard.resumeItems.isNotEmpty()
+            val attachEntryToFirstRow = dashboard.heroItems.isEmpty() && dashboard.resumeItems.isEmpty() && dashboard.nextUpItems.isEmpty()
+            LazyColumn(
+                state = homeListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 74.dp),
+                contentPadding = PaddingValues(top = 12.dp, bottom = 56.dp),
+                verticalArrangement = Arrangement.spacedBy(30.dp)
+            ) {
+                // 1. Open Full-Bleed Hero Stage (NO artificial border box!)
+                if (dashboard.heroItems.isNotEmpty()) {
+                    val safeIdx = heroIndex.coerceIn(0, dashboard.heroItems.lastIndex)
+                    val hero = dashboard.heroItems[safeIdx]
+                    item {
+                        OpenHeroCinemaStage(
+                            item = hero,
+                            showServerName = isMultiServer,
+                            currentIndex = safeIdx,
+                            totalCount = dashboard.heroItems.size,
+                            playFocusRequester = initialPlayFocus,
+                            onPlay = {
+                                viewModel.savedHomeFocusKey = null
+                                viewModel.startPlayback(hero)
+                            },
+                            onDetail = {
+                                viewModel.savedHomeFocusKey = null
+                                viewModel.openItemDetail(hero)
+                            },
+                            onSelectHeroIndex = { idx ->
+                                val wrapped = (idx + dashboard.heroItems.size) % dashboard.heroItems.size
+                                heroIndex = wrapped
+                                ambientBackdropUrl = null
+                            }
+                        )
+                    }
+                }
+
+                // 2. Continue Watching / Playback Records (Merged across all Emby servers + Local)
+                if (dashboard.resumeItems.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SectionHeader(
+                                title = "继续观看",
+                                trailingText = "全部记录",
+                                onTrailingClick = { viewModel.switchMainTab(NavTab.LIBRARIES) }
+                            )
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(18.dp)
+                            ) {
+                                rowItemsIndexed(dashboard.resumeItems, key = { _, it -> "resume_${it.serverId}_${it.id}" }) { idx, item ->
+                                    val cardKey = "resume_${item.serverId}_${item.id}"
+                                    val cardFocusReq = when {
+                                        savedFocusKey == cardKey -> savedItemFocus
+                                        attachEntryToResume && idx == 0 -> initialPlayFocus
+                                        else -> null
+                                    }
+                                    TvLandscapeCard(
+                                        item = item,
+                                        focusRequester = cardFocusReq,
+                                        showServerTag = isMultiServer,
+                                        onClick = {
+                                            viewModel.savedHomeFocusKey = cardKey
+                                            viewModel.openItemDetail(item)
+                                        },
+                                        onFocused = { ambientBackdropUrl = item.backdropUrl ?: item.thumbUrl }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Next Up Episodes
+                if (dashboard.nextUpItems.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SectionHeader(title = "待看新集")
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(18.dp)
+                            ) {
+                                items(dashboard.nextUpItems, key = { "next_${it.serverId}_${it.id}" }) { item ->
+                                    val cardKey = "next_${item.serverId}_${item.id}"
+                                    TvLandscapeCard(
+                                        item = item,
+                                        focusRequester = if (savedFocusKey == cardKey) savedItemFocus else null,
+                                        showServerTag = isMultiServer,
+                                        onClick = {
+                                            viewModel.savedHomeFocusKey = cardKey
+                                            viewModel.openItemDetail(item)
+                                        },
+                                        onFocused = { ambientBackdropUrl = item.backdropUrl ?: item.thumbUrl }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Each Library Poster Shelf
+                items(
+                    items = dashboard.libraryRows,
+                    key = { "row_${it.library.serverId}_${it.library.id}" }
+                ) { row ->
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val rowTitle = if (row.showServerBadge && row.library.serverName.isNotBlank()) {
+                            "${row.library.name} · ${row.library.serverName}"
+                        } else {
+                            row.library.name
+                        }
+                        SectionHeader(
+                            title = rowTitle,
+                            trailingText = "浏览全部",
+                            onTrailingClick = { viewModel.openLibraryCatalog(row.library) }
+                        )
+
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(18.dp)
+                        ) {
+                            val isFirstShelf = attachEntryToFirstRow && dashboard.libraryRows.firstOrNull()?.library?.id == row.library.id
+                            rowItemsIndexed(
+                                items = row.items,
+                                key = { _, it -> "${row.library.serverId}_${row.library.id}_${it.id}" }
+                            ) { idx, media ->
+                                val cardKey = "${row.library.serverId}_${row.library.id}_${media.id}"
+                                val cardFocusReq = when {
+                                    savedFocusKey == cardKey -> savedItemFocus
+                                    isFirstShelf && idx == 0 -> initialPlayFocus
+                                    else -> null
+                                }
+                                TvPosterCard(
+                                    item = media,
+                                    focusRequester = cardFocusReq,
+                                    showServerTag = row.showServerBadge,
+                                    onClick = {
+                                        viewModel.savedHomeFocusKey = cardKey
+                                        viewModel.openItemDetail(media)
+                                    },
+                                    onFocused = { ambientBackdropUrl = media.backdropUrl ?: media.posterUrl }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenHeroCinemaStage(
+    item: MediaItemModel,
+    showServerName: Boolean,
+    currentIndex: Int,
+    totalCount: Int,
+    playFocusRequester: FocusRequester,
+    onPlay: () -> Unit,
+    onDetail: () -> Unit,
+    onSelectHeroIndex: (Int) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(292.dp)
+            .padding(horizontal = 48.dp),
+        verticalArrangement = Arrangement.Bottom
+    ) {
+        if (!item.logoUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = item.logoUrl,
+                contentDescription = item.title,
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.CenterStart,
+                modifier = Modifier
+                    .height(68.dp)
+                    .fillMaxWidth(0.42f)
+            )
+        } else {
+            Text(
+                text = item.title,
+                color = Color.White,
+                fontSize = 36.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(0.68f)
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val metaText = buildList {
+                item.productionYear?.let { add(it.toString()) }
+                item.communityRating?.takeIf { it > 0f }?.let { add("★ ${String.format("%.1f", it)}") }
+                if (item.runtimeMinutes > 0) add("${item.runtimeMinutes} 分钟")
+                item.officialRating?.takeIf { it.isNotBlank() }?.let { add(it) }
+                if (item.genres.isNotEmpty()) add(item.genres.take(3).joinToString(" / "))
+            }.joinToString("  ·  ")
+
+            if (metaText.isNotBlank()) {
+                Text(
+                    text = metaText,
+                    color = Color(0xFFD4D4D8),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            MediaSpecBadgesRow(
+                videoSpec = item.videoSpec,
+                audioSpec = item.primaryAudioSpec,
+                serverName = if (showServerName) item.serverName else ""
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        if (item.overview.isNotBlank()) {
+            Text(
+                text = item.overview,
+                color = OneTvColors.TextSecondary,
+                fontSize = 13.sp,
+                lineHeight = 20.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(0.54f)
+            )
+            Spacer(Modifier.height(18.dp))
+        } else {
+            Spacer(Modifier.height(14.dp))
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvActionButton(
+                    text = if (item.resumePositionMs > 5_000L) "继续播放" else "播放",
+                    icon = Icons.Default.PlayArrow,
+                    isPrimary = true,
+                    focusRequester = playFocusRequester,
+                    onClick = onPlay
+                )
+                TvActionButton(
+                    text = "详情",
+                    onClick = onDetail
+                )
+            }
+
+            if (totalCount > 1) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TvFocusableBox(
+                        onClick = { onSelectHeroIndex(currentIndex - 1) },
+                        shape = CircleShape,
+                        backgroundColor = Color(0x22FFFFFF),
+                        focusedBackgroundColor = OneTvColors.FocusFill,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedBorderWidth = 0.dp,
+                        contentPadding = PaddingValues(6.dp)
+                    ) { isFocused ->
+                        Icon(
+                            imageVector = Icons.Default.ChevronLeft,
+                            contentDescription = "上一部",
+                            tint = if (isFocused) OneTvColors.FocusInk else Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.animateContentSize()
+                    ) {
+                        for (idx in 0 until totalCount) {
+                            val active = idx == currentIndex
+                            Box(
+                                modifier = Modifier
+                                    .height(5.dp)
+                                    .width(if (active) 18.dp else 5.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (active) Color.White else Color(0x48FFFFFF))
+                            )
+                        }
+                    }
+
+                    TvFocusableBox(
+                        onClick = { onSelectHeroIndex(currentIndex + 1) },
+                        shape = CircleShape,
+                        backgroundColor = Color(0x22FFFFFF),
+                        focusedBackgroundColor = OneTvColors.FocusFill,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedBorderWidth = 0.dp,
+                        contentPadding = PaddingValues(6.dp)
+                    ) { isFocused ->
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = "下一部",
+                            tint = if (isFocused) OneTvColors.FocusInk else Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MinimalWelcomeStage(
+    viewModel: MainViewModel,
+    entryFocusRequester: FocusRequester? = null
+) {
+    val localFocus = remember { FocusRequester() }
+    val primaryFocus = entryFocusRequester ?: localFocus
+
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching { primaryFocus.requestFocus() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 64.dp),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(0.58f),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "开始构建你的私人影院",
+                color = Color.White,
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "连接多个 Emby / Jellyfin 服务器、WebDAV 或局域网共享，自动同步观看进度与海报墙。",
+                color = OneTvColors.TextSecondary,
+                fontSize = 14.sp,
+                lineHeight = 22.sp
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvActionButton(
+                    text = "手机扫码添加",
+                    icon = Icons.Default.QrCode2,
+                    isPrimary = true,
+                    focusRequester = primaryFocus,
+                    onClick = { viewModel.setQrModalVisible(true) }
+                )
+                TvActionButton(
+                    text = "手动添加服务器",
+                    icon = Icons.Default.Add,
+                    onClick = { viewModel.switchMainTab(NavTab.SOURCES) }
+                )
+                TvActionButton(
+                    text = "浏览本机存储",
+                    icon = Icons.Default.Folder,
+                    onClick = {
+                        viewModel.saveWebDavOrSmbOrLocalServer(
+                            MediaServerConfig(
+                                id = "local_usb_storage",
+                                name = "本地与 USB 存储",
+                                type = ServerType.LOCAL,
+                                baseUrl = "local://",
+                                isDefaultHome = true
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeDashboardSkeleton() {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(top = 120.dp, start = 48.dp, end = 48.dp),
+        verticalArrangement = Arrangement.spacedBy(28.dp)
+    ) {
+        TvShimmerBlock(
+            modifier = Modifier
+                .fillMaxWidth(0.45f)
+                .height(44.dp),
+            shape = RoundedCornerShape(10.dp)
+        )
+        TvShimmerBlock(
+            modifier = Modifier
+                .fillMaxWidth(0.55f)
+                .height(60.dp),
+            shape = RoundedCornerShape(10.dp)
+        )
+        Spacer(Modifier.height(24.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            repeat(6) {
+                TvShimmerBlock(
+                    modifier = Modifier
+                        .width(152.dp)
+                        .aspectRatio(2f / 3f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 资源库 (Resource Library) Screen:
+ * 1. Multi-Emby filter bar (全部服务器 / Server A / Server B ...)
+ * 2. Prominent Watch History & Continue Watching shelf ("播放记录") right at the top!
+ * 3. All configured Emby / Jellyfin / WebDAV / SMB libraries grouped cleanly by server with 16:9 artwork cards.
+ */
+@Composable
+fun LibrariesOverviewScreen(
+    viewModel: MainViewModel,
+    dashboard: HomeDashboardData,
+    topNavFocusRequester: FocusRequester? = null,
+    contentEntryFocusRequester: FocusRequester? = null
+) {
+    val focusManager = LocalFocusManager.current
+    val servers by viewModel.settingsStore.servers.collectAsState()
+    val filterServerId by viewModel.resourceServerFilterId.collectAsState()
+    val watchHistory by viewModel.resourceWatchHistory.collectAsState()
+    val latencies by viewModel.serverLatenciesMs.collectAsState()
+    val fallbackEntryFocus = remember { FocusRequester() }
+    val entryFocus = contentEntryFocusRequester ?: fallbackEntryFocus
+
+    val displayedGroups = remember(dashboard.serverGroups, filterServerId) {
+        if (filterServerId == null) {
+            dashboard.serverGroups
+        } else {
+            dashboard.serverGroups.filter { it.server.id == filterServerId }
+        }
+    }
+
+    val firstNonEmptyLibGroupId = remember(displayedGroups) {
+        displayedGroups.firstOrNull { it.libraries.isNotEmpty() }?.server?.id
+    }
+    val entryOnHistory = watchHistory.isNotEmpty()
+    val entryOnFirstLibrary = !entryOnHistory && firstNonEmptyLibGroupId != null
+    val entryOnEmptyScanBtn = !entryOnHistory && !entryOnFirstLibrary && servers.isEmpty()
+    val entryOnAddServerBtn = !entryOnHistory && !entryOnFirstLibrary && servers.isNotEmpty()
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneTvColors.BackgroundDeep)
+            .padding(top = 74.dp)
+            .escapeUpToTopNav(focusManager, topNavFocusRequester),
+        contentPadding = PaddingValues(top = 14.dp, bottom = 56.dp),
+        verticalArrangement = Arrangement.spacedBy(28.dp)
+    ) {
+        // Multi-Server Filter Bar + Quick Add Server button
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 48.dp)
+                    .onKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
+                            if (!focusManager.moveFocus(FocusDirection.Down)) {
+                                requestFocusSafely(entryFocus)
+                            }
+                            true
+                        } else false
+                    },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (servers.size > 1) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            TvActionButton(
+                                text = "全部服务器 (${servers.size})",
+                                compact = true,
+                                isSelected = filterServerId == null,
+                                onClick = { viewModel.selectResourceServerFilter(null) }
+                            )
+                        }
+                        items(servers, key = { "res_flt_${it.id}" }) { srv ->
+                            TvActionButton(
+                                text = srv.name,
+                                compact = true,
+                                isSelected = filterServerId == srv.id,
+                                onClick = { viewModel.selectResourceServerFilter(srv.id) }
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "资源库与观看记录",
+                        color = Color.White,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                TvActionButton(
+                    text = "添加服务器",
+                    icon = Icons.Default.Add,
+                    focusRequester = if (entryOnAddServerBtn) entryFocus else null,
+                    compact = true,
+                    onClick = { viewModel.switchMainTab(NavTab.SOURCES) }
+                )
+            }
+        }
+
+        // 1. Unified Watch History & Continue Watching in Resource Library ("播放记录")
+        item {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.onKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
+                        if (!focusManager.moveFocus(FocusDirection.Down) && entryOnHistory) {
+                            requestFocusSafely(entryFocus)
+                        }
+                        true
+                    } else false
+                }
+            ) {
+                SectionHeader(
+                    title = "播放记录",
+                    subtitle = if (watchHistory.isNotEmpty()) "${watchHistory.size} 条最近观看" else null,
+                    trailingText = if (watchHistory.isNotEmpty()) "清空本机记录" else null,
+                    onTrailingClick = if (watchHistory.isNotEmpty()) {
+                        { viewModel.clearLocalWatchHistory() }
+                    } else null
+                )
+
+                if (watchHistory.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 48.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x12FFFFFF))
+                            .padding(horizontal = 22.dp, vertical = 18.dp)
+                    ) {
+                        Text(
+                            text = "暂无最近播放记录。您在任意 Emby 服务器、WebDAV 或本机观看过的影片都会自动同步在此，方便随时续播。",
+                            color = OneTvColors.TextMuted,
+                            fontSize = 13.sp
+                        )
+                    }
+                } else {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        rowItemsIndexed(
+                            items = watchHistory,
+                            key = { _, it -> "res_hist_${it.serverId}_${it.id}" }
+                        ) { idx, item ->
+                            TvLandscapeCard(
+                                item = item,
+                                focusRequester = if (entryOnHistory && idx == 0) entryFocus else null,
+                                showServerTag = servers.size > 1,
+                                onClick = { viewModel.openItemDetail(item) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Multi-Server Library Groups
+        if (servers.isEmpty()) {
+            item {
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 48.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x12FFFFFF))
+                        .padding(28.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("尚未挂载媒体服务器", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            Text("支持同时挂载多个 Emby / Jellyfin 服务器并聚合显示", color = OneTvColors.TextMuted, fontSize = 12.sp)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvActionButton(
+                                text = "手机扫码快配",
+                                icon = Icons.Default.QrCode2,
+                                focusRequester = if (entryOnEmptyScanBtn) entryFocus else null,
+                                isPrimary = true,
+                                compact = true,
+                                onClick = { viewModel.setQrModalVisible(true) }
+                            )
+                            TvActionButton(
+                                text = "手动配置",
+                                compact = true,
+                                onClick = { viewModel.switchMainTab(NavTab.SOURCES) }
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            items(displayedGroups, key = { "srv_grp_${it.server.id}" }) { group ->
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 48.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = group.server.name,
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            SpecBadgePill(group.server.type.displayLabel, OneTvColors.TextSecondary)
+                            val ping = latencies[group.server.id] ?: group.latencyMs
+                            if (ping != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(OneTvColors.StatusOnline)
+                                    )
+                                    Text(
+                                        text = "${ping}ms",
+                                        color = OneTvColors.TextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        if (servers.size > 1) {
+                            TvActionButton(
+                                text = "设为主页视图",
+                                compact = true,
+                                onClick = {
+                                    viewModel.selectServerScope(group.server.id)
+                                    viewModel.switchMainTab(NavTab.HOME)
+                                }
+                            )
+                        }
+                    }
+
+                    if (group.libraries.isEmpty()) {
+                        Text(
+                            text = "正在同步或该服务器暂无可见媒体库",
+                            color = OneTvColors.TextMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 48.dp)
+                        )
+                    } else {
+                        val isEntryGroup = entryOnFirstLibrary && group.server.id == firstNonEmptyLibGroupId
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(18.dp)
+                        ) {
+                            rowItemsIndexed(group.libraries, key = { _, it -> "${group.server.id}_${it.id}" }) { idx, lib ->
+                                TvLibraryCoverCard(
+                                    library = lib,
+                                    focusRequester = if (isEntryGroup && idx == 0) entryFocus else null,
+                                    showServerBadge = false,
+                                    onClick = { viewModel.openLibraryCatalog(lib) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LibraryCatalogGridScreen(
+    viewModel: MainViewModel,
+    library: MediaLibraryView,
+    topBarPadding: Dp = 84.dp,
+    topNavFocusRequester: FocusRequester? = null,
+    contentEntryFocusRequester: FocusRequester? = null
+) {
+    val focusManager = LocalFocusManager.current
+    val items by viewModel.libraryCatalogItems.collectAsState()
+    val totalCount by viewModel.libraryCatalogTotalCount.collectAsState()
+    val hasMore by viewModel.libraryCatalogHasMore.collectAsState()
+    val isLoadingMore by viewModel.isCatalogLoadingMore.collectAsState()
+    val libHistory by viewModel.libraryWatchHistory.collectAsState()
+    val isLoading by viewModel.isCatalogLoading.collectAsState()
+    val activeSort by viewModel.activeCatalogSort.collectAsState()
+    val activeFilter by viewModel.activeCatalogFilter.collectAsState()
+
+    val localCardFocus = remember { FocusRequester() }
+    val firstCardFocus = if (items.isNotEmpty()) (contentEntryFocusRequester ?: localCardFocus) else localCardFocus
+    val savedCardFocus = remember { FocusRequester() }
+    val filterFirstFocus = remember { FocusRequester() }
+    var pendingRestoreFocusKey by remember { mutableStateOf(viewModel.savedCatalogFocusKey) }
+    var restoredInitialFocus by remember { mutableStateOf(false) }
+    val backBtnFocus = if (items.isEmpty()) (contentEntryFocusRequester ?: remember { FocusRequester() }) else remember { FocusRequester() }
+    val showFilterRow = activeSort != "RECENT_PLAYED" && library.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN)
+
+    val gridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = viewModel.savedCatalogScrollIndex,
+        initialFirstVisibleItemScrollOffset = viewModel.savedCatalogScrollOffset
+    )
+
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.savedCatalogScrollIndex = gridState.firstVisibleItemIndex
+            viewModel.savedCatalogScrollOffset = gridState.firstVisibleItemScrollOffset
+        }
+    }
+
+    // Reset grid scroll to top whenever user explicitly switches sort or filter!
+    var initializedSortFilter by remember { mutableStateOf(false) }
+    LaunchedEffect(activeSort, activeFilter) {
+        if (initializedSortFilter) {
+            pendingRestoreFocusKey = null
+            runCatching { gridState.scrollToItem(0) }
+        } else {
+            initializedSortFilter = true
+        }
+    }
+
+    // Infinite scroll: auto-load next 60-item page whenever cursor nears bottom of grid!
+    LaunchedEffect(gridState, items.size, hasMore) {
+        snapshotFlow {
+            gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        }.collect { lastVisible ->
+            if (hasMore && items.isNotEmpty() && lastVisible >= items.size - 12) {
+                viewModel.loadNextLibraryCatalogPage()
+            }
+        }
+    }
+
+    LaunchedEffect(items.isNotEmpty()) {
+        if (items.isNotEmpty() && !restoredInitialFocus) {
+            restoredInitialFocus = true
+            delay(80L)
+            if (pendingRestoreFocusKey != null && requestFocusSafely(savedCardFocus)) {
+                pendingRestoreFocusKey = null
+            } else {
+                requestFocusSafely(firstCardFocus)
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneTvColors.BackgroundDeep)
+            .padding(top = topBarPadding, start = 48.dp, end = 48.dp)
+            .escapeUpToTopNav(focusManager, topNavFocusRequester)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp)
+                .onKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
+                        if (!focusManager.moveFocus(FocusDirection.Down)) {
+                            if (showFilterRow && requestFocusSafely(filterFirstFocus)) {
+                                // Landed cleanly on filter bar
+                            } else if (items.isNotEmpty()) {
+                                requestFocusSafely(firstCardFocus)
+                            }
+                        }
+                        true
+                    } else false
+                },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TvActionButton(
+                    text = "← 返回",
+                    focusRequester = backBtnFocus,
+                    compact = true,
+                    onClick = { viewModel.navigateBack() }
+                )
+                Text(
+                    text = library.name,
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                if (library.serverName.isNotBlank()) {
+                    SpecBadgePill(library.serverName, OneTvColors.TextSecondary)
+                }
+                val countLabel = if (totalCount > items.size && activeSort != "RECENT_PLAYED") {
+                    "已载入 ${items.size} / 共 $totalCount 部"
+                } else {
+                    "${items.size} 部"
+                }
+                Text(
+                    text = countLabel,
+                    color = OneTvColors.TextMuted,
+                    fontSize = 12.sp
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                listOf(
+                    "DateCreated,SortName" to "最新添加",
+                    "RECENT_PLAYED" to "播放记录 (${libHistory.size})",
+                    "CommunityRating,DateCreated" to "高分优先",
+                    "ProductionYear,SortName" to "按年份",
+                    "SortName" to "名称 A-Z"
+                ).forEach { (sortKey, label) ->
+                    TvActionButton(
+                        text = label,
+                        compact = true,
+                        isSelected = activeSort == sortKey,
+                        onClick = {
+                            viewModel.savedCatalogScrollIndex = 0
+                            viewModel.savedCatalogScrollOffset = 0
+                            viewModel.savedCatalogFocusKey = null
+                            viewModel.reloadLibraryCatalog(library, sortKey, activeFilter)
+                        }
+                    )
+                }
+            }
+        }
+
+        if (showFilterRow) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp)
+                    .onKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
+                            if (!focusManager.moveFocus(FocusDirection.Down) && items.isNotEmpty()) {
+                                requestFocusSafely(firstCardFocus)
+                            }
+                            true
+                        } else false
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("筛选", color = OneTvColors.TextMuted, fontSize = 12.sp)
+                listOf(
+                    "ALL" to "全部",
+                    "UNPLAYED" to "未观看",
+                    "4K" to "4K 超清",
+                    "FAVORITE" to "已收藏"
+                ).forEachIndexed { idx, (filterKey, label) ->
+                    TvActionButton(
+                        text = label,
+                        focusRequester = if (idx == 0) filterFirstFocus else null,
+                        compact = true,
+                        isSelected = activeFilter == filterKey,
+                        onClick = {
+                            viewModel.savedCatalogScrollIndex = 0
+                            viewModel.savedCatalogScrollOffset = 0
+                            viewModel.savedCatalogFocusKey = null
+                            viewModel.reloadLibraryCatalog(library, activeSort, filterKey)
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+
+        if (isLoading && items.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(34.dp))
+            }
+        } else if (items.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (activeSort == "RECENT_PLAYED") "该媒体库暂无播放记录" else "暂无符合条件的影片内容",
+                    color = OneTvColors.TextMuted,
+                    fontSize = 14.sp
+                )
+            }
+        } else {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Adaptive(minSize = 148.dp),
+                contentPadding = PaddingValues(top = 6.dp, bottom = 52.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                itemsIndexed(items, key = { _, it -> "${it.serverId}_${it.id}" }) { index, media ->
+                    val cardKey = "${media.serverId}_${media.id}"
+                    val cardFocusReq = when {
+                        pendingRestoreFocusKey == cardKey -> savedCardFocus
+                        index == 0 -> firstCardFocus
+                        else -> null
+                    }
+                    TvPosterCard(
+                        item = media,
+                        focusRequester = cardFocusReq,
+                        onClick = {
+                            viewModel.savedCatalogFocusKey = cardKey
+                            viewModel.openItemDetail(media)
+                        }
+                    )
+                }
+
+                if (isLoadingMore) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "正在加载更多影片...",
+                                color = OneTvColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun GlobalSearchScreen(
+    viewModel: MainViewModel,
+    topNavFocusRequester: FocusRequester? = null,
+    contentEntryFocusRequester: FocusRequester? = null
+) {
+    val focusManager = LocalFocusManager.current
+    val query by viewModel.searchQuery.collectAsState()
+    val serverFilterId by viewModel.searchServerFilterId.collectAsState()
+    val servers by viewModel.settingsStore.servers.collectAsState()
+    val results by viewModel.searchResults.collectAsState()
+    val recentSearches by viewModel.recentSearches.collectAsState()
+    val indexedCount by viewModel.indexedMediaCount.collectAsState()
+    val isSearching by viewModel.isSearching.collectAsState()
+    var showSystemInput by remember { mutableStateOf(false) }
+    val localKeyAFocus = remember { FocusRequester() }
+    val keyAFocus = contentEntryFocusRequester ?: localKeyAFocus
+    val systemInputFocus = remember { FocusRequester() }
+    val firstResultFocus = remember { FocusRequester() }
+    val savedResultFocus = remember { FocusRequester() }
+    var pendingSearchRestoreKey by remember { mutableStateOf(viewModel.savedSearchFocusKey) }
+
+    BackHandler(enabled = showSystemInput) {
+        showSystemInput = false
+        requestFocusSafely(keyAFocus)
+    }
+
+    LaunchedEffect(showSystemInput) {
+        if (showSystemInput) {
+            delay(60L)
+            requestFocusSafely(systemInputFocus)
+        }
+    }
+
+    val searchGridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = viewModel.savedSearchScrollIndex,
+        initialFirstVisibleItemScrollOffset = viewModel.savedSearchScrollOffset
+    )
+
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.savedSearchScrollIndex = searchGridState.firstVisibleItemIndex
+            viewModel.savedSearchScrollOffset = searchGridState.firstVisibleItemScrollOffset
+        }
+    }
+
+    LaunchedEffect(results.firstOrNull()?.id) {
+        if (results.isNotEmpty() && pendingSearchRestoreKey != null) {
+            delay(80L)
+            if (requestFocusSafely(savedResultFocus)) {
+                pendingSearchRestoreKey = null
+            }
+        }
+    }
+
+    val keysRows = remember {
+        listOf(
+            listOf("A", "B", "C", "D", "E", "F", "G"),
+            listOf("H", "I", "J", "K", "L", "M", "N"),
+            listOf("O", "P", "Q", "R", "S", "T", "U"),
+            listOf("V", "W", "X", "Y", "Z", "0", "1"),
+            listOf("2", "3", "4", "5", "6", "7", "8", "9")
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneTvColors.BackgroundDeep)
+            .padding(top = 84.dp, start = 48.dp, end = 48.dp, bottom = 28.dp)
+            .escapeUpToTopNav(focusManager, topNavFocusRequester),
+        horizontalArrangement = Arrangement.spacedBy(32.dp)
+    ) {
+        // Left: Clean TV Remote Alphanumeric Pad
+        Column(
+            modifier = Modifier
+                .width(308.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF121216))
+                .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(18.dp))
+                .padding(20.dp)
+                .onKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) {
+                        val hasRightTarget = results.isNotEmpty() || (query.isBlank() && recentSearches.isNotEmpty())
+                        if (!focusManager.moveFocus(FocusDirection.Right) && hasRightTarget) {
+                            requestFocusSafely(firstResultFocus)
+                        }
+                        true
+                    } else false
+                },
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF1A1A20))
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = query.ifBlank { "输入片名或首字母..." },
+                    color = if (query.isBlank()) OneTvColors.TextMuted else Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TvActionButton(
+                    text = "空格",
+                    icon = Icons.Default.SpaceBar,
+                    compact = true,
+                    onClick = { viewModel.updateSearchQuery("$query ") }
+                )
+                TvActionButton(
+                    text = "退格",
+                    icon = Icons.AutoMirrored.Filled.Backspace,
+                    compact = true,
+                    onClick = {
+                        if (query.isNotEmpty()) viewModel.updateSearchQuery(query.dropLast(1))
+                    }
+                )
+                TvActionButton(
+                    text = "清空",
+                    icon = Icons.Default.DeleteSweep,
+                    compact = true,
+                    onClick = { viewModel.updateSearchQuery("") }
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                keysRows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        row.forEach { ch ->
+                            TvFocusableBox(
+                                onClick = { viewModel.updateSearchQuery(query + ch) },
+                                focusRequester = if (ch == "A") keyAFocus else null,
+                                shape = RoundedCornerShape(8.dp),
+                                focusScale = 1.08f,
+                                backgroundColor = Color(0x16FFFFFF),
+                                focusedBackgroundColor = OneTvColors.FocusFill,
+                                unfocusedBorderColor = Color.Transparent,
+                                focusedBorderWidth = 0.dp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                            ) { isFocused ->
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = ch,
+                                        color = if (isFocused) OneTvColors.FocusInk else Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(2.dp))
+            TvActionButton(
+                text = if (showSystemInput) "收起中文输入法" else "唤起系统中文输入",
+                icon = Icons.Default.Keyboard,
+                compact = true,
+                onClick = { showSystemInput = !showSystemInput }
+            )
+            if (showSystemInput) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = {
+                        pendingSearchRestoreKey = null
+                        viewModel.updateSearchQuery(it)
+                    },
+                    singleLine = true,
+                    placeholder = { Text("输入中文片名", fontSize = 12.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.White,
+                        unfocusedBorderColor = OneTvColors.GlassBorder,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(systemInputFocus)
+                )
+            }
+        }
+
+        // Right: Multi-Emby Search Results
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .onKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionLeft) {
+                        if (!focusManager.moveFocus(FocusDirection.Left)) {
+                            requestFocusSafely(keyAFocus)
+                        }
+                        true
+                    } else false
+                }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isSearching) "正在搜索..." else "搜索结果 (${results.size})",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                if (servers.size > 1) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            TvActionButton(
+                                text = "全部",
+                                compact = true,
+                                isSelected = serverFilterId == null,
+                                onClick = { viewModel.updateSearchQuery(query, null) }
+                            )
+                        }
+                        items(servers, key = { "srch_${it.id}" }) { srv ->
+                            TvActionButton(
+                                text = srv.name,
+                                compact = true,
+                                isSelected = serverFilterId == srv.id,
+                                onClick = { viewModel.updateSearchQuery(query, srv.id) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            if (query.isBlank()) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val idxText = if (indexedCount > 0) {
+                            "已建立本地索引 $indexedCount 部 · 支持中文拼音首字母（如 WBSYS）与英文单词首字母秒搜"
+                        } else {
+                            "正在后台构建拼音与首字母检索索引..."
+                        }
+                        SpecBadgePill(
+                            text = if (indexedCount > 0) "索引就绪" else "索引构建中",
+                            accentColor = if (indexedCount > 0) OneTvColors.StatusOnline else OneTvColors.AccentGold,
+                            filled = true
+                        )
+                        Text(
+                            text = idxText,
+                            color = OneTvColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    if (recentSearches.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.History,
+                                        contentDescription = null,
+                                        tint = OneTvColors.TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "最近搜索",
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                TvActionButton(
+                                    text = "清空历史",
+                                    compact = true,
+                                    onClick = { viewModel.clearRecentSearches() }
+                                )
+                            }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                rowItemsIndexed(recentSearches, key = { _, term -> "recent_$term" }) { idx, term ->
+                                    TvActionButton(
+                                        text = term,
+                                        focusRequester = if (idx == 0) firstResultFocus else null,
+                                        compact = true,
+                                        onClick = { viewModel.updateSearchQuery(term) }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x10FFFFFF))
+                                .padding(24.dp)
+                        ) {
+                            Text(
+                                text = "在左侧输入拼音首字母（如输入 WBSYS 找《我不是药神》）或英文首字母（如 LOTR / DH），支持多台 Emby 服务器聚合瞬时检索。",
+                                color = OneTvColors.TextMuted,
+                                fontSize = 13.sp,
+                                lineHeight = 20.sp
+                            )
+                        }
+                    }
+                }
+            } else if (results.isEmpty() && !isSearching) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("未找到匹配的影视内容", color = OneTvColors.TextMuted, fontSize = 14.sp)
+                }
+            } else {
+                LazyVerticalGrid(
+                    state = searchGridState,
+                    columns = GridCells.Adaptive(minSize = 146.dp),
+                    contentPadding = PaddingValues(bottom = 36.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    itemsIndexed(results, key = { _, it -> "${it.serverId}_${it.id}" }) { idx, item ->
+                        val cardKey = "${item.serverId}_${item.id}"
+                        val cardFocusReq = when {
+                            pendingSearchRestoreKey == cardKey -> savedResultFocus
+                            idx == 0 -> firstResultFocus
+                            else -> null
+                        }
+                        TvPosterCard(
+                            item = item,
+                            focusRequester = cardFocusReq,
+                            showServerTag = servers.size > 1,
+                            onClick = {
+                                viewModel.savedSearchFocusKey = cardKey
+                                viewModel.openItemDetail(item)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(
+    title: String,
+    subtitle: String? = null,
+    trailingText: String? = null,
+    onTrailingClick: (() -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 48.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    color = OneTvColors.TextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
+            }
+        }
+
+        if (trailingText != null && onTrailingClick != null) {
+            TvActionButton(
+                text = trailingText,
+                compact = true,
+                onClick = onTrailingClick
+            )
+        }
+    }
+}

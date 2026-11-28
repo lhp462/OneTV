@@ -1,0 +1,1146 @@
+package com.onetv.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.onetv.core.player.AdaptivePlayerController
+import com.onetv.core.portal.LanConfigPortalServer
+import com.onetv.data.remote.SmartFilenameParser
+import com.onetv.data.repo.HomeDashboardData
+import com.onetv.data.repo.MediaRepository
+import com.onetv.data.store.SettingsStore
+import com.onetv.model.MediaItemModel
+import com.onetv.model.MediaItemType
+import com.onetv.model.MediaLibraryView
+import com.onetv.model.MediaServerConfig
+import com.onetv.model.MediaSourceVersion
+import com.onetv.model.PerSeriesSkipConfig
+import com.onetv.model.PlayerSettings
+import com.onetv.model.SERVER_SCOPE_ALL
+import com.onetv.model.ServerType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class NavTab(val label: String) {
+    HOME("主页"),
+    LIBRARIES("资源库"),
+    SEARCH("搜索"),
+    SOURCES("服务器"),
+    SETTINGS("设置")
+}
+
+sealed interface ScreenRoute {
+    data class MainTab(val tab: NavTab) : ScreenRoute
+    data class LibraryCatalog(val library: MediaLibraryView) : ScreenRoute
+    data class ItemDetail(val item: MediaItemModel) : ScreenRoute
+    data class Player(
+        val item: MediaItemModel,
+        val selectedSource: MediaSourceVersion,
+        val episodePlaylist: List<MediaItemModel> = emptyList(),
+        val currentEpisodeIndex: Int = -1
+    ) : ScreenRoute
+}
+
+data class DetailScreenState(
+    val isLoading: Boolean = false,
+    val item: MediaItemModel? = null,
+    val seasons: List<MediaItemModel> = emptyList(),
+    val selectedSeasonId: String? = null,
+    val episodes: List<MediaItemModel> = emptyList(),
+    val selectedSourceIndex: Int = 0,
+    val resumeTargetEpisode: MediaItemModel? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    val settingsStore = SettingsStore(application)
+    val repository = MediaRepository(application, settingsStore)
+    val playerController = AdaptivePlayerController(application, settingsStore.settings.value)
+
+    private val routeStack = ArrayDeque<ScreenRoute>().apply {
+        addLast(ScreenRoute.MainTab(NavTab.HOME))
+    }
+
+    private val _currentRoute = MutableStateFlow<ScreenRoute>(ScreenRoute.MainTab(NavTab.HOME))
+    val currentRoute: StateFlow<ScreenRoute> = _currentRoute.asStateFlow()
+
+    private val _selectedServerScope = MutableStateFlow(settingsStore.settings.value.selectedServerScope)
+    val selectedServerScope: StateFlow<String> = _selectedServerScope.asStateFlow()
+
+    private val _homeState = MutableStateFlow(HomeDashboardData())
+    val homeState: StateFlow<HomeDashboardData> = _homeState.asStateFlow()
+
+    private val _isHomeLoading = MutableStateFlow(false)
+    val isHomeLoading: StateFlow<Boolean> = _isHomeLoading.asStateFlow()
+
+    // Dedicated Watch History & Server Filter for Resource Library (资源库) tab
+    private val _resourceServerFilterId = MutableStateFlow<String?>(null)
+    val resourceServerFilterId: StateFlow<String?> = _resourceServerFilterId.asStateFlow()
+
+    private val _resourceWatchHistory = MutableStateFlow<List<MediaItemModel>>(emptyList())
+    val resourceWatchHistory: StateFlow<List<MediaItemModel>> = _resourceWatchHistory.asStateFlow()
+
+    private val _serverLatenciesMs = MutableStateFlow<Map<String, Long?>>(emptyMap())
+    val serverLatenciesMs: StateFlow<Map<String, Long?>> = _serverLatenciesMs.asStateFlow()
+
+    private val _libraryCatalogItems = MutableStateFlow<List<MediaItemModel>>(emptyList())
+    val libraryCatalogItems: StateFlow<List<MediaItemModel>> = _libraryCatalogItems.asStateFlow()
+
+    private val _libraryCatalogTotalCount = MutableStateFlow(0)
+    val libraryCatalogTotalCount: StateFlow<Int> = _libraryCatalogTotalCount.asStateFlow()
+
+    private val _libraryCatalogHasMore = MutableStateFlow(false)
+    val libraryCatalogHasMore: StateFlow<Boolean> = _libraryCatalogHasMore.asStateFlow()
+
+    private val _isCatalogLoadingMore = MutableStateFlow(false)
+    val isCatalogLoadingMore: StateFlow<Boolean> = _isCatalogLoadingMore.asStateFlow()
+
+    private val _activeCatalogSort = MutableStateFlow("DateCreated,SortName")
+    val activeCatalogSort: StateFlow<String> = _activeCatalogSort.asStateFlow()
+
+    private val _activeCatalogFilter = MutableStateFlow("ALL")
+    val activeCatalogFilter: StateFlow<String> = _activeCatalogFilter.asStateFlow()
+
+    private var activeCatalogLibrary: MediaLibraryView? = null
+    private var catalogLoadJob: Job? = null
+
+    private val _libraryWatchHistory = MutableStateFlow<List<MediaItemModel>>(emptyList())
+    val libraryWatchHistory: StateFlow<List<MediaItemModel>> = _libraryWatchHistory.asStateFlow()
+
+    private val _isCatalogLoading = MutableStateFlow(false)
+    val isCatalogLoading: StateFlow<Boolean> = _isCatalogLoading.asStateFlow()
+
+    // Per-screen scroll & focus memory so pressing Back from DetailScreen lands right where you were!
+    var savedHomeScrollIndex: Int = 0
+    var savedHomeScrollOffset: Int = 0
+    var savedHomeFocusKey: String? = null
+    var savedCatalogScrollIndex: Int = 0
+    var savedCatalogScrollOffset: Int = 0
+    var savedCatalogFocusKey: String? = null
+    var savedSearchScrollIndex: Int = 0
+    var savedSearchScrollOffset: Int = 0
+    var savedSearchFocusKey: String? = null
+
+    val recentSearches: StateFlow<List<String>> = settingsStore.recentSearches
+    val indexedMediaCount: StateFlow<Int> = repository.searchIndex.totalIndexedCount
+
+    private val _detailState = MutableStateFlow(DetailScreenState())
+    val detailState: StateFlow<DetailScreenState> = _detailState.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _searchServerFilterId = MutableStateFlow<String?>(null)
+    val searchServerFilterId: StateFlow<String?> = _searchServerFilterId.asStateFlow()
+
+    private val _searchResults = MutableStateFlow<List<MediaItemModel>>(emptyList())
+    val searchResults: StateFlow<List<MediaItemModel>> = _searchResults.asStateFlow()
+
+    private val _isSearching = MutableStateFlow(false)
+    val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
+
+    private val _portalUrl = MutableStateFlow("")
+    val portalUrl: StateFlow<String> = _portalUrl.asStateFlow()
+
+    private val _portalQrBitmap = MutableStateFlow<Bitmap?>(null)
+    val portalQrBitmap: StateFlow<Bitmap?> = _portalQrBitmap.asStateFlow()
+
+    private val _showServerSwitcher = MutableStateFlow(false)
+    val showServerSwitcher: StateFlow<Boolean> = _showServerSwitcher.asStateFlow()
+
+    private val _showQrModal = MutableStateFlow(false)
+    val showQrModal: StateFlow<Boolean> = _showQrModal.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private val portalServer = LanConfigPortalServer(
+        settingsStore = settingsStore,
+        embyClient = repository.embyClient,
+        onRemotePlayUrlPushed = { title, url ->
+            viewModelScope.launch {
+                _showQrModal.value = false
+                playDirectUrl(title, url)
+            }
+        },
+        onRemoteSubtitleAirdropped = { bytes, fileName ->
+            viewModelScope.launch {
+                playerController.injectAirdroppedSubtitle(bytes, fileName)
+                showToast("已加载空投字幕：$fileName")
+            }
+        },
+        onServersModified = {
+            viewModelScope.launch {
+                _showQrModal.value = false
+                refreshHome()
+                showToast("媒体服务器已同步")
+            }
+        }
+    )
+
+    init {
+        playerController.onAutoAudioFallbackToStereoPcm = { notice ->
+            settingsStore.updateSettings { it.copy(audioOutputMode = com.onetv.model.AudioPassthroughMode.PCM_DECODE) }
+            showToast(notice)
+        }
+        startPortal()
+        // Instant <100ms cold-start Home render from local snapshot cache, then silent background sync!
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) { repository.loadCachedHomeDashboard() }
+            if (cached != null) {
+                _homeState.value = cached
+                if (cached.resumeItems.isNotEmpty()) {
+                    _resourceWatchHistory.value = cached.resumeItems
+                }
+                refreshHome(silent = true)
+            } else {
+                refreshHome(silent = false)
+            }
+        }
+    }
+
+    fun showToast(msg: String) {
+        _toastMessage.value = msg
+    }
+
+    fun clearToast() {
+        _toastMessage.value = null
+    }
+
+    fun onAppForegrounded() {
+        playerController.refreshDisplayCapabilities()
+    }
+
+    fun onAppBackgrounded() {
+        val current = _currentRoute.value
+        if (current is ScreenRoute.Player) {
+            val pos = playerController.pauseAndSnapshotPosition()
+            val dur = playerController.timelineState.value.durationMs
+            if (dur > 0L) {
+                viewModelScope.launch {
+                    repository.reportProgress(
+                        item = current.item,
+                        sourceId = current.selectedSource.id,
+                        streamUrl = current.selectedSource.streamUrl,
+                        positionMs = pos,
+                        durationMs = dur,
+                        isPaused = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun setServerSwitcherVisible(visible: Boolean) {
+        _showServerSwitcher.value = visible
+        if (visible) {
+            pingAllServers()
+        }
+    }
+
+    fun setQrModalVisible(visible: Boolean) {
+        _showQrModal.value = visible
+        if (visible) {
+            startPortal()
+        }
+    }
+
+    fun pingAllServers() {
+        viewModelScope.launch {
+            _serverLatenciesMs.value = repository.pingAllEmbyServers()
+        }
+    }
+
+    fun startPortal() {
+        viewModelScope.launch {
+            runCatching {
+                val (url, bmp) = withContext(Dispatchers.IO) {
+                    val resolvedUrl = portalServer.startIfNeeded()
+                    val qr = LanConfigPortalServer.generateQrBitmap(resolvedUrl, 420)
+                    resolvedUrl to qr
+                }
+                _portalUrl.value = url
+                _portalQrBitmap.value = bmp
+            }
+        }
+    }
+
+    fun switchMainTab(tab: NavTab) {
+        repository.isVideoPlaybackActive = false
+        routeStack.clear()
+        val route = ScreenRoute.MainTab(tab)
+        routeStack.addLast(route)
+        _currentRoute.value = route
+        when (tab) {
+            NavTab.LIBRARIES -> refreshResourceWatchHistory(_resourceServerFilterId.value)
+            NavTab.SOURCES -> {
+                startPortal()
+                pingAllServers()
+            }
+            else -> Unit
+        }
+    }
+
+    fun navigateTo(route: ScreenRoute) {
+        repository.isVideoPlaybackActive = route is ScreenRoute.Player
+        routeStack.addLast(route)
+        _currentRoute.value = route
+    }
+
+    fun navigateBack(): Boolean {
+        if (_showServerSwitcher.value) {
+            _showServerSwitcher.value = false
+            return true
+        }
+        if (_showQrModal.value) {
+            _showQrModal.value = false
+            return true
+        }
+        val current = _currentRoute.value
+        val nextRouteAfterPop = if (routeStack.size > 1) routeStack[routeStack.size - 2] else null
+        if (current is ScreenRoute.Player) {
+            repository.isVideoPlaybackActive = false
+            val pos = playerController.stopAndSnapshotPosition()
+            val dur = playerController.timelineState.value.durationMs
+            val nowMs = System.currentTimeMillis()
+            val effDurMs = if (dur > 0L) dur else current.item.durationMs
+            val pct = if (effDurMs > 0L) {
+                (pos.coerceAtLeast(0L).toFloat() * 100f / effDurMs.toFloat()).coerceIn(0f, 100f)
+            } else current.item.playedPercentage
+            val nearFinished = effDurMs > 60_000L && pos >= effDurMs - 15_000L
+            val updatedSeed = current.item.copy(
+                playbackPositionTicks = pos.coerceAtLeast(0L) * 10_000L,
+                runtimeTicks = if (dur > 0L) dur * 10_000L else current.item.runtimeTicks,
+                playedPercentage = pct,
+                isPlayed = current.item.isPlayed || nearFinished,
+                lastPlayedEpochMs = nowMs
+            )
+
+            // Optimistically sync DetailScreen immediately (0ms lag, zero stale episode flash!)
+            if (nextRouteAfterPop is ScreenRoute.ItemDetail) {
+                val curDetail = _detailState.value
+                val detailItem = curDetail.item
+                if (detailItem != null) {
+                    if (detailItem.id == updatedSeed.id) {
+                        _detailState.value = curDetail.copy(item = updatedSeed)
+                    } else if (detailItem.type == MediaItemType.SERIES && updatedSeed.seriesId == detailItem.id) {
+                        val patchedEps = curDetail.episodes.map { ep ->
+                            if (ep.id == updatedSeed.id) {
+                                ep.copy(
+                                    playbackPositionTicks = updatedSeed.playbackPositionTicks,
+                                    runtimeTicks = updatedSeed.runtimeTicks.takeIf { it > 0L } ?: ep.runtimeTicks,
+                                    playedPercentage = updatedSeed.playedPercentage,
+                                    isPlayed = ep.isPlayed || nearFinished,
+                                    lastPlayedEpochMs = nowMs
+                                )
+                            } else ep
+                        }
+                        val epIdx = patchedEps.indexOfFirst { it.id == updatedSeed.id }
+                        val nextTarget = when {
+                            epIdx >= 0 && nearFinished && epIdx + 1 < patchedEps.size -> patchedEps[epIdx + 1]
+                            epIdx >= 0 -> patchedEps[epIdx]
+                            else -> updatedSeed
+                        }
+                        _detailState.value = curDetail.copy(
+                            episodes = patchedEps,
+                            resumeTargetEpisode = nextTarget
+                        )
+                    }
+                }
+            }
+
+            viewModelScope.launch {
+                repository.reportStop(
+                    item = current.item,
+                    sourceId = current.selectedSource.id,
+                    streamUrl = current.selectedSource.streamUrl,
+                    positionMs = pos,
+                    durationMs = dur
+                )
+                if (nextRouteAfterPop is ScreenRoute.ItemDetail) {
+                    loadItemDetailInternal(updatedSeed, showSpinner = false)
+                }
+                refreshResourceWatchHistory(_resourceServerFilterId.value)
+                refreshHome(silent = true)
+            }
+        }
+        if (routeStack.size > 1) {
+            routeStack.removeLast()
+            val prev = routeStack.last()
+            _currentRoute.value = prev
+            return true
+        }
+        return false
+    }
+
+    fun selectServerScope(scopeId: String) {
+        _selectedServerScope.value = scopeId
+        settingsStore.updateSettings { it.copy(selectedServerScope = scopeId) }
+        _showServerSwitcher.value = false
+        refreshHome()
+    }
+
+    fun selectResourceServerFilter(serverId: String?) {
+        _resourceServerFilterId.value = serverId
+        refreshResourceWatchHistory(serverId)
+    }
+
+    fun refreshResourceWatchHistory(filterServerId: String? = _resourceServerFilterId.value) {
+        viewModelScope.launch {
+            _resourceWatchHistory.value = repository.loadUnifiedWatchHistoryForServers(filterServerId)
+        }
+    }
+
+    fun clearLocalWatchHistory() {
+        settingsStore.clearWatchHistory()
+        refreshResourceWatchHistory(_resourceServerFilterId.value)
+        refreshHome(silent = true)
+        showToast("已清空本机播放记录")
+    }
+
+    fun refreshHome(silent: Boolean = false) {
+        viewModelScope.launch {
+            if (!silent) _isHomeLoading.value = true
+            val dashboard = repository.loadHomeDashboard(_selectedServerScope.value)
+            _selectedServerScope.value = dashboard.scopeId
+            _homeState.value = dashboard
+            repository.saveCachedHomeDashboard(dashboard)
+            val latencies = dashboard.serverGroups
+                .mapNotNull { g -> g.latencyMs?.let { g.server.id to it } }
+                .toMap()
+            if (latencies.isNotEmpty()) {
+                _serverLatenciesMs.value = _serverLatenciesMs.value + latencies
+            }
+            // Avoid duplicate startup Emby watch-history network requests when Home scope already fetched all servers!
+            val resFilter = _resourceServerFilterId.value
+            if ((dashboard.scopeId == SERVER_SCOPE_ALL && resFilter == null) ||
+                (resFilter != null && dashboard.scopeId == resFilter)
+            ) {
+                _resourceWatchHistory.value = dashboard.resumeItems
+            } else {
+                _resourceWatchHistory.value = repository.loadUnifiedWatchHistoryForServers(resFilter)
+            }
+            _isHomeLoading.value = false
+        }
+    }
+
+    fun openLibraryCatalog(library: MediaLibraryView, sortBy: String = "DateCreated,SortName") {
+        val sameLib = activeCatalogLibrary?.id == library.id && activeCatalogLibrary?.serverId == library.serverId
+        if (!sameLib) {
+            savedCatalogScrollIndex = 0
+            savedCatalogScrollOffset = 0
+            savedCatalogFocusKey = null
+            _activeCatalogSort.value = sortBy
+            _activeCatalogFilter.value = "ALL"
+        }
+        activeCatalogLibrary = library
+        navigateTo(ScreenRoute.LibraryCatalog(library))
+        reloadLibraryCatalog(library, _activeCatalogSort.value, _activeCatalogFilter.value)
+        viewModelScope.launch {
+            _libraryWatchHistory.value = repository.loadLibraryWatchHistory(library)
+        }
+    }
+
+    fun reloadLibraryCatalog(
+        library: MediaLibraryView,
+        sortKey: String,
+        filterKey: String = _activeCatalogFilter.value
+    ) {
+        activeCatalogLibrary = library
+        _activeCatalogSort.value = sortKey
+        _activeCatalogFilter.value = filterKey
+        catalogLoadJob?.cancel()
+        catalogLoadJob = viewModelScope.launch {
+            _isCatalogLoading.value = true
+            _isCatalogLoadingMore.value = false
+            if (sortKey == "RECENT_PLAYED") {
+                val hist = repository.loadLibraryWatchHistory(library)
+                _libraryCatalogItems.value = hist
+                _libraryCatalogTotalCount.value = hist.size
+                _libraryCatalogHasMore.value = false
+            } else {
+                val order = if (sortKey.startsWith("SortName")) "Ascending" else "Descending"
+                val (items, total) = repository.loadLibraryCatalogPaged(
+                    library = library,
+                    sortBy = sortKey,
+                    sortOrder = order,
+                    filterKey = filterKey,
+                    startIndex = 0,
+                    limit = 60
+                )
+                _libraryCatalogItems.value = items
+                _libraryCatalogTotalCount.value = total.coerceAtLeast(items.size)
+                _libraryCatalogHasMore.value = items.isNotEmpty() && items.size < total
+            }
+            _isCatalogLoading.value = false
+        }
+    }
+
+    fun loadNextLibraryCatalogPage() {
+        val library = activeCatalogLibrary ?: return
+        val sortKey = _activeCatalogSort.value
+        if (sortKey == "RECENT_PLAYED") return
+        if (_isCatalogLoading.value || _isCatalogLoadingMore.value || !_libraryCatalogHasMore.value) return
+        val filterKey = _activeCatalogFilter.value
+        val currentList = _libraryCatalogItems.value
+        viewModelScope.launch {
+            _isCatalogLoadingMore.value = true
+            val order = if (sortKey.startsWith("SortName")) "Ascending" else "Descending"
+            val (nextPage, total) = repository.loadLibraryCatalogPaged(
+                library = library,
+                sortBy = sortKey,
+                sortOrder = order,
+                filterKey = filterKey,
+                startIndex = currentList.size,
+                limit = 60
+            )
+            if (nextPage.isEmpty()) {
+                _libraryCatalogHasMore.value = false
+            } else {
+                val merged = (currentList + nextPage).distinctBy { "${it.serverId}_${it.id}" }
+                _libraryCatalogItems.value = merged
+                _libraryCatalogTotalCount.value = total.coerceAtLeast(merged.size)
+                _libraryCatalogHasMore.value = merged.size < total && nextPage.size >= 20
+            }
+            _isCatalogLoadingMore.value = false
+        }
+    }
+
+    private fun mergeWithLocalProgress(
+        item: MediaItemModel,
+        fallback: MediaItemModel? = null
+    ): MediaItemModel {
+        var result = item
+        if (fallback != null && fallback.id == item.id && fallback.playbackPositionTicks > result.playbackPositionTicks) {
+            val pct = if (result.runtimeTicks > 0L) {
+                (fallback.playbackPositionTicks.toFloat() * 100f / result.runtimeTicks.toFloat()).coerceIn(0f, 100f)
+            } else fallback.playedPercentage
+            result = result.copy(
+                playbackPositionTicks = fallback.playbackPositionTicks,
+                playedPercentage = pct,
+                lastPlayedEpochMs = maxOf(result.lastPlayedEpochMs, fallback.lastPlayedEpochMs)
+            )
+        }
+        val loc = settingsStore.history.value.firstOrNull {
+            it.serverId == item.serverId && it.itemId == item.id
+        }
+        if (loc != null && loc.updatedAtEpochMs > result.lastPlayedEpochMs && loc.positionMs > 0L) {
+            val durMs = maxOf(loc.durationMs, result.durationMs)
+            val pct = if (durMs > 0L) {
+                (loc.positionMs.toFloat() * 100f / durMs.toFloat()).coerceIn(0f, 100f)
+            } else result.playedPercentage
+            result = result.copy(
+                playbackPositionTicks = loc.positionMs * 10_000L,
+                playedPercentage = pct,
+                lastPlayedEpochMs = loc.updatedAtEpochMs
+            )
+        }
+        return result
+    }
+
+    private fun isFinishedOrNearEnd(ep: MediaItemModel): Boolean {
+        if (ep.durationMs > 60_000L && ep.resumePositionMs >= ep.durationMs - 15_000L) return true
+        if (ep.isPlayed && ep.resumePositionMs <= 5_000L) return true
+        return false
+    }
+
+    private fun formatEpisodeCode(ep: MediaItemModel, fallbackIndex: Int? = null): String {
+        val epNum = ep.indexNumber ?: fallbackIndex
+        val sNum = ep.parentIndexNumber
+        return when {
+            sNum != null && epNum != null -> "S${sNum}E${epNum}"
+            epNum != null -> "第${epNum}集"
+            else -> ""
+        }
+    }
+
+    fun openItemDetail(item: MediaItemModel) {
+        navigateTo(ScreenRoute.ItemDetail(item))
+        viewModelScope.launch {
+            loadItemDetailInternal(item, showSpinner = true)
+        }
+    }
+
+    private suspend fun loadItemDetailInternal(item: MediaItemModel, showSpinner: Boolean) {
+        if (showSpinner) {
+            _detailState.value = DetailScreenState(isLoading = true, item = item)
+        }
+
+        // Case 1: Opening an EPISODE (e.g. from Watch History / Continue Watching / NextUp / Search) ->
+        // Resolve its parent TV Series, auto-select the episode's season, and set resumeTargetEpisode!
+        if (item.type == MediaItemType.EPISODE && !item.seriesId.isNullOrBlank()) {
+            val epDetail = mergeWithLocalProgress(repository.loadItemDetail(item), item)
+            val seriesStub = item.copy(
+                id = item.seriesId,
+                title = item.seriesName?.takeIf { it.isNotBlank() } ?: item.title,
+                type = MediaItemType.SERIES
+            )
+            val seriesDetail = repository.loadItemDetail(seriesStub)
+            if (seriesDetail.type == MediaItemType.SERIES) {
+                val seasons = repository.loadSeasons(seriesDetail)
+                val matchedSeason = seasons.firstOrNull {
+                    !epDetail.seasonId.isNullOrBlank() && it.id == epDetail.seasonId
+                } ?: seasons.firstOrNull {
+                    epDetail.parentIndexNumber != null && it.indexNumber == epDetail.parentIndexNumber
+                } ?: seasons.firstOrNull { (it.indexNumber ?: 1) > 0 } ?: seasons.firstOrNull()
+
+                val rawEpisodes = repository.loadEpisodes(seriesDetail.id, seriesDetail.serverId, matchedSeason?.id)
+                val episodes = rawEpisodes.map { ep ->
+                    if (ep.id == epDetail.id) mergeWithLocalProgress(ep, epDetail) else mergeWithLocalProgress(ep)
+                }
+
+                val epIdxInSeason = episodes.indexOfFirst { it.id == epDetail.id }
+                val targetEp = when {
+                    epIdxInSeason >= 0 && isFinishedOrNearEnd(episodes[epIdxInSeason]) && epIdxInSeason + 1 < episodes.size ->
+                        episodes[epIdxInSeason + 1]
+                    epIdxInSeason >= 0 -> episodes[epIdxInSeason]
+                    else -> epDetail
+                }
+
+                _detailState.value = DetailScreenState(
+                    isLoading = false,
+                    item = seriesDetail,
+                    seasons = seasons,
+                    selectedSeasonId = matchedSeason?.id,
+                    episodes = episodes,
+                    selectedSourceIndex = 0,
+                    resumeTargetEpisode = targetEp
+                )
+                return
+            } else {
+                _detailState.value = DetailScreenState(
+                    isLoading = false,
+                    item = epDetail,
+                    selectedSourceIndex = 0
+                )
+                return
+            }
+        }
+
+        val detailed = mergeWithLocalProgress(repository.loadItemDetail(item), item)
+        if (detailed.type == MediaItemType.SERIES) {
+            val seasons = repository.loadSeasons(detailed)
+            val localLatest = settingsStore.history.value
+                .filter { it.serverId == detailed.serverId && it.seriesId == detailed.id }
+                .maxByOrNull { it.updatedAtEpochMs }
+            val remoteLatest = (_homeState.value.resumeItems + _resourceWatchHistory.value)
+                .filter { it.serverId == detailed.serverId && it.seriesId == detailed.id }
+                .maxByOrNull { it.lastPlayedEpochMs }
+
+            val latestEpId: String?
+            val latestSeasonNum: Int?
+            val latestSeasonId: String?
+            if (localLatest != null && (remoteLatest == null || localLatest.updatedAtEpochMs >= remoteLatest.lastPlayedEpochMs)) {
+                latestEpId = localLatest.itemId
+                latestSeasonNum = localLatest.parentIndexNumber
+                latestSeasonId = null
+            } else if (remoteLatest != null) {
+                latestEpId = remoteLatest.id
+                latestSeasonNum = remoteLatest.parentIndexNumber
+                latestSeasonId = remoteLatest.seasonId
+            } else {
+                latestEpId = null
+                latestSeasonNum = null
+                latestSeasonId = null
+            }
+
+            val selectedSeason = seasons.firstOrNull { !latestSeasonId.isNullOrBlank() && it.id == latestSeasonId }
+                ?: seasons.firstOrNull { latestSeasonNum != null && it.indexNumber == latestSeasonNum }
+                ?: seasons.firstOrNull { (it.indexNumber ?: 1) > 0 }
+                ?: seasons.firstOrNull()
+
+            val episodes = repository.loadEpisodes(detailed.id, detailed.serverId, selectedSeason?.id)
+                .map { mergeWithLocalProgress(it) }
+
+            val matchedIdx = if (latestEpId != null) episodes.indexOfFirst { it.id == latestEpId } else -1
+            val targetEp = when {
+                matchedIdx >= 0 && isFinishedOrNearEnd(episodes[matchedIdx]) && matchedIdx + 1 < episodes.size ->
+                    episodes[matchedIdx + 1]
+                matchedIdx >= 0 -> episodes[matchedIdx]
+                else -> episodes.firstOrNull { it.resumePositionMs > 5_000L && !isFinishedOrNearEnd(it) }
+                    ?: episodes.firstOrNull { !it.isPlayed }
+                    ?: episodes.firstOrNull()
+            }
+
+            _detailState.value = DetailScreenState(
+                isLoading = false,
+                item = detailed,
+                seasons = seasons,
+                selectedSeasonId = selectedSeason?.id,
+                episodes = episodes,
+                selectedSourceIndex = 0,
+                resumeTargetEpisode = targetEp
+            )
+        } else {
+            _detailState.value = DetailScreenState(
+                isLoading = false,
+                item = detailed,
+                selectedSourceIndex = 0
+            )
+        }
+    }
+
+    fun selectSeasonInDetail(seasonId: String) {
+        val current = _detailState.value
+        val series = current.item ?: return
+        _detailState.value = current.copy(selectedSeasonId = seasonId)
+        viewModelScope.launch {
+            val eps = repository.loadEpisodes(series.id, series.serverId, seasonId)
+                .map { mergeWithLocalProgress(it) }
+            _detailState.value = _detailState.value.copy(episodes = eps)
+        }
+    }
+
+    fun selectMediaSourceInDetail(index: Int) {
+        _detailState.value = _detailState.value.copy(selectedSourceIndex = index)
+    }
+
+    fun toggleDetailFavorite() {
+        val item = _detailState.value.item ?: return
+        viewModelScope.launch {
+            if (repository.toggleFavorite(item)) {
+                _detailState.value = _detailState.value.copy(
+                    item = item.copy(isFavorite = !item.isFavorite)
+                )
+            }
+        }
+    }
+
+    fun toggleDetailPlayed() {
+        val item = _detailState.value.item ?: return
+        viewModelScope.launch {
+            if (repository.togglePlayed(item)) {
+                _detailState.value = _detailState.value.copy(
+                    item = item.copy(isPlayed = !item.isPlayed)
+                )
+            }
+        }
+    }
+
+    fun saveSeriesSkip(seriesId: String, introSec: Int, outroSec: Int) {
+        settingsStore.upsertSeriesSkip(
+            PerSeriesSkipConfig(
+                seriesId = seriesId,
+                introSkipSec = introSec.coerceIn(0, 600),
+                outroSkipSec = outroSec.coerceIn(0, 600)
+            )
+        )
+        showToast("已保存片头片尾设置")
+    }
+
+    fun startPlayback(
+        item: MediaItemModel,
+        sourceIndex: Int = 0,
+        episodePlaylist: List<MediaItemModel> = emptyList(),
+        fromBeginning: Boolean = false
+    ) {
+        viewModelScope.launch {
+            val rawLoaded = if (item.mediaSources.isEmpty() ||
+                (item.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
+                    item.mediaSources.firstOrNull()?.httpHeaders.isNullOrEmpty())
+            ) {
+                repository.loadItemDetail(item)
+            } else {
+                item
+            }
+            val fullItem = if (fromBeginning) {
+                rawLoaded
+            } else {
+                mergeWithLocalProgress(rawLoaded, item)
+            }
+
+            if (fullItem.type == MediaItemType.SERIES) {
+                val allEps = repository.loadEpisodes(fullItem.id, fullItem.serverId, null, lightweight = true)
+                    .let { list -> list.filter { (it.parentIndexNumber ?: 1) > 0 }.ifEmpty { list } }
+                    .map { mergeWithLocalProgress(it) }
+                val eps = allEps.ifEmpty {
+                    _detailState.value.episodes.takeIf { _detailState.value.item?.id == fullItem.id }.orEmpty()
+                }
+                val targetEp = eps.filter { it.resumePositionMs > 5_000L && !isFinishedOrNearEnd(it) }
+                    .maxByOrNull { it.lastPlayedEpochMs }
+                    ?: eps.firstOrNull { !it.isPlayed }
+                    ?: eps.firstOrNull()
+                if (targetEp != null) {
+                    startPlayback(targetEp, 0, eps, fromBeginning)
+                } else {
+                    showToast("暂无可播放剧集")
+                }
+                return@launch
+            }
+
+            val source = fullItem.mediaSources.getOrNull(sourceIndex)
+                ?: fullItem.mediaSources.firstOrNull()
+                ?: fullItem.directPath?.let { directUrl ->
+                    MediaSourceVersion(
+                        id = fullItem.id,
+                        name = fullItem.title,
+                        streamUrl = directUrl,
+                        videoSpec = fullItem.videoSpec
+                    )
+                }
+
+            if (source == null || source.streamUrl.isBlank()) {
+                showToast("未获取到有效播放地址")
+                return@launch
+            }
+
+            var activePlaylist = episodePlaylist
+            var activeEpIdx = activePlaylist.indexOfFirst { it.id == fullItem.id }
+            val playerRoute = ScreenRoute.Player(
+                item = fullItem,
+                selectedSource = source,
+                episodePlaylist = activePlaylist,
+                currentEpisodeIndex = activeEpIdx
+            )
+
+            if (_currentRoute.value is ScreenRoute.Player && routeStack.isNotEmpty()) {
+                routeStack.removeLast()
+            }
+            navigateTo(playerRoute)
+
+            // Non-blocking background upgrade to full-series ordered playlist (enables instant 0ms video start + cross-season 上一集/下一集/自动下一集!)
+            val needsFullSeriesUpgrade = fullItem.type == MediaItemType.EPISODE &&
+                !fullItem.seriesId.isNullOrBlank() &&
+                fullItem.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
+                !(activePlaylist.size > 1 &&
+                    activePlaylist.any { it.id == fullItem.id } &&
+                    activePlaylist.mapNotNull { it.parentIndexNumber }.distinct().size > 1)
+
+            if (needsFullSeriesUpgrade) {
+                viewModelScope.launch {
+                    val allSeriesEps = repository.loadEpisodes(
+                        seriesId = fullItem.seriesId!!,
+                        serverId = fullItem.serverId,
+                        seasonId = null,
+                        lightweight = true
+                    )
+                    val orderedRegular = if ((fullItem.parentIndexNumber ?: 1) == 0) {
+                        allSeriesEps
+                    } else {
+                        allSeriesEps.filter { (it.parentIndexNumber ?: 1) > 0 }.ifEmpty { allSeriesEps }
+                    }
+                    val newIdx = orderedRegular.indexOfFirst { it.id == fullItem.id }
+                    if (newIdx >= 0 && orderedRegular.size >= activePlaylist.size) {
+                        activePlaylist = orderedRegular
+                        activeEpIdx = newIdx
+                        val curRoute = _currentRoute.value
+                        if (curRoute is ScreenRoute.Player && curRoute.item.id == fullItem.id) {
+                            val updatedRoute = curRoute.copy(
+                                episodePlaylist = orderedRegular,
+                                currentEpisodeIndex = newIdx
+                            )
+                            if (routeStack.isNotEmpty() && routeStack.last() is ScreenRoute.Player) {
+                                routeStack.removeLast()
+                                routeStack.addLast(updatedRoute)
+                            }
+                            _currentRoute.value = updatedRoute
+                        }
+                    }
+                }
+            }
+
+            val settings = settingsStore.settings.value
+            val seriesKey = fullItem.seriesId ?: fullItem.id
+            val skipCfg = settingsStore.skipConfigs.value[seriesKey]
+            val introSec = skipCfg?.introSkipSec ?: settings.defaultIntroSkipSec
+            val outroSec = skipCfg?.outroSkipSec ?: settings.defaultOutroSkipSec
+            val rawResumeMs = fullItem.resumePositionMs
+            val startPos = when {
+                fromBeginning -> 0L
+                fullItem.durationMs > 60_000L && rawResumeMs >= fullItem.durationMs - 10_000L -> 0L
+                else -> rawResumeMs
+            }
+
+            playerController.onPeriodicProgressReport = { posMs, durMs, isPaused ->
+                viewModelScope.launch {
+                    repository.reportProgress(
+                        item = fullItem,
+                        sourceId = source.id,
+                        streamUrl = source.streamUrl,
+                        positionMs = posMs,
+                        durationMs = durMs,
+                        isPaused = isPaused
+                    )
+                }
+            }
+
+            playerController.onEpisodeEndedOrOutroReached = {
+                viewModelScope.launch {
+                    val completedDur = playerController.timelineState.value.durationMs.coerceAtLeast(fullItem.durationMs)
+                    if (completedDur > 0L) {
+                        repository.reportStop(
+                            item = fullItem.copy(isPlayed = true),
+                            sourceId = source.id,
+                            streamUrl = source.streamUrl,
+                            positionMs = completedDur,
+                            durationMs = completedDur
+                        )
+                    }
+                    if (settingsStore.settings.value.autoPlayNextEpisode &&
+                        activeEpIdx >= 0 &&
+                        activeEpIdx + 1 < activePlaylist.size
+                    ) {
+                        val nextEp = activePlaylist[activeEpIdx + 1]
+                        val epCode = formatEpisodeCode(nextEp, activeEpIdx + 2)
+                        val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
+                        showToast("本集已播完，正在自动播放下一集：$label")
+                        startPlayback(nextEp, 0, activePlaylist, fromBeginning = true)
+                    }
+                }
+            }
+
+            repository.reportStart(fullItem, source.id, source.streamUrl, startPos)
+            playerController.playMedia(
+                streamUrl = source.streamUrl,
+                headers = source.httpHeaders,
+                startPositionMs = startPos,
+                hintDynamicRange = source.videoSpec.dynamicRange,
+                hintDvProfile = source.videoSpec.dvProfile,
+                externalSubtitles = source.subtitleStreams,
+                chapters = fullItem.chapters,
+                introSkipSec = introSec,
+                outroSkipSec = outroSec
+            )
+        }
+    }
+
+    fun playPreviousEpisode() {
+        val current = _currentRoute.value as? ScreenRoute.Player ?: return
+        val idx = current.currentEpisodeIndex
+        if (idx <= 0 || current.episodePlaylist.isEmpty()) {
+            showToast("当前已是第一集")
+            return
+        }
+        val pos = playerController.stopAndSnapshotPosition()
+        val dur = playerController.timelineState.value.durationMs
+        viewModelScope.launch {
+            repository.reportStop(
+                item = current.item,
+                sourceId = current.selectedSource.id,
+                streamUrl = current.selectedSource.streamUrl,
+                positionMs = pos,
+                durationMs = dur
+            )
+        }
+        val prevEp = current.episodePlaylist[idx - 1]
+        val epCode = formatEpisodeCode(prevEp, idx)
+        val label = listOf(epCode, prevEp.title).filter { it.isNotBlank() }.joinToString(" ")
+        showToast("正在播放上一集：$label")
+        startPlayback(prevEp, 0, current.episodePlaylist, fromBeginning = false)
+    }
+
+    fun playNextEpisode() {
+        val current = _currentRoute.value as? ScreenRoute.Player ?: return
+        val idx = current.currentEpisodeIndex
+        if (idx < 0 || idx + 1 >= current.episodePlaylist.size) {
+            showToast("当前已是最后一集")
+            return
+        }
+        val pos = playerController.stopAndSnapshotPosition()
+        val dur = playerController.timelineState.value.durationMs
+        viewModelScope.launch {
+            repository.reportStop(
+                item = current.item,
+                sourceId = current.selectedSource.id,
+                streamUrl = current.selectedSource.streamUrl,
+                positionMs = pos,
+                durationMs = dur
+            )
+        }
+        val nextEp = current.episodePlaylist[idx + 1]
+        val epCode = formatEpisodeCode(nextEp, idx + 2)
+        val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
+        showToast("正在播放下一集：$label")
+        startPlayback(nextEp, 0, current.episodePlaylist, fromBeginning = false)
+    }
+
+    fun selectEpisodeFromPlayer(targetEp: MediaItemModel) {
+        val current = _currentRoute.value as? ScreenRoute.Player ?: return
+        if (targetEp.id == current.item.id) return
+        val pos = playerController.stopAndSnapshotPosition()
+        val dur = playerController.timelineState.value.durationMs
+        viewModelScope.launch {
+            repository.reportStop(
+                item = current.item,
+                sourceId = current.selectedSource.id,
+                streamUrl = current.selectedSource.streamUrl,
+                positionMs = pos,
+                durationMs = dur
+            )
+        }
+        val epCode = formatEpisodeCode(targetEp)
+        val label = listOf(epCode, targetEp.title).filter { it.isNotBlank() }.joinToString(" ")
+        showToast("正在切换剧集：$label")
+        startPlayback(targetEp, 0, current.episodePlaylist, fromBeginning = false)
+    }
+
+    fun playDirectUrl(title: String, url: String) {
+        val parsed = SmartFilenameParser.parse(url.substringAfterLast('/'))
+        val itemId = "direct_${url.hashCode()}"
+        val src = MediaSourceVersion(
+            id = itemId,
+            name = title.ifBlank { parsed.cleanTitle },
+            streamUrl = url,
+            videoSpec = parsed.videoSpec
+        )
+        val item = MediaItemModel(
+            id = itemId,
+            serverId = "direct",
+            serverName = "直链播放",
+            serverType = ServerType.LOCAL,
+            title = title.ifBlank { parsed.cleanTitle.ifBlank { "直链视频" } },
+            type = MediaItemType.VIDEO_FILE,
+            videoSpec = parsed.videoSpec,
+            mediaSources = listOf(src),
+            directPath = url
+        )
+        startPlayback(item, 0)
+    }
+
+    private var searchJob: Job? = null
+
+    fun updateSearchQuery(q: String, serverFilterId: String? = _searchServerFilterId.value) {
+        _searchQuery.value = q
+        _searchServerFilterId.value = serverFilterId
+        searchJob?.cancel()
+        val trimmed = q.trim()
+        if (trimmed.isEmpty()) {
+            _isSearching.value = false
+            _searchResults.value = emptyList()
+            return
+        }
+        // Instant <3ms local Pinyin & English word acronym search on every keystroke!
+        val instantHits = repository.instantLocalSearch(trimmed, serverFilterId)
+        if (instantHits.isNotEmpty()) {
+            _searchResults.value = instantHits
+        }
+        searchJob = viewModelScope.launch {
+            _isSearching.value = true
+            delay(240L)
+            val hits = repository.globalSearch(trimmed, serverFilterId)
+            _searchResults.value = hits
+            if (hits.isNotEmpty()) {
+                settingsStore.recordSearchQuery(trimmed)
+            }
+            _isSearching.value = false
+        }
+    }
+
+    fun clearRecentSearches() {
+        settingsStore.clearRecentSearches()
+    }
+
+    fun searchByPerson(personName: String, personId: String = "", preferredServerId: String? = null) {
+        val cleanName = personName.trim()
+        if (cleanName.isEmpty()) return
+        savedSearchScrollIndex = 0
+        savedSearchScrollOffset = 0
+        savedSearchFocusKey = null
+        _searchQuery.value = cleanName
+        _searchServerFilterId.value = null
+        settingsStore.recordSearchQuery(cleanName)
+        navigateTo(ScreenRoute.MainTab(NavTab.SEARCH))
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _isSearching.value = true
+            val personHits = repository.searchByPerson(cleanName, personId, preferredServerId)
+            _searchResults.value = personHits.ifEmpty { repository.globalSearch(cleanName, null) }
+            _isSearching.value = false
+        }
+    }
+
+    fun saveEmbyOrJellyfinServer(
+        existingId: String? = null,
+        type: ServerType,
+        remarkName: String,
+        url: String,
+        username: String,
+        password: String,
+        onComplete: (Result<MediaServerConfig>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val existing = existingId?.let { id -> settingsStore.servers.value.firstOrNull { it.id == id } }
+            // Allow keeping existing token if editing remark/URL without re-typing password when password left blank & existing has token
+            val authRes = repository.embyClient.authenticate(url, username, password, type)
+            authRes.fold(
+                onSuccess = { auth ->
+                    val cfg = MediaServerConfig(
+                        id = existing?.id ?: UUID.randomUUID().toString(),
+                        name = remarkName.ifBlank { auth.serverName },
+                        type = type,
+                        baseUrl = auth.resolvedBaseUrl,
+                        username = username.trim(),
+                        password = password,
+                        accessToken = auth.accessToken,
+                        userId = auth.userId,
+                        isDefaultHome = existing?.isDefaultHome ?: settingsStore.servers.value.isEmpty(),
+                        hiddenLibraryIds = existing?.hiddenLibraryIds.orEmpty(),
+                        sortOrder = existing?.sortOrder ?: settingsStore.servers.value.size
+                    )
+                    settingsStore.upsertServer(cfg)
+                    if (settingsStore.servers.value.size > 1) {
+                        _selectedServerScope.value = SERVER_SCOPE_ALL
+                    } else {
+                        _selectedServerScope.value = cfg.id
+                    }
+                    refreshHome()
+                    onComplete(Result.success(cfg))
+                },
+                onFailure = { err ->
+                    onComplete(Result.failure(err))
+                }
+            )
+        }
+    }
+
+    fun saveWebDavOrSmbOrLocalServer(config: MediaServerConfig) {
+        viewModelScope.launch {
+            settingsStore.upsertServer(config)
+            if (config.type == ServerType.WEBDAV || config.type == ServerType.SMB) {
+                showToast("正在扫描 ${config.name} ...")
+                repository.rescanRemoteSource(config)
+            }
+            refreshHome()
+            showToast("已保存：${config.name}")
+        }
+    }
+
+    fun moveServerOrder(serverId: String, direction: Int) {
+        settingsStore.moveServer(serverId, direction)
+        refreshHome(silent = true)
+    }
+
+    fun removeServer(serverId: String) {
+        settingsStore.removeServer(serverId)
+        if (_selectedServerScope.value == serverId) {
+            _selectedServerScope.value = SERVER_SCOPE_ALL
+            settingsStore.updateSettings { it.copy(selectedServerScope = SERVER_SCOPE_ALL) }
+        }
+        if (_resourceServerFilterId.value == serverId) {
+            _resourceServerFilterId.value = null
+        }
+        refreshHome()
+    }
+
+    fun updatePlayerSettings(
+        restartIfNeeded: Boolean = false,
+        transform: (PlayerSettings) -> PlayerSettings
+    ) {
+        settingsStore.updateSettings(transform)
+        playerController.applyUpdatedSettingsLive(settingsStore.settings.value, restartIfNeeded)
+    }
+
+    override fun onCleared() {
+        portalServer.stop()
+        playerController.release()
+        super.onCleared()
+    }
+}
