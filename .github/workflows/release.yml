@@ -38,12 +38,32 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
 
+      - name: Decode Release Keystore (when Secret configured)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ONETV_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            KS_PATH="$RUNNER_TEMP/onetv-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+            echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded to $KS_PATH ($(wc -c < "$KS_PATH") bytes)"
+          else
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "::warning::ONETV_KEYSTORE_BASE64 secret not configured; falling back to CI debug signing."
+          fi
+
       - name: Run Kotlin unit tests & build Release APK
+        env:
+          ONETV_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ONETV_KEYSTORE_PASSWORD: ${{ secrets.ONETV_KEYSTORE_PASSWORD }}
+          ONETV_KEY_ALIAS: ${{ secrets.ONETV_KEY_ALIAS }}
+          ONETV_KEY_PASSWORD: ${{ secrets.ONETV_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew :app:testDebugUnitTest :app:assembleRelease --console=plain
 
-      - name: Prepare release asset
+      - name: Verify APK signature & prepare release asset
         id: meta
         run: |
           TAG="${{ github.ref_name }}"
@@ -52,6 +72,10 @@ jobs:
           fi
           APK_NAME="OneTV-${TAG}-release.apk"
           cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "${APK_NAME}"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "apk=${APK_NAME}" >> "$GITHUB_OUTPUT"
 

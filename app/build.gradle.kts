@@ -49,19 +49,26 @@ android {
         )
     }
 
-    val compatKeystore = file("onetv-release-compat.keystore")
+    val envKeystorePath = System.getenv("ONETV_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val resolvedKeystoreFile = if (envKeystorePath != null) {
+        file(envKeystorePath)
+    } else {
+        file("onetv-release-compat.keystore")
+    }
+    val hasReleaseKeystore = resolvedKeystoreFile.exists()
+
     signingConfigs {
-        if (compatKeystore.exists()) {
+        if (hasReleaseKeystore) {
             create("oneTvRelease") {
-                storeFile = compatKeystore
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+                storeFile = resolvedKeystoreFile
+                storePassword = System.getenv("ONETV_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+                keyAlias = System.getenv("ONETV_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
+                keyPassword = System.getenv("ONETV_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
             }
         }
     }
 
-    val resolvedReleaseSigning = if (compatKeystore.exists()) {
+    val resolvedReleaseSigning = if (hasReleaseKeystore) {
         signingConfigs.getByName("oneTvRelease")
     } else {
         signingConfigs.getByName("debug")
