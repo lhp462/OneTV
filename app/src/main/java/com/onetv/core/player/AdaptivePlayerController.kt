@@ -833,7 +833,12 @@ class AdaptivePlayerController(
             lower.startsWith("c2.hisi.") ||
             lower.startsWith("omx.realtek.") ||
             lower.startsWith("c2.realtek.") ||
-            lower.startsWith("omx.mtk.")
+            lower.startsWith("omx.mtk.") ||
+            lower.startsWith("c2.mtk.") ||
+            lower.startsWith("omx.ms.") ||
+            lower.startsWith("c2.ms.") ||
+            lower.contains("mstar") ||
+            lower.contains("mediatek")
     }
 
     fun play() {

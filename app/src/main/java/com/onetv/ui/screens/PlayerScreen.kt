@@ -110,6 +110,8 @@ import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private const val SCRUB_AUTO_COMMIT_DELAY_MS = 2000L
+
 private enum class OsdDrawerTab(val label: String) {
     DOVI_COLOR("杜比色彩"),
     AUDIO("音轨"),
@@ -169,6 +171,9 @@ fun AdaptiveVideoPlayerScreen(
     var centerKeyHeld by remember { mutableStateOf(false) }
     var centerKeyPressTick by remember { mutableLongStateOf(0L) }
     var centerLongPressConsumed by remember { mutableStateOf(false) }
+    var centerScrubConfirmConsumed by remember { mutableStateOf(false) }
+    var osdBarScrubbing by remember { mutableStateOf(false) }
+    var osdBarCancelTick by remember { mutableLongStateOf(0L) }
 
     // Double-press Back exit guard + initial resume banner + end-of-episode countdown dismiss state
     var exitConfirmVisible by remember { mutableStateOf(false) }
@@ -219,11 +224,12 @@ fun AdaptiveVideoPlayerScreen(
     LaunchedEffect(osdVisible) {
         if (osdVisible) {
             if (scrubPending) {
-                controller.seekTo(scrubTargetPosMs)
                 scrubPending = false
                 scrubStepCount = 0
             }
             seekHudVisible = false
+        } else {
+            osdBarScrubbing = false
         }
         delay(60L)
         if (osdVisible) {
@@ -233,27 +239,29 @@ fun AdaptiveVideoPlayerScreen(
         }
     }
 
-    LaunchedEffect(osdVisible, activeDrawer, osdInteractionTick, uiState.isPlaying) {
-        if (osdVisible && activeDrawer == null && uiState.isPlaying) {
+    LaunchedEffect(osdVisible, activeDrawer, osdInteractionTick, uiState.isPlaying, osdBarScrubbing) {
+        if (osdVisible && activeDrawer == null && uiState.isPlaying && !osdBarScrubbing) {
             delay(5500L)
             osdVisible = false
         }
     }
 
-    // 1. Commit ONE clean seek 360ms after user stops pressing Left/Right
-    LaunchedEffect(seekHudTick) {
+    // 1. Commit ONE clean seek 2.0s after user stops pressing Left/Right (or immediately on OK/Enter)
+    LaunchedEffect(seekHudTick, scrubPending) {
         if (scrubPending) {
-            delay(360L)
-            controller.seekTo(scrubTargetPosMs)
-            scrubPending = false
-            scrubStepCount = 0
+            delay(SCRUB_AUTO_COMMIT_DELAY_MS)
+            if (scrubPending) {
+                controller.seekTo(scrubTargetPosMs)
+                scrubPending = false
+                scrubStepCount = 0
+            }
         }
     }
 
     // 2. Auto-hide Scrub HUD cleanly after scrubbing settles (separate effect so scrubPending -> false won't cancel hide!)
     LaunchedEffect(seekHudVisible, scrubPending, seekHudTick) {
         if (seekHudVisible && !scrubPending) {
-            delay(1100L)
+            delay(900L)
             seekHudVisible = false
         }
     }
@@ -302,6 +310,12 @@ fun AdaptiveVideoPlayerScreen(
                 activeDrawer = null
                 requestFocusSafely(settingsFocusRequester)
             }
+            osdVisible && osdBarScrubbing -> {
+                // Cancel pending OSD seekbar drag cleanly without seeking or dismissing OSD
+                osdBarCancelTick += 1L
+                osdBarScrubbing = false
+                osdInteractionTick = System.currentTimeMillis()
+            }
             osdVisible -> {
                 osdVisible = false
                 if (isPausedAfterStart) {
@@ -312,6 +326,12 @@ fun AdaptiveVideoPlayerScreen(
                     resumeHintText = null
                     exitConfirmVisible = false
                 }
+            }
+            scrubPending -> {
+                // Cancel pending fullscreen scrub cleanly without jumping
+                scrubPending = false
+                scrubStepCount = 0
+                seekHudVisible = false
             }
             isPausedAfterStart && (!pauseCleanScreenMode || seekHudVisible || showDiagnostics || resumeHintText != null) -> {
                 // First Back while paused clears every overlay so the paused frame has zero obstruction
@@ -366,7 +386,20 @@ fun AdaptiveVideoPlayerScreen(
                 if (!osdVisible && isCenterKey) {
                     if (event.type == KeyEventType.KeyDown) {
                         val rep = event.nativeKeyEvent.repeatCount
+                        if (scrubPending) {
+                            if (rep == 0) {
+                                // Pressing OK while scrubbing immediately confirms & jumps to the target position
+                                controller.seekTo(scrubTargetPosMs)
+                                scrubPending = false
+                                scrubStepCount = 0
+                                centerScrubConfirmConsumed = true
+                                centerKeyHeld = false
+                                centerLongPressConsumed = false
+                            }
+                            return@onPreviewKeyEvent true
+                        }
                         if (rep == 0) {
+                            centerScrubConfirmConsumed = false
                             centerKeyHeld = true
                             centerLongPressConsumed = false
                             centerKeyPressTick += 1L
@@ -376,6 +409,12 @@ fun AdaptiveVideoPlayerScreen(
                         }
                         return@onPreviewKeyEvent true
                     } else if (event.type == KeyEventType.KeyUp) {
+                        if (centerScrubConfirmConsumed) {
+                            centerScrubConfirmConsumed = false
+                            centerKeyHeld = false
+                            centerLongPressConsumed = false
+                            return@onPreviewKeyEvent true
+                        }
                         val wasBoosted = centerLongPressConsumed || uiState.isTempBoost2x
                         centerKeyHeld = false
                         centerLongPressConsumed = false
@@ -696,7 +735,7 @@ fun AdaptiveVideoPlayerScreen(
             }
         }
 
-        // 4. Smooth Accelerating Scrub HUD
+        // 4. Smooth Accelerating Scrub HUD (2s idle auto-commit or instant OK confirm)
         AnimatedVisibility(
             visible = seekHudVisible && !osdVisible,
             enter = fadeIn() + slideInVertically { it / 2 },
@@ -712,10 +751,13 @@ fun AdaptiveVideoPlayerScreen(
             val frac = if (timeline.durationMs > 0L) {
                 (displayPos.toFloat() / timeline.durationMs.toFloat()).coerceIn(0f, 1f)
             } else 0f
+            val actualFrac = if (timeline.durationMs > 0L) {
+                (timeline.positionMs.toFloat() / timeline.durationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
 
             Column(
                 modifier = Modifier
-                    .width(340.dp)
+                    .width(404.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color(0xEB121216))
                     .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(16.dp))
@@ -729,7 +771,7 @@ fun AdaptiveVideoPlayerScreen(
                 ) {
                     Text(
                         text = "${sign}${deltaSec}s",
-                        color = Color.White,
+                        color = if (scrubPending) OneTvColors.AccentGold else Color.White,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -742,10 +784,18 @@ fun AdaptiveVideoPlayerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp))
                         .background(Color(0x38FFFFFF))
                 ) {
+                    if (scrubPending) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(actualFrac)
+                                .fillMaxHeight()
+                                .background(Color(0x55FFFFFF))
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(frac)
@@ -753,6 +803,15 @@ fun AdaptiveVideoPlayerScreen(
                             .background(OneTvColors.AccentGold)
                     )
                 }
+                Text(
+                    text = if (scrubPending) {
+                        "按确定键立即跳转 · 停顿 2 秒自动跳转 · 返回取消"
+                    } else {
+                        "已跳转至 ${formatDurationMs(displayPos)}"
+                    },
+                    color = if (scrubPending) OneTvColors.TextSecondary else OneTvColors.TextMuted,
+                    fontSize = 11.sp
+                )
             }
         }
 
@@ -934,7 +993,11 @@ fun AdaptiveVideoPlayerScreen(
                         positionMs = timeline.positionMs,
                         bufferedPositionMs = timeline.bufferedPositionMs,
                         durationMs = timeline.durationMs,
+                        cancelScrubTick = osdBarCancelTick,
+                        onScrubStateChanged = { scrubbing -> osdBarScrubbing = scrubbing },
+                        onScrubActivity = { osdInteractionTick = System.currentTimeMillis() },
                         onSeekTo = { targetMs ->
+                            osdBarScrubbing = false
                             osdInteractionTick = System.currentTimeMillis()
                             controller.seekTo(targetMs)
                         },
@@ -1091,6 +1154,9 @@ private fun TvInteractiveSeekBar(
     positionMs: Long,
     bufferedPositionMs: Long,
     durationMs: Long,
+    cancelScrubTick: Long = 0L,
+    onScrubStateChanged: (Boolean) -> Unit = {},
+    onScrubActivity: () -> Unit = {},
     onSeekTo: (Long) -> Unit,
     onTogglePlay: () -> Unit
 ) {
@@ -1103,26 +1169,37 @@ private fun TvInteractiveSeekBar(
     var trackWidthPx by remember { mutableIntStateOf(1) }
     val density = LocalDensity.current
 
-    // Debounced SeekBar scrubbing so holding Left/Right on SeekBar also glides without HTTP thrashing!
+    // Debounced SeekBar scrubbing: preview target glides immediately, then commits after 2s idle or on OK press!
     var isScrubbingBar by remember { mutableStateOf(false) }
     var barPreviewPosMs by remember { mutableLongStateOf(positionMs) }
     var barStepCount by remember { mutableIntStateOf(0) }
     var barScrubTick by remember { mutableLongStateOf(0L) }
 
+    LaunchedEffect(cancelScrubTick) {
+        if (cancelScrubTick > 0L && isScrubbingBar) {
+            isScrubbingBar = false
+            barStepCount = 0
+            onScrubStateChanged(false)
+        }
+    }
+
     LaunchedEffect(isFocused) {
         if (!isFocused && isScrubbingBar) {
             isScrubbingBar = false
             barStepCount = 0
-            onSeekTo(barPreviewPosMs)
+            onScrubStateChanged(false)
         }
     }
 
     LaunchedEffect(isScrubbingBar, barScrubTick) {
         if (isScrubbingBar) {
-            delay(360L)
-            onSeekTo(barPreviewPosMs)
-            isScrubbingBar = false
-            barStepCount = 0
+            delay(SCRUB_AUTO_COMMIT_DELAY_MS)
+            if (isScrubbingBar) {
+                isScrubbingBar = false
+                barStepCount = 0
+                onScrubStateChanged(false)
+                onSeekTo(barPreviewPosMs)
+            }
         }
     }
 
@@ -1130,6 +1207,10 @@ private fun TvInteractiveSeekBar(
 
     val progress = if (durationMs > 0L) {
         (effectivePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    val actualProgress = if (durationMs > 0L) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
     val buffered = if (durationMs > 0L) {
@@ -1161,12 +1242,15 @@ private fun TvInteractiveSeekBar(
                                 barPreviewPosMs = (barPreviewPosMs + dir * step).coerceIn(0L, maxDur)
                                 isScrubbingBar = true
                                 barScrubTick += 1L
+                                onScrubStateChanged(true)
+                                onScrubActivity()
                                 true
                             }
-                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                            Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.ButtonA -> {
                                 if (isScrubbingBar) {
                                     isScrubbingBar = false
                                     barStepCount = 0
+                                    onScrubStateChanged(false)
                                     onSeekTo(barPreviewPosMs)
                                 } else {
                                     onTogglePlay()
@@ -1193,11 +1277,25 @@ private fun TvInteractiveSeekBar(
                         .fillMaxHeight()
                         .background(Color(0x44FFFFFF))
                 )
+                if (isScrubbingBar) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(actualProgress)
+                            .fillMaxHeight()
+                            .background(Color(0x66FFFFFF))
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(progress)
                         .fillMaxHeight()
-                        .background(if (isFocused) Color.White else OneTvColors.AccentGold)
+                        .background(
+                            when {
+                                isScrubbingBar -> OneTvColors.AccentGold
+                                isFocused -> Color.White
+                                else -> OneTvColors.AccentGold
+                            }
+                        )
                 )
             }
 
@@ -1211,7 +1309,7 @@ private fun TvInteractiveSeekBar(
                     .offset { IntOffset(xOffsetPx.roundToInt(), 0) }
                     .size(thumbSizeDp)
                     .clip(CircleShape)
-                    .background(Color.White)
+                    .background(if (isScrubbingBar) OneTvColors.AccentGold else Color.White)
             )
         }
 
@@ -1219,14 +1317,18 @@ private fun TvInteractiveSeekBar(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            val leftHint = if (isFocused) {
-                "${formatDurationMs(effectivePosMs)}  (左右键快进快退 · 确定键暂停/继续)"
-            } else {
-                formatDurationMs(effectivePosMs)
+            val leftHint = when {
+                isScrubbingBar -> "跳转至 ${formatDurationMs(effectivePosMs)}  (按确定键立即跳转 · 停顿 2 秒自动跳转 · 返回取消)"
+                isFocused -> "${formatDurationMs(effectivePosMs)}  (左右键拖动进度 · 确定键暂停/继续)"
+                else -> formatDurationMs(effectivePosMs)
             }
             Text(
                 text = leftHint,
-                color = if (isFocused) Color.White else OneTvColors.TextSecondary,
+                color = when {
+                    isScrubbingBar -> OneTvColors.AccentGold
+                    isFocused -> Color.White
+                    else -> OneTvColors.TextSecondary
+                },
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )

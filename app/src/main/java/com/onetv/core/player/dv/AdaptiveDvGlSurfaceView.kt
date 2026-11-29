@@ -1154,19 +1154,24 @@ vec3 applyDynamicTonemap(vec3 rgbBt2020Linear) {
     vec3 rawNits = max(rgbBt2020Linear * 10000.0, vec3(0.0));
     float lumaIn = dot(rawNits, vec3(0.2627, 0.6780, 0.0593));
 
-    // Adaptive shadow/dim-indoor lift (< 30 nits) that tapers smoothly to 1.24x on bright skin/shirts (> 65 nits),
-    // opening up dark scenes while keeping sunlit faces, shirts, and clouds 100% free of overexposure!
+    // Adaptive exposure curve for GPU SDR tonemapping:
+    // - Deep shadows (< 25 nits): gentle shadow lift so indoor/night shots stay clear
+    // - Midtones (30–80 nits): balanced natural skin brightness
+    // - Highlights (> 75 nits): smoothly tapers down to 1.02x so bright skin, white shirts,
+    //   and sunlit clouds never clip or overexpose (especially on bright 500+ nit HDR TVs).
     float exposureMul;
     if (uOutputHdr10 == 1) {
         exposureMul = uBrightnessBoost;
     } else {
-        float shadowWeight = 1.0 / (1.0 + lumaIn / 24.0);
-        exposureMul = (1.24 + 0.36 * shadowWeight) * uBrightnessBoost;
+        float shadowWeight = 1.0 / (1.0 + lumaIn / 22.0);
+        float highlightTaper = smoothstep(75.0, 260.0, lumaIn);
+        float baseGain = mix(1.18, 1.02, highlightTaper);
+        exposureMul = (baseGain + 0.32 * shadowWeight) * uBrightnessBoost;
     }
 
     vec3 nits = rawNits * exposureMul;
     float peakIn = max(max(nits.r, nits.g), max(nits.b, 1e-4));
-    float effectiveSrcMax = max(uSourceMaxNits * (1.24 * uBrightnessBoost), uTargetPeakNits * 1.45);
+    float effectiveSrcMax = max(uSourceMaxNits * (1.08 * uBrightnessBoost), uTargetPeakNits * 1.45);
 
     float mappedPeakNits = peakIn;
     if (uTonemapCurve == 0) {

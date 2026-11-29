@@ -459,6 +459,12 @@ object DeviceCapabilitiesDetector {
 
             7 -> {
                 when {
+                    // MediaTek / MStar TVs (e.g. TCL/FFALCON MT5879/MT9652, Sony, Hisense) expose
+                    // OMX.MS.DOLBY_VISION.DVHE.DTR, yet single-track MKV P7 FEL remuxes frequently
+                    // stall or drop out of DV on DVHE.DTR; real-time Rust P7 -> P8.1 RPU conversion
+                    // feeds their native DVHE.ST decoder cleanly while preserving full dynamic DoVi.
+                    caps.displaySupportsDolbyVision && caps.codecSupportsHwDvP8 && isMediaTekMstarDvDtr(caps) ->
+                        DvPipelineStrategy.DV_P7_TO_P81_CONVERSION
                     caps.displaySupportsDolbyVision && caps.codecSupportsHwDvP7 ->
                         DvPipelineStrategy.NATIVE_DV_PASSTHROUGH
                     caps.displaySupportsDolbyVision && caps.codecSupportsHwDvP8 ->
@@ -490,6 +496,15 @@ object DeviceCapabilitiesDetector {
                     DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR
                 }
             }
+        }
+    }
+
+    private fun isMediaTekMstarDvDtr(caps: HardwareCapabilities): Boolean {
+        return caps.dvHardwareDecoderNames.any { name ->
+            val lower = name.lowercase()
+            lower.contains("omx.ms.dolby_vision.dvhe.dtr") ||
+                lower.contains("omx.mtk.dolby_vision") ||
+                lower.contains("c2.mtk.dolby_vision")
         }
     }
 

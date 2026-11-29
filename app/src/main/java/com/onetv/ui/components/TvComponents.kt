@@ -11,12 +11,15 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,12 +50,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -64,10 +69,13 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -339,6 +347,7 @@ fun MediaSpecBadgesRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TvPosterCard(
     item: MediaItemModel,
@@ -350,10 +359,34 @@ fun TvPosterCard(
     width: Dp = 152.dp
 ) {
     var cardFocused by remember { mutableStateOf(false) }
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var cardSize by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current
+    val extraTopPx = with(density) { 12.dp.toPx() }
+    val extraBottomPx = with(density) { 20.dp.toPx() }
+
+    // Ensure LazyVerticalGrid / LazyColumn brings the ENTIRE card (including bottom title + year/rating)
+    // into view when the poster receives D-pad focus, preventing last-row title clipping.
+    LaunchedEffect(cardFocused) {
+        if (cardFocused) {
+            withFrameNanos { }
+            val rect = if (cardSize.width > 0 && cardSize.height > 0) {
+                Rect(
+                    left = 0f,
+                    top = -extraTopPx,
+                    right = cardSize.width.toFloat(),
+                    bottom = cardSize.height.toFloat() + extraBottomPx
+                )
+            } else null
+            bringIntoViewRequester.bringIntoView(rect)
+        }
+    }
 
     Column(
         modifier = modifier
             .width(width)
+            .onSizeChanged { cardSize = it }
+            .bringIntoViewRequester(bringIntoViewRequester)
             .padding(vertical = 6.dp)
     ) {
         TvFocusableBox(
@@ -531,6 +564,7 @@ fun TvPosterCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TvLandscapeCard(
     item: MediaItemModel,
@@ -546,10 +580,32 @@ fun TvLandscapeCard(
     isHighlighted: Boolean = false
 ) {
     var cardFocused by remember { mutableStateOf(false) }
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var cardSize by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current
+    val extraTopPx = with(density) { 10.dp.toPx() }
+    val extraBottomPx = with(density) { 18.dp.toPx() }
+
+    LaunchedEffect(cardFocused) {
+        if (cardFocused) {
+            withFrameNanos { }
+            val rect = if (cardSize.width > 0 && cardSize.height > 0) {
+                Rect(
+                    left = 0f,
+                    top = -extraTopPx,
+                    right = cardSize.width.toFloat(),
+                    bottom = cardSize.height.toFloat() + extraBottomPx
+                )
+            } else null
+            bringIntoViewRequester.bringIntoView(rect)
+        }
+    }
 
     Column(
         modifier = Modifier
             .width(width)
+            .onSizeChanged { cardSize = it }
+            .bringIntoViewRequester(bringIntoViewRequester)
             .padding(vertical = 6.dp)
     ) {
         TvFocusableBox(

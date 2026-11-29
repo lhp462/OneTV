@@ -103,4 +103,66 @@ class DeviceCapabilitiesDetectorTest {
             DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.DOLBY_VISION_P5, 5, rkSdrCaps, settings)
         )
     }
+
+    @Test
+    fun tclMt5879MstarTvUsesNativeDvAndSafeP7ToP81() {
+        val tclMt5879Caps = HardwareCapabilities(
+            deviceModelTag = "tcl_mt5879_cn (Android 11)",
+            isAmlogicSoC = false,
+            isS905x3OrUncertifiedAmlogic = false,
+            supportsOpenGlEs3 = true,
+            glOsdSupportsTrueHdr10Output = false,
+            displaySupportsDolbyVision = true,
+            displaySupportsHdr10 = true,
+            displaySupportsHdr10Plus = true,
+            displaySupportsHlg = true,
+            displayMaxLuminanceNits = 500f,
+            codecSupportsHwDvP5 = true,
+            codecSupportsHwDvP7 = true,
+            codecSupportsHwDvP8 = true,
+            codecSupportsHwHevcMain10 = true,
+            codecSupportsHwAv1 = true,
+            dvHardwareDecoderNames = listOf(
+                "OMX.MS.DOLBY_VISION.DVHE.DTR.Decoder",
+                "OMX.MS.DOLBY_VISION.DVHE.STN.Decoder",
+                "OMX.MS.DOLBY_VISION.DVHE.ST.Decoder",
+                "OMX.MS.DOLBY_VISION.Decoder"
+            ),
+            hevcHardwareDecoderNames = listOf("OMX.MS.HEVC.Decoder")
+        )
+        val autoSettings = PlayerSettings(dvColorMode = DvColorMode.AUTO_ADAPTIVE)
+        assertEquals(
+            DvPipelineStrategy.STANDARD_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.SDR, null, tclMt5879Caps, autoSettings)
+        )
+        assertEquals(
+            DvPipelineStrategy.STANDARD_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.HDR10, null, tclMt5879Caps, autoSettings)
+        )
+        assertEquals(
+            DvPipelineStrategy.STANDARD_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.HDR10_PLUS, null, tclMt5879Caps, autoSettings)
+        )
+        assertEquals(
+            DvPipelineStrategy.NATIVE_DV_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.DOLBY_VISION_P5, 5, tclMt5879Caps, autoSettings)
+        )
+        assertEquals(
+            DvPipelineStrategy.NATIVE_DV_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.DOLBY_VISION_P8, 8, tclMt5879Caps, autoSettings)
+        )
+        assertEquals(
+            DvPipelineStrategy.DV_P7_TO_P81_CONVERSION,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.DOLBY_VISION_P7, 7, tclMt5879Caps, autoSettings)
+        )
+        assertEquals(
+            DvPipelineStrategy.NATIVE_DV_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(
+                DynamicRangeType.DOLBY_VISION_P7,
+                7,
+                tclMt5879Caps,
+                PlayerSettings(dvColorMode = DvColorMode.FORCE_NATIVE_DV)
+            )
+        )
+    }
 }

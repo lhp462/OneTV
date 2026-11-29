@@ -1387,7 +1387,7 @@ fun LibraryCatalogGridScreen(
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(top = 6.dp, bottom = 52.dp),
+                contentPadding = PaddingValues(top = 10.dp, bottom = 84.dp),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxSize()
@@ -1506,7 +1506,7 @@ fun GlobalSearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
-            .padding(top = 84.dp, start = 48.dp, end = 48.dp, bottom = 28.dp)
+            .padding(top = 84.dp, start = 48.dp, end = 48.dp, bottom = 12.dp)
             .escapeUpToTopNav(focusManager, topNavFocusRequester),
         horizontalArrangement = Arrangement.spacedBy(32.dp)
     ) {
@@ -1773,7 +1773,7 @@ fun GlobalSearchScreen(
                 LazyVerticalGrid(
                     state = searchGridState,
                     columns = GridCells.Adaptive(minSize = 146.dp),
-                    contentPadding = PaddingValues(bottom = 36.dp),
+                    contentPadding = PaddingValues(top = 10.dp, bottom = 84.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     modifier = Modifier.fillMaxSize()
