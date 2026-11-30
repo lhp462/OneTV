@@ -1,7 +1,11 @@
 package com.onetv.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.onetv.BuildConfig
@@ -117,6 +121,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeCatalogLibrary: MediaLibraryView? = null
     private var catalogLoadJob: Job? = null
+    private var catalogLoadMoreJob: Job? = null
+    private var refreshHomeJob: Job? = null
+    private var openDetailJob: Job? = null
+    private var startPlaybackJob: Job? = null
+
+    private val _localStoragePermissionRequestId = MutableStateFlow(0)
+    val localStoragePermissionRequestId: StateFlow<Int> = _localStoragePermissionRequestId.asStateFlow()
+    private var localPermissionPromptedThisSession = false
 
     private val _libraryWatchHistory = MutableStateFlow<List<MediaItemModel>>(emptyList())
     val libraryWatchHistory: StateFlow<List<MediaItemModel>> = _libraryWatchHistory.asStateFlow()
@@ -562,8 +574,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("已清空本机播放记录")
     }
 
+    fun hasLocalVideoStoragePermission(): Boolean {
+        val perm = requiredLocalVideoPermission()
+        return ContextCompat.checkSelfPermission(getApplication(), perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestLocalStoragePermissionIfNeeded(forcePrompt: Boolean) {
+        if (hasLocalVideoStoragePermission()) return
+        if (!forcePrompt && localPermissionPromptedThisSession) return
+        localPermissionPromptedThisSession = true
+        _localStoragePermissionRequestId.value += 1
+    }
+
+    fun onLocalStoragePermissionResult(granted: Boolean) {
+        if (granted) {
+            showToast("已授权本地存储，正在扫描视频...")
+            refreshHome()
+        } else {
+            showToast("未授予本地视频读取权限，可在电视系统设置中开启")
+        }
+    }
+
     fun refreshHome(silent: Boolean = false) {
-        viewModelScope.launch {
+        refreshHomeJob?.cancel()
+        refreshHomeJob = viewModelScope.launch {
+            if (settingsStore.servers.value.any { it.type == ServerType.LOCAL }) {
+                requestLocalStoragePermissionIfNeeded(forcePrompt = false)
+            }
             if (!silent) _isHomeLoading.value = true
             val dashboard = repository.loadHomeDashboard(_selectedServerScope.value)
             _selectedServerScope.value = dashboard.scopeId
@@ -614,6 +651,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _activeCatalogSort.value = sortKey
         _activeCatalogFilter.value = filterKey
         catalogLoadJob?.cancel()
+        catalogLoadMoreJob?.cancel()
         catalogLoadJob = viewModelScope.launch {
             _isCatalogLoading.value = true
             _isCatalogLoadingMore.value = false
@@ -647,7 +685,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_isCatalogLoading.value || _isCatalogLoadingMore.value || !_libraryCatalogHasMore.value) return
         val filterKey = _activeCatalogFilter.value
         val currentList = _libraryCatalogItems.value
-        viewModelScope.launch {
+        catalogLoadMoreJob?.cancel()
+        catalogLoadMoreJob = viewModelScope.launch {
             _isCatalogLoadingMore.value = true
             val order = if (sortKey.startsWith("SortName")) "Ascending" else "Descending"
             val (nextPage, total) = repository.loadLibraryCatalogPaged(
@@ -720,7 +759,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openItemDetail(item: MediaItemModel) {
         navigateTo(ScreenRoute.ItemDetail(item))
-        viewModelScope.launch {
+        openDetailJob?.cancel()
+        openDetailJob = viewModelScope.launch {
             loadItemDetailInternal(item, showSpinner = true)
         }
     }
@@ -898,174 +938,187 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         episodePlaylist: List<MediaItemModel> = emptyList(),
         fromBeginning: Boolean = false
     ) {
-        viewModelScope.launch {
-            val rawLoaded = if (item.mediaSources.isEmpty() ||
-                (item.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
-                    item.mediaSources.firstOrNull()?.httpHeaders.isNullOrEmpty())
-            ) {
-                repository.loadItemDetail(item)
-            } else {
-                item
-            }
-            val fullItem = if (fromBeginning) {
-                rawLoaded
-            } else {
-                mergeWithLocalProgress(rawLoaded, item)
-            }
-
-            if (fullItem.type == MediaItemType.SERIES) {
-                val allEps = repository.loadEpisodes(fullItem.id, fullItem.serverId, null, lightweight = true)
-                    .let { list -> list.filter { (it.parentIndexNumber ?: 1) > 0 }.ifEmpty { list } }
-                    .map { mergeWithLocalProgress(it) }
-                val eps = allEps.ifEmpty {
-                    _detailState.value.episodes.takeIf { _detailState.value.item?.id == fullItem.id }.orEmpty()
-                }
-                val targetEp = eps.filter { it.resumePositionMs > 5_000L && !isFinishedOrNearEnd(it) }
-                    .maxByOrNull { it.lastPlayedEpochMs }
-                    ?: eps.firstOrNull { !it.isPlayed }
-                    ?: eps.firstOrNull()
-                if (targetEp != null) {
-                    startPlayback(targetEp, 0, eps, fromBeginning)
-                } else {
-                    showToast("暂无可播放剧集")
-                }
-                return@launch
-            }
-
-            val source = fullItem.mediaSources.getOrNull(sourceIndex)
-                ?: fullItem.mediaSources.firstOrNull()
-                ?: fullItem.directPath?.let { directUrl ->
-                    MediaSourceVersion(
-                        id = fullItem.id,
-                        name = fullItem.title,
-                        streamUrl = directUrl,
-                        videoSpec = fullItem.videoSpec
-                    )
-                }
-
-            if (source == null || source.streamUrl.isBlank()) {
-                showToast("未获取到有效播放地址")
-                return@launch
-            }
-
-            var activePlaylist = episodePlaylist
-            var activeEpIdx = activePlaylist.indexOfFirst { it.id == fullItem.id }
-            val playerRoute = ScreenRoute.Player(
-                item = fullItem,
-                selectedSource = source,
-                episodePlaylist = activePlaylist,
-                currentEpisodeIndex = activeEpIdx
-            )
-
-            if (_currentRoute.value is ScreenRoute.Player && routeStack.isNotEmpty()) {
-                routeStack.removeLast()
-            }
-            navigateTo(playerRoute)
-
-            // Non-blocking background upgrade to full-series ordered playlist (enables instant 0ms video start + cross-season 上一集/下一集/自动下一集!)
-            val needsFullSeriesUpgrade = fullItem.type == MediaItemType.EPISODE &&
-                !fullItem.seriesId.isNullOrBlank() &&
-                fullItem.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
-                !(activePlaylist.size > 1 &&
-                    activePlaylist.any { it.id == fullItem.id } &&
-                    activePlaylist.mapNotNull { it.parentIndexNumber }.distinct().size > 1)
-
-            if (needsFullSeriesUpgrade) {
-                viewModelScope.launch {
-                    val allSeriesEps = repository.loadEpisodes(
-                        seriesId = fullItem.seriesId!!,
-                        serverId = fullItem.serverId,
-                        seasonId = null,
-                        lightweight = true
-                    )
-                    val orderedRegular = if ((fullItem.parentIndexNumber ?: 1) == 0) {
-                        allSeriesEps
-                    } else {
-                        allSeriesEps.filter { (it.parentIndexNumber ?: 1) > 0 }.ifEmpty { allSeriesEps }
-                    }
-                    val newIdx = orderedRegular.indexOfFirst { it.id == fullItem.id }
-                    if (newIdx >= 0 && orderedRegular.size >= activePlaylist.size) {
-                        activePlaylist = orderedRegular
-                        activeEpIdx = newIdx
-                        val curRoute = _currentRoute.value
-                        if (curRoute is ScreenRoute.Player && curRoute.item.id == fullItem.id) {
-                            val updatedRoute = curRoute.copy(
-                                episodePlaylist = orderedRegular,
-                                currentEpisodeIndex = newIdx
-                            )
-                            if (routeStack.isNotEmpty() && routeStack.last() is ScreenRoute.Player) {
-                                routeStack.removeLast()
-                                routeStack.addLast(updatedRoute)
-                            }
-                            _currentRoute.value = updatedRoute
-                        }
-                    }
-                }
-            }
-
-            val settings = settingsStore.settings.value
-            val seriesKey = fullItem.seriesId ?: fullItem.id
-            val skipCfg = settingsStore.skipConfigs.value[seriesKey]
-            val introSec = skipCfg?.introSkipSec ?: settings.defaultIntroSkipSec
-            val outroSec = skipCfg?.outroSkipSec ?: settings.defaultOutroSkipSec
-            val rawResumeMs = fullItem.resumePositionMs
-            val startPos = when {
-                fromBeginning -> 0L
-                fullItem.durationMs > 60_000L && rawResumeMs >= fullItem.durationMs - 10_000L -> 0L
-                else -> rawResumeMs
-            }
-
-            playerController.onPeriodicProgressReport = { posMs, durMs, isPaused ->
-                viewModelScope.launch {
-                    repository.reportProgress(
-                        item = fullItem,
-                        sourceId = source.id,
-                        streamUrl = source.streamUrl,
-                        positionMs = posMs,
-                        durationMs = durMs,
-                        isPaused = isPaused
-                    )
-                }
-            }
-
-            playerController.onEpisodeEndedOrOutroReached = {
-                viewModelScope.launch {
-                    val completedDur = playerController.timelineState.value.durationMs.coerceAtLeast(fullItem.durationMs)
-                    if (completedDur > 0L) {
-                        repository.reportStop(
-                            item = fullItem.copy(isPlayed = true),
-                            sourceId = source.id,
-                            streamUrl = source.streamUrl,
-                            positionMs = completedDur,
-                            durationMs = completedDur
-                        )
-                    }
-                    if (settingsStore.settings.value.autoPlayNextEpisode &&
-                        activeEpIdx >= 0 &&
-                        activeEpIdx + 1 < activePlaylist.size
-                    ) {
-                        val nextEp = activePlaylist[activeEpIdx + 1]
-                        val epCode = formatEpisodeCode(nextEp, activeEpIdx + 2)
-                        val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
-                        showToast("本集已播完，正在自动播放下一集：$label")
-                        startPlayback(nextEp, 0, activePlaylist, fromBeginning = true)
-                    }
-                }
-            }
-
-            repository.reportStart(fullItem, source.id, source.streamUrl, startPos)
-            playerController.playMedia(
-                streamUrl = source.streamUrl,
-                headers = source.httpHeaders,
-                startPositionMs = startPos,
-                hintDynamicRange = source.videoSpec.dynamicRange,
-                hintDvProfile = source.videoSpec.dvProfile,
-                externalSubtitles = source.subtitleStreams,
-                chapters = fullItem.chapters,
-                introSkipSec = introSec,
-                outroSkipSec = outroSec
-            )
+        startPlaybackJob?.cancel()
+        startPlaybackJob = viewModelScope.launch {
+            startPlaybackInternal(item, sourceIndex, episodePlaylist, fromBeginning)
         }
+    }
+
+    private suspend fun startPlaybackInternal(
+        item: MediaItemModel,
+        sourceIndex: Int,
+        episodePlaylist: List<MediaItemModel>,
+        fromBeginning: Boolean
+    ) {
+        val rawLoaded = if (item.mediaSources.isEmpty() ||
+            (item.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
+                item.mediaSources.firstOrNull()?.httpHeaders.isNullOrEmpty())
+        ) {
+            repository.loadItemDetail(item)
+        } else {
+            item
+        }
+        val fullItem = if (fromBeginning) {
+            rawLoaded
+        } else {
+            mergeWithLocalProgress(rawLoaded, item)
+        }
+
+        if (fullItem.type == MediaItemType.SERIES) {
+            val allEps = repository.loadEpisodes(fullItem.id, fullItem.serverId, null, lightweight = true)
+                .let { list -> list.filter { (it.parentIndexNumber ?: 1) > 0 }.ifEmpty { list } }
+                .map { mergeWithLocalProgress(it) }
+            val eps = allEps.ifEmpty {
+                _detailState.value.episodes.takeIf { _detailState.value.item?.id == fullItem.id }.orEmpty()
+            }
+            val targetEp = eps.filter { it.resumePositionMs > 5_000L && !isFinishedOrNearEnd(it) }
+                .maxByOrNull { it.lastPlayedEpochMs }
+                ?: eps.firstOrNull { !it.isPlayed }
+                ?: eps.firstOrNull()
+            if (targetEp != null) {
+                startPlaybackInternal(targetEp, 0, eps, fromBeginning)
+            } else {
+                showToast("暂无可播放剧集")
+            }
+            return
+        }
+
+        val rawSource = fullItem.mediaSources.getOrNull(sourceIndex)
+            ?: fullItem.mediaSources.firstOrNull()
+            ?: fullItem.directPath?.let { directUrl ->
+                MediaSourceVersion(
+                    id = fullItem.id,
+                    name = fullItem.title,
+                    streamUrl = directUrl,
+                    videoSpec = fullItem.videoSpec
+                )
+            }
+
+        if (rawSource == null || rawSource.streamUrl.isBlank()) {
+            showToast("未获取到有效播放地址")
+            return
+        }
+        // Resolve port-independent SMB logical URIs (and legacy cached loopback URLs) onto active SMB proxy
+        val source = withContext(Dispatchers.IO) { repository.resolvePlayableSource(rawSource) }
+        val persistedStreamUrl = rawSource.streamUrl
+
+        var activePlaylist = episodePlaylist
+        var activeEpIdx = activePlaylist.indexOfFirst { it.id == fullItem.id }
+        val playerRoute = ScreenRoute.Player(
+            item = fullItem,
+            selectedSource = source,
+            episodePlaylist = activePlaylist,
+            currentEpisodeIndex = activeEpIdx
+        )
+
+        if (_currentRoute.value is ScreenRoute.Player && routeStack.isNotEmpty()) {
+            routeStack.removeLast()
+        }
+        navigateTo(playerRoute)
+
+        // Non-blocking background upgrade to full-series ordered playlist (enables instant 0ms video start + cross-season 上一集/下一集/自动下一集!)
+        val needsFullSeriesUpgrade = fullItem.type == MediaItemType.EPISODE &&
+            !fullItem.seriesId.isNullOrBlank() &&
+            fullItem.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
+            !(activePlaylist.size > 1 &&
+                activePlaylist.any { it.id == fullItem.id } &&
+                activePlaylist.mapNotNull { it.parentIndexNumber }.distinct().size > 1)
+
+        if (needsFullSeriesUpgrade) {
+            viewModelScope.launch {
+                val allSeriesEps = repository.loadEpisodes(
+                    seriesId = fullItem.seriesId!!,
+                    serverId = fullItem.serverId,
+                    seasonId = null,
+                    lightweight = true
+                )
+                val orderedRegular = if ((fullItem.parentIndexNumber ?: 1) == 0) {
+                    allSeriesEps
+                } else {
+                    allSeriesEps.filter { (it.parentIndexNumber ?: 1) > 0 }.ifEmpty { allSeriesEps }
+                }
+                val newIdx = orderedRegular.indexOfFirst { it.id == fullItem.id }
+                if (newIdx >= 0 && orderedRegular.size >= activePlaylist.size) {
+                    activePlaylist = orderedRegular
+                    activeEpIdx = newIdx
+                    val curRoute = _currentRoute.value
+                    if (curRoute is ScreenRoute.Player && curRoute.item.id == fullItem.id) {
+                        val updatedRoute = curRoute.copy(
+                            episodePlaylist = orderedRegular,
+                            currentEpisodeIndex = newIdx
+                        )
+                        if (routeStack.isNotEmpty() && routeStack.last() is ScreenRoute.Player) {
+                            routeStack.removeLast()
+                            routeStack.addLast(updatedRoute)
+                        }
+                        _currentRoute.value = updatedRoute
+                    }
+                }
+            }
+        }
+
+        val settings = settingsStore.settings.value
+        val seriesKey = fullItem.seriesId ?: fullItem.id
+        val skipCfg = settingsStore.skipConfigs.value[seriesKey]
+        val introSec = skipCfg?.introSkipSec ?: settings.defaultIntroSkipSec
+        val outroSec = skipCfg?.outroSkipSec ?: settings.defaultOutroSkipSec
+        val rawResumeMs = fullItem.resumePositionMs
+        val startPos = when {
+            fromBeginning -> 0L
+            fullItem.durationMs > 60_000L && rawResumeMs >= fullItem.durationMs - 10_000L -> 0L
+            else -> rawResumeMs
+        }
+
+        playerController.onPeriodicProgressReport = { posMs, durMs, isPaused ->
+            viewModelScope.launch {
+                repository.reportProgress(
+                    item = fullItem,
+                    sourceId = source.id,
+                    streamUrl = persistedStreamUrl,
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    isPaused = isPaused
+                )
+            }
+        }
+
+        playerController.onEpisodeEndedOrOutroReached = {
+            viewModelScope.launch {
+                val completedDur = playerController.timelineState.value.durationMs.coerceAtLeast(fullItem.durationMs)
+                if (completedDur > 0L) {
+                    repository.reportStop(
+                        item = fullItem.copy(isPlayed = true),
+                        sourceId = source.id,
+                        streamUrl = persistedStreamUrl,
+                        positionMs = completedDur,
+                        durationMs = completedDur
+                    )
+                }
+                if (settingsStore.settings.value.autoPlayNextEpisode &&
+                    activeEpIdx >= 0 &&
+                    activeEpIdx + 1 < activePlaylist.size
+                ) {
+                    val nextEp = activePlaylist[activeEpIdx + 1]
+                    val epCode = formatEpisodeCode(nextEp, activeEpIdx + 2)
+                    val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
+                    showToast("本集已播完，正在自动播放下一集：$label")
+                    startPlayback(nextEp, 0, activePlaylist, fromBeginning = true)
+                }
+            }
+        }
+
+        repository.reportStart(fullItem, source.id, persistedStreamUrl, startPos)
+        playerController.playMedia(
+            streamUrl = source.streamUrl,
+            headers = source.httpHeaders,
+            startPositionMs = startPos,
+            hintDynamicRange = source.videoSpec.dynamicRange,
+            hintDvProfile = source.videoSpec.dvProfile,
+            externalSubtitles = source.subtitleStreams,
+            chapters = fullItem.chapters,
+            introSkipSec = introSec,
+            outroSkipSec = outroSec
+        )
     }
 
     fun playPreviousEpisode() {
@@ -1224,7 +1277,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val existing = existingId?.let { id -> settingsStore.servers.value.firstOrNull { it.id == id } }
-            // Allow keeping existing token if editing remark/URL without re-typing password when password left blank & existing has token
+            // Keep existing token/password when editing remark or URL without re-typing password
+            if (existing != null && password.isBlank() && existing.accessToken.isNotBlank()) {
+                val normalizedUrl = url.trim().trimEnd('/').let { raw ->
+                    if (raw.isBlank()) existing.baseUrl
+                    else if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) "http://$raw"
+                    else raw
+                }
+                val updated = existing.copy(
+                    name = remarkName.ifBlank { existing.name },
+                    type = type,
+                    baseUrl = normalizedUrl,
+                    username = username.trim().ifBlank { existing.username }
+                )
+                val urlChanged = !normalizedUrl.equals(existing.baseUrl, ignoreCase = true)
+                if (urlChanged && repository.embyClient.pingLatencyMs(updated) == null) {
+                    onComplete(Result.failure(IllegalStateException("连接新地址失败，请检查地址或重新输入密码登录")))
+                    return@launch
+                }
+                settingsStore.upsertServer(updated)
+                refreshHome()
+                onComplete(Result.success(updated))
+                return@launch
+            }
+
             val authRes = repository.embyClient.authenticate(url, username, password, type)
             authRes.fold(
                 onSuccess = { auth ->
@@ -1260,7 +1336,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveWebDavOrSmbOrLocalServer(config: MediaServerConfig) {
         viewModelScope.launch {
             settingsStore.upsertServer(config)
-            if (config.type == ServerType.WEBDAV || config.type == ServerType.SMB) {
+            if (config.type == ServerType.LOCAL) {
+                requestLocalStoragePermissionIfNeeded(forcePrompt = true)
+            } else if (config.type == ServerType.WEBDAV || config.type == ServerType.SMB) {
                 showToast("正在扫描 ${config.name} ...")
                 repository.rescanRemoteSource(config)
             }
@@ -1276,6 +1354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeServer(serverId: String) {
         settingsStore.removeServer(serverId)
+        repository.removeServerData(serverId)
         if (_selectedServerScope.value == serverId) {
             _selectedServerScope.value = SERVER_SCOPE_ALL
             settingsStore.updateSettings { it.copy(selectedServerScope = SERVER_SCOPE_ALL) }
@@ -1295,8 +1374,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        refreshHomeJob?.cancel()
+        openDetailJob?.cancel()
+        startPlaybackJob?.cancel()
+        catalogLoadJob?.cancel()
+        catalogLoadMoreJob?.cancel()
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
         portalServer.stop()
+        repository.close()
         playerController.release()
         super.onCleared()
+    }
+
+    companion object {
+        fun requiredLocalVideoPermission(): String =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_VIDEO
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
     }
 }

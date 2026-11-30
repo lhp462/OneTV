@@ -398,7 +398,8 @@ class EmbyJellyfinClient {
         config: MediaServerConfig,
         itemId: String,
         mediaSourceId: String,
-        positionMs: Long
+        positionMs: Long,
+        playSessionId: String? = null
     ) = withContext(Dispatchers.IO) {
         runCatching {
             val payload = buildJsonObject {
@@ -407,6 +408,7 @@ class EmbyJellyfinClient {
                 put("PositionTicks", positionMs * 10_000L)
                 put("CanSeek", true)
                 put("PlayMethod", "DirectPlay")
+                if (!playSessionId.isNullOrBlank()) put("PlaySessionId", playSessionId)
             }.toString()
             postJson(config, "/Sessions/Playing", payload)
         }
@@ -417,7 +419,8 @@ class EmbyJellyfinClient {
         itemId: String,
         mediaSourceId: String,
         positionMs: Long,
-        isPaused: Boolean
+        isPaused: Boolean,
+        playSessionId: String? = null
     ) = withContext(Dispatchers.IO) {
         runCatching {
             val payload = buildJsonObject {
@@ -427,6 +430,7 @@ class EmbyJellyfinClient {
                 put("IsPaused", isPaused)
                 put("CanSeek", true)
                 put("PlayMethod", "DirectPlay")
+                if (!playSessionId.isNullOrBlank()) put("PlaySessionId", playSessionId)
             }.toString()
             postJson(config, "/Sessions/Playing/Progress", payload)
         }
@@ -436,13 +440,15 @@ class EmbyJellyfinClient {
         config: MediaServerConfig,
         itemId: String,
         mediaSourceId: String,
-        positionMs: Long
+        positionMs: Long,
+        playSessionId: String? = null
     ) = withContext(Dispatchers.IO) {
         runCatching {
             val payload = buildJsonObject {
                 put("ItemId", itemId)
                 put("MediaSourceId", mediaSourceId)
                 put("PositionTicks", positionMs * 10_000L)
+                if (!playSessionId.isNullOrBlank()) put("PlaySessionId", playSessionId)
             }.toString()
             postJson(config, "/Sessions/Playing/Stopped", payload)
         }

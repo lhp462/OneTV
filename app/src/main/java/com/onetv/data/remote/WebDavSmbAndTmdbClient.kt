@@ -188,7 +188,10 @@ class WebDavAndSmbClient {
 
     private val smbConfigs = ConcurrentHashMap<String, MediaServerConfig>()
     // Lazy-init SMBClient with 1MB streaming buffer, DFS & multi-protocol negotiation for high-bitrate 4K NAS playback
+    @Volatile
+    private var smbClientInitialized = false
     private val sharedSmbClient: SMBClient by lazy {
+        smbClientInitialized = true
         val cfg = SmbConfig.builder()
             .withDfsEnabled(true)
             .withMultiProtocolNegotiate(true)
@@ -202,6 +205,62 @@ class WebDavAndSmbClient {
     private val cachedSmbShares = ConcurrentHashMap<String, DiskShare>()
     private var smbProxyEngine: ApplicationEngine? = null
     private var smbProxyPort: Int = 18689
+
+    fun unregisterSmbServer(serverId: String) {
+        smbConfigs.remove(serverId)
+        cachedSmbShares.remove(serverId)?.let { runCatching { it.close() } }
+    }
+
+    /**
+     * Resolves a port-independent logical SMB URI (`onetv-smb://<serverId>?path=...`) or a legacy
+     * cached loopback proxy URL (`http://127.0.0.1:<oldPort>/smb/<serverId>?path=...`) into a live
+     * HTTP URL on the currently running SMB proxy port, registering credentials and starting the
+     * proxy lazily on demand so cached SMB media stays playable across app restarts and port shifts.
+     */
+    fun resolveSmbPlaybackUrl(rawUrl: String, servers: List<MediaServerConfig>): String {
+        val (serverId, encodedPath) = parseSmbLogicalOrLegacyUrl(rawUrl) ?: return rawUrl
+        val serverCfg = servers.firstOrNull { it.id == serverId }
+        if (serverCfg != null) {
+            val prev = smbConfigs.put(serverId, serverCfg)
+            if (prev != null && (prev.baseUrl != serverCfg.baseUrl || prev.shareName != serverCfg.shareName ||
+                    prev.username != serverCfg.username || prev.password != serverCfg.password)
+            ) {
+                cachedSmbShares.remove(serverId)?.let { runCatching { it.close() } }
+            }
+        }
+        val activePort = ensureSmbProxyStarted()
+        return "http://127.0.0.1:$activePort/smb/$serverId?path=$encodedPath"
+    }
+
+    private fun parseSmbLogicalOrLegacyUrl(url: String): Pair<String, String>? {
+        val logicalPrefix = "onetv-smb://"
+        if (url.startsWith(logicalPrefix)) {
+            val rest = url.removePrefix(logicalPrefix)
+            val qIdx = rest.indexOf("?path=")
+            if (qIdx > 0) {
+                return rest.substring(0, qIdx) to rest.substring(qIdx + 6)
+            }
+            return null
+        }
+        val legacyMatch = Regex("""^http://127\.0\.0\.1:\d+/smb/([^?]+)\?path=(.+)$""").matchEntire(url)
+        if (legacyMatch != null) {
+            return legacyMatch.groupValues[1] to legacyMatch.groupValues[2]
+        }
+        return null
+    }
+
+    fun close() {
+        runCatching { smbProxyEngine?.stop(250, 500) }
+        smbProxyEngine = null
+        val shares = cachedSmbShares.values.toList()
+        cachedSmbShares.clear()
+        for (share in shares) {
+            runCatching { share.close() }
+        }
+        if (smbClientInitialized) {
+            runCatching { sharedSmbClient.close() }
+        }
+    }
 
     fun ensureSmbProxyStarted(): Int {
         if (smbProxyEngine != null) return smbProxyPort
@@ -263,28 +322,59 @@ class WebDavAndSmbClient {
         cfg: MediaServerConfig,
         remotePath: String
     ) {
+        var smbFile: com.hierynomus.smbj.share.File? = null
+        var ownershipTransferredToStream = false
         try {
             val share = withContext(Dispatchers.IO) { acquirePooledSmbShare(cfg) }
-            val smbFile = share.openFile(
-                remotePath.trimStart('/', '\\').replace('/', '\\'),
-                EnumSet.of(AccessMask.GENERIC_READ),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                null
-            )
-            val totalSize = smbFile.fileInformation.standardInformation.endOfFile
-            val rangeHeader = call.request.headers[HttpHeaders.Range]
+            val openedFile = withContext(Dispatchers.IO) {
+                share.openFile(
+                    remotePath.trimStart('/', '\\').replace('/', '\\'),
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+            }
+            smbFile = openedFile
+            val totalSize = withContext(Dispatchers.IO) {
+                openedFile.fileInformation.standardInformation.endOfFile
+            }
+            if (totalSize <= 0L) {
+                runCatching { openedFile.close() }
+                smbFile = null
+                call.response.header(HttpHeaders.AcceptRanges, "bytes")
+                call.response.header(HttpHeaders.ContentLength, "0")
+                call.respondText("", status = HttpStatusCode.OK)
+                return
+            }
 
+            val rangeHeader = call.request.headers[HttpHeaders.Range]
             var startOffset = 0L
             var endOffset = totalSize - 1L
             var isPartial = false
 
             if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-                val spec = rangeHeader.removePrefix("bytes=").split('-')
-                startOffset = spec.getOrNull(0)?.toLongOrNull() ?: 0L
-                endOffset = spec.getOrNull(1)?.takeIf { it.isNotBlank() }?.toLongOrNull() ?: (totalSize - 1L)
-                endOffset = endOffset.coerceAtMost(totalSize - 1L)
+                val spec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim().split('-')
+                val rawStart = spec.getOrNull(0)?.trim().orEmpty()
+                val rawEnd = spec.getOrNull(1)?.trim().orEmpty()
+                if (rawStart.isEmpty() && rawEnd.isNotEmpty()) {
+                    // Suffix byte range: bytes=-N
+                    val suffixLen = rawEnd.toLongOrNull() ?: 0L
+                    startOffset = (totalSize - suffixLen).coerceAtLeast(0L)
+                    endOffset = totalSize - 1L
+                } else {
+                    startOffset = rawStart.toLongOrNull() ?: 0L
+                    endOffset = rawEnd.takeIf { it.isNotBlank() }?.toLongOrNull() ?: (totalSize - 1L)
+                    endOffset = endOffset.coerceAtMost(totalSize - 1L)
+                }
+                if (startOffset < 0L || startOffset >= totalSize || endOffset < startOffset) {
+                    runCatching { openedFile.close() }
+                    smbFile = null
+                    call.response.header(HttpHeaders.ContentRange, "bytes */$totalSize")
+                    call.respondText("Range Not Satisfiable", status = HttpStatusCode.RequestedRangeNotSatisfiable)
+                    return
+                }
                 isPartial = true
             }
 
@@ -295,8 +385,14 @@ class WebDavAndSmbClient {
                 call.response.header(HttpHeaders.ContentRange, "bytes $startOffset-$endOffset/$totalSize")
             }
 
+            val contentType = when {
+                SmartFilenameParser.isSubtitleFile(remotePath) -> ContentType.Text.Plain
+                else -> ContentType.Video.Any
+            }
+
+            ownershipTransferredToStream = true
             call.respondOutputStream(
-                contentType = ContentType.Video.Any,
+                contentType = contentType,
                 status = if (isPartial) HttpStatusCode.PartialContent else HttpStatusCode.OK
             ) {
                 // Async 4 x 512 KB pre-read pipeline for zero-stall 4K Remux streaming over LAN SMB
@@ -310,7 +406,7 @@ class WebDavAndSmbClient {
                                 while (pos <= endOffset) {
                                     val toRead = minOf(512L * 1024L, endOffset - pos + 1L).toInt()
                                     val buf = ByteArray(toRead)
-                                    val read = smbFile.read(buf, pos, 0, toRead)
+                                    val read = openedFile.read(buf, pos, 0, toRead)
                                     if (read <= 0) break
                                     chunkChannel.send(buf to read)
                                     pos += read
@@ -328,11 +424,20 @@ class WebDavAndSmbClient {
                         }
                     }
                 } finally {
-                    runCatching { smbFile.close() }
+                    runCatching { openedFile.close() }
                 }
             }
         } catch (e: Exception) {
+            if (!ownershipTransferredToStream) {
+                runCatching { smbFile?.close() }
+            }
             cachedSmbShares.remove(cfg.id)?.let { runCatching { it.close() } }
+            runCatching {
+                call.respondText(
+                    "SMB streaming error: ${e.message ?: "I/O failure"}",
+                    status = HttpStatusCode.BadGateway
+                )
+            }
         }
     }
 
@@ -437,18 +542,27 @@ class WebDavAndSmbClient {
 
     suspend fun scanSmbVideos(
         config: MediaServerConfig,
-        tmdbApiKey: String
+        tmdbApiKey: String,
+        maxDepthDirs: Int = 2
     ): List<MediaItemModel> = withContext(Dispatchers.IO) {
         smbConfigs[config.id] = config
-        val proxyPort = ensureSmbProxyStarted()
-        val results = mutableListOf<MediaItemModel>()
-        val smbClient = SMBClient()
+        ensureSmbProxyStarted()
+
+        data class SmbFoundFile(
+            val relPath: String,
+            val parentFolder: String,
+            val fileName: String,
+            val sizeBytes: Long
+        )
+
+        val foundVideos = mutableListOf<SmbFoundFile>()
+        val subsByFolder = mutableMapOf<String, MutableList<SmbFoundFile>>()
 
         runCatching {
             val hostParts = config.baseUrl.removePrefix("smb://").split(':')
             val host = hostParts[0]
             val port = hostParts.getOrNull(1)?.toIntOrNull() ?: 445
-            smbClient.connect(host, port).use { conn ->
+            sharedSmbClient.connect(host, port).use { conn ->
                 val auth = if (config.username.isBlank()) {
                     AuthenticationContext.anonymous()
                 } else {
@@ -456,56 +570,92 @@ class WebDavAndSmbClient {
                 }
                 conn.authenticate(auth).use { session ->
                     (session.connectShare(config.shareName) as DiskShare).use { share ->
-                        val startFolder = config.rootPath.trim('/', '\\')
-                        val listing = share.list(startFolder)
-                        for (fileInfo in listing) {
-                            val name = fileInfo.fileName
-                            if (name == "." || name == "..") continue
-                            if (SmartFilenameParser.isVideoFile(name)) {
-                                val relPath = if (startFolder.isBlank()) name else "$startFolder/$name"
-                                val encodedPath = URLEncoder.encode(relPath, "UTF-8")
-                                val streamUrl = "http://127.0.0.1:$proxyPort/smb/${config.id}?path=$encodedPath"
-                                val parsed = SmartFilenameParser.parse(name)
-                                val scraped = if (tmdbApiKey.isNotBlank()) {
-                                    scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
-                                } else null
-                                val itemId = "smb_${config.id}_${relPath.hashCode()}"
-                                results += MediaItemModel(
-                                    id = itemId,
-                                    serverId = config.id,
-                                    serverType = ServerType.SMB,
-                                    title = scraped?.title ?: parsed.cleanTitle,
-                                    originalTitle = name,
-                                    type = MediaItemType.MOVIE,
-                                    overview = scraped?.overview ?: "SMB 局域网共享: $relPath",
-                                    productionYear = scraped?.year ?: parsed.year,
-                                    communityRating = scraped?.rating,
-                                    posterUrl = scraped?.posterUrl,
-                                    backdropUrl = scraped?.backdropUrl,
-                                    videoSpec = parsed.videoSpec,
-                                    primaryAudioSpec = parsed.audioSpec,
-                                    mediaSources = listOf(
-                                        MediaSourceVersion(
-                                            id = itemId,
-                                            name = name,
-                                            path = relPath,
-                                            streamUrl = streamUrl,
-                                            container = parsed.videoSpec.container,
-                                            sizeBytes = fileInfo.endOfFile,
-                                            videoSpec = parsed.videoSpec,
-                                            audioStreams = listOfNotNull(parsed.audioSpec)
-                                        )
-                                    ),
-                                    directPath = streamUrl
-                                )
+                        fun crawlSmbDir(folder: String, depth: Int) {
+                            if (depth > maxDepthDirs) return
+                            val listing = runCatching { share.list(folder) }.getOrDefault(emptyList())
+                            for (fileInfo in listing) {
+                                val name = fileInfo.fileName
+                                if (name == "." || name == ".." || name.startsWith(".")) continue
+                                val relPath = if (folder.isBlank()) name else "$folder/$name"
+                                val isDir = (fileInfo.fileAttributes and 0x10L) != 0L
+                                if (isDir) {
+                                    crawlSmbDir(relPath, depth + 1)
+                                } else if (SmartFilenameParser.isVideoFile(name)) {
+                                    foundVideos += SmbFoundFile(relPath, folder, name, fileInfo.endOfFile)
+                                } else if (SmartFilenameParser.isSubtitleFile(name)) {
+                                    subsByFolder.getOrPut(folder) { mutableListOf() } +=
+                                        SmbFoundFile(relPath, folder, name, fileInfo.endOfFile)
+                                }
                             }
                         }
+                        crawlSmbDir(config.rootPath.trim('/', '\\'), 0)
                     }
                 }
             }
         }
-        runCatching { smbClient.close() }
-        results
+
+        val scrapeGate = Semaphore(5)
+        coroutineScope {
+            foundVideos.map { vid ->
+                async(Dispatchers.IO) {
+                    val encodedPath = URLEncoder.encode(vid.relPath, "UTF-8")
+                    // Port-independent logical URI resolved dynamically to active proxy port on playback
+                    val logicalUri = "onetv-smb://${config.id}?path=$encodedPath"
+                    val parsed = SmartFilenameParser.parse(vid.fileName)
+                    val videoStem = vid.fileName.substringBeforeLast('.').lowercase()
+                    val matchingSubs = subsByFolder[vid.parentFolder].orEmpty()
+                        .filter { it.fileName.lowercase().startsWith(videoStem) }
+                        .mapIndexed { idx, sub ->
+                            val encSub = URLEncoder.encode(sub.relPath, "UTF-8")
+                            ExternalSubtitleStream(
+                                index = idx,
+                                title = sub.fileName,
+                                language = "zh",
+                                codec = sub.fileName.substringAfterLast('.', "srt"),
+                                url = "onetv-smb://${config.id}?path=$encSub",
+                                isExternal = true
+                            )
+                        }
+                    val scraped = if (tmdbApiKey.isNotBlank()) {
+                        scrapeGate.withPermit {
+                            scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
+                        }
+                    } else null
+                    val itemId = "smb_${config.id}_${vid.relPath.hashCode()}"
+                    MediaItemModel(
+                        id = itemId,
+                        serverId = config.id,
+                        serverType = ServerType.SMB,
+                        title = scraped?.title ?: parsed.cleanTitle,
+                        originalTitle = vid.fileName,
+                        type = if (parsed.season != null) MediaItemType.EPISODE else MediaItemType.MOVIE,
+                        overview = scraped?.overview ?: "SMB 局域网共享: ${vid.relPath}",
+                        productionYear = scraped?.year ?: parsed.year,
+                        communityRating = scraped?.rating,
+                        posterUrl = scraped?.posterUrl,
+                        backdropUrl = scraped?.backdropUrl,
+                        parentIndexNumber = parsed.season,
+                        indexNumber = parsed.episode,
+                        videoSpec = parsed.videoSpec,
+                        primaryAudioSpec = parsed.audioSpec,
+                        mediaSources = listOf(
+                            MediaSourceVersion(
+                                id = itemId,
+                                name = vid.fileName,
+                                path = vid.relPath,
+                                streamUrl = logicalUri,
+                                container = parsed.videoSpec.container,
+                                sizeBytes = vid.sizeBytes,
+                                videoSpec = parsed.videoSpec,
+                                audioStreams = listOfNotNull(parsed.audioSpec),
+                                subtitleStreams = matchingSubs
+                            )
+                        ),
+                        directPath = logicalUri
+                    )
+                }
+            }.awaitAll()
+        }
     }
 
     private data class WebDavEntry(

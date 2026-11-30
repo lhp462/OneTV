@@ -14,6 +14,31 @@ import java.nio.charset.CodingErrorAction
 
 object SubtitleCharsetHelper {
 
+    @Volatile
+    private var lastCleanupMs: Long = 0L
+
+    fun cleanupStaleCache(context: Context, maxAgeMs: Long = 24L * 3600_000L, maxFiles: Int = 24) {
+        runCatching {
+            val subDir = File(context.cacheDir, "normalized_subs")
+            if (!subDir.isDirectory) return
+            val files = subDir.listFiles()?.filter { it.isFile } ?: return
+            val now = System.currentTimeMillis()
+            val surviving = mutableListOf<File>()
+            for (f in files) {
+                if (now - f.lastModified() > maxAgeMs) {
+                    f.delete()
+                } else {
+                    surviving += f
+                }
+            }
+            if (surviving.size > maxFiles) {
+                surviving.sortedBy { it.lastModified() }
+                    .take(surviving.size - maxFiles)
+                    .forEach { it.delete() }
+            }
+        }
+    }
+
     fun inferSubtitleMimeType(codecOrExt: String): String {
         return when (codecOrExt.lowercase().trimStart('.')) {
             "ass", "ssa" -> MimeTypes.TEXT_SSA
@@ -44,9 +69,14 @@ object SubtitleCharsetHelper {
     }
 
     fun normalizeBytesToTempFile(context: Context, rawBytes: ByteArray, extHint: String): Uri {
+        val now = System.currentTimeMillis()
+        if (now - lastCleanupMs > 10L * 60_000L) {
+            lastCleanupMs = now
+            cleanupStaleCache(context)
+        }
         val cleanExt = extHint.lowercase().trimStart('.').ifBlank { "srt" }
         val subDir = File(context.cacheDir, "normalized_subs").apply { mkdirs() }
-        val outFile = File(subDir, "sub_${System.currentTimeMillis()}_${rawBytes.size}.$cleanExt")
+        val outFile = File(subDir, "sub_${now}_${rawBytes.size}.$cleanExt")
 
         // Binary subtitle formats like PGS (.sup) should not be text-decoded
         if (cleanExt in setOf("pgs", "sup")) {

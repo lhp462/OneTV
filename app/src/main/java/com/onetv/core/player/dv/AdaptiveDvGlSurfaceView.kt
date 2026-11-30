@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import android.view.Surface
+import com.onetv.model.DynamicRangeType
 import com.onetv.model.GpuSamplerMode
 import com.onetv.model.VideoAspectMode
 import java.nio.ByteBuffer
@@ -526,36 +527,39 @@ private class DoviGlShaderRenderer(
         val queuedCount = pendingFrames.get()
         if (queuedCount > 0) {
             runCatching {
-                val catchUpSkips = if (queuedCount >= 3) 1 else 0
-                for (s in 0 until catchUpSkips) {
+                synchronized(surfaceLock) {
+                    if (surfaceTexture !== st) return@synchronized
+                    val catchUpSkips = if (queuedCount >= 3) 1 else 0
+                    for (s in 0 until catchUpSkips) {
+                        st.updateTexImage()
+                        while (true) {
+                            val cur = pendingFrames.get()
+                            if (cur <= 0 || pendingFrames.compareAndSet(cur, cur - 1)) break
+                        }
+                    }
                     st.updateTexImage()
-                    while (true) {
-                        val cur = pendingFrames.get()
-                        if (cur <= 0 || pendingFrames.compareAndSet(cur, cur - 1)) break
+                    val newBufTs = st.timestamp
+                    if (!hasValidFrame || newBufTs != lastLatchedBufferTsNs) {
+                        hasValidFrame = true
+                        lastLatchedBufferTsNs = newBufTs
+                        newFrameLatched = true
+                        while (true) {
+                            val cur = pendingFrames.get()
+                            if (cur <= 0 || pendingFrames.compareAndSet(cur, cur - 1)) break
+                        }
+                        st.getTransformMatrix(texMatrix)
+                        resolveFrameTimingInto(newBufTs, resolvedTimingOut)
+                        val resolvedPts = resolvedTimingOut[0]
+                        latchedReleaseNs = resolvedTimingOut[1]
+                        if (resolvedPts != latchedPtsUs || cachedRpuMeta == null) {
+                            latchedPtsUs = resolvedPts
+                            cachedRpuMeta = sessionBridge.findMetadataForPts(resolvedPts)
+                                ?: DoviColorMatrices.defaultProfile5Metadata(resolvedPts)
+                        }
+                    } else {
+                        // No newer buffer available in SurfaceTexture; clear pending count so we never spin.
+                        pendingFrames.set(0)
                     }
-                }
-                st.updateTexImage()
-                val newBufTs = st.timestamp
-                if (!hasValidFrame || newBufTs != lastLatchedBufferTsNs) {
-                    hasValidFrame = true
-                    lastLatchedBufferTsNs = newBufTs
-                    newFrameLatched = true
-                    while (true) {
-                        val cur = pendingFrames.get()
-                        if (cur <= 0 || pendingFrames.compareAndSet(cur, cur - 1)) break
-                    }
-                    st.getTransformMatrix(texMatrix)
-                    resolveFrameTimingInto(newBufTs, resolvedTimingOut)
-                    val resolvedPts = resolvedTimingOut[0]
-                    latchedReleaseNs = resolvedTimingOut[1]
-                    if (resolvedPts != latchedPtsUs || cachedRpuMeta == null) {
-                        latchedPtsUs = resolvedPts
-                        cachedRpuMeta = sessionBridge.findMetadataForPts(resolvedPts)
-                            ?: DoviColorMatrices.defaultProfile5Metadata(resolvedPts)
-                    }
-                } else {
-                    // No newer buffer available in SurfaceTexture; clear pending count so we never spin.
-                    pendingFrames.set(0)
                 }
             }
         }
@@ -569,9 +573,10 @@ private class DoviGlShaderRenderer(
         }
 
         val strategy = telemetry.activeStrategy
-        val pipelineMode = when (strategy) {
-            DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10,
-            DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR -> 0
+        val pipelineMode = when {
+            strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10 ||
+                strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR -> 0
+            telemetry.streamDetectedRange == DynamicRangeType.HLG -> 2
             else -> 1
         }
 
@@ -612,12 +617,12 @@ private class DoviGlShaderRenderer(
         val brightnessBoost = settings.toneExposureGain.coerceIn(0.70f, 1.60f)
 
         // Pass 1 (ONLY when RPU / scene peak / user settings actually changed!):
-        // Bakes the entire DoVi P5 / HDR10 color & exposure pipeline into an L2-resident 32x32x32 10-bit LUT (128 KB).
+        // Bakes the entire DoVi P5 / HDR10 / HLG color & exposure pipeline into an L2-resident 32x32x32 10-bit LUT (128 KB).
         bake3dLutIfNeeded(
             pipelineMode = pipelineMode,
             useLut = useLutFlag,
             rpuMeta = rpuMeta,
-            sourcePeakNits = smoothedPeakNits,
+            sourcePeakNits = if (pipelineMode == 2) 1000f else smoothedPeakNits,
             targetPeakNits = targetPeak,
             brightnessBoost = brightnessBoost,
             tonemapCurveOrdinal = 0, // Automated ITU-R BT.2390 EETF reference curve
@@ -827,6 +832,26 @@ private class DoviGlShaderRenderer(
         val prevSurface = prevPair.first
         val prevSurfaceTex = prevPair.second
         runCatching { prevSurfaceTex?.setOnFrameAvailableListener(null) }
+
+        // Release previously allocated GL objects if onSurfaceCreated is re-invoked on the same EGL context.
+        val oldVbos = intArrayOf(videoQuadVboId, bakeQuadVboId).filter { it != 0 }.toIntArray()
+        if (oldVbos.isNotEmpty()) {
+            GLES30.glDeleteBuffers(oldVbos.size, oldVbos, 0)
+            videoQuadVboId = 0
+            bakeQuadVboId = 0
+        }
+        val oldTexs = intArrayOf(oesTexId, lutTexId, bakedLutTexId).filter { it != 0 }.toIntArray()
+        if (oldTexs.isNotEmpty()) {
+            GLES30.glDeleteTextures(oldTexs.size, oldTexs, 0)
+            oesTexId = 0
+            lutTexId = 0
+            bakedLutTexId = 0
+        }
+        if (bakeFboId != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(bakeFboId), 0)
+            bakeFboId = 0
+            bakeFboReady = false
+        }
 
         val vboIds = IntArray(2)
         GLES30.glGenBuffers(2, vboIds, 0)
@@ -1148,6 +1173,29 @@ vec3 pqOetf(vec3 l) {
     return vec3(pqScalarOetf(l.r), pqScalarOetf(l.g), pqScalarOetf(l.b));
 }
 
+// ARIB STD-B67 / ITU-R BT.2100 HLG Inverse OETF + System OOTF (1000-nit reference -> 10000-nit normalized domain)
+float hlgInvOetfScalar(float e) {
+    float v = clamp(e, 0.0, 1.0);
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    if (v <= 0.5) {
+        return (v * v) / 3.0;
+    }
+    return (exp((v - c) / a) + b) / 12.0;
+}
+
+vec3 hlgEotfTo10kNorm(vec3 rgbHlg) {
+    vec3 scene = vec3(
+        hlgInvOetfScalar(rgbHlg.r),
+        hlgInvOetfScalar(rgbHlg.g),
+        hlgInvOetfScalar(rgbHlg.b)
+    );
+    float ys = max(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+    float ootfGain = pow(ys, 0.2); // gamma = 1.2 for 1000-nit HLG reference display
+    return scene * (ootfGain * (1000.0 / 10000.0));
+}
+
 float bt2390EetfPq(float ePq, float srcMaxPq, float dstMaxPq) {
     if (srcMaxPq <= dstMaxPq + 0.005) return min(ePq, dstMaxPq);
     float e1 = clamp(ePq / srcMaxPq, 0.0, 1.0);
@@ -1327,6 +1375,17 @@ void main() {
         vec3 lmsControlled = pqEotfExact(lmsPq);
         vec3 lmsHpe = uLinearMat * lmsControlled;
         vec3 bt2020Linear = max(uLmsToBt2020Mat * lmsHpe, vec3(0.0));
+        outRgb = applyDynamicTonemap(bt2020Linear);
+    } else if (uPipelineMode == 2) {
+        float y = (gridIpt.r - 16.0 / 255.0) * (255.0 / 219.0);
+        float cb = (gridIpt.g - 0.5) * (255.0 / 224.0);
+        float cr = (gridIpt.b - 0.5) * (255.0 / 224.0);
+        vec3 rgbHlg = vec3(
+            y + 1.4746 * cr,
+            y - 0.16455 * cb - 0.57135 * cr,
+            y + 1.8814 * cb
+        );
+        vec3 bt2020Linear = hlgEotfTo10kNorm(rgbHlg);
         outRgb = applyDynamicTonemap(bt2020Linear);
     } else {
         float y = (gridIpt.r - 16.0 / 255.0) * (255.0 / 219.0);

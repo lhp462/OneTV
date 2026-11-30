@@ -638,6 +638,7 @@ private fun OpenHeroCinemaStage(
     onDetail: () -> Unit,
     onSelectHeroIndex: (Int) -> Unit
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -646,8 +647,14 @@ private fun OpenHeroCinemaStage(
         verticalArrangement = Arrangement.Bottom
     ) {
         if (!item.logoUrl.isNullOrBlank()) {
+            val logoReq = remember(item.logoUrl) {
+                ImageRequest.Builder(context)
+                    .data(item.logoUrl)
+                    .size(640, 180)
+                    .build()
+            }
             AsyncImage(
-                model = item.logoUrl,
+                model = logoReq,
                 contentDescription = item.title,
                 contentScale = ContentScale.Fit,
                 alignment = Alignment.CenterStart,
@@ -961,7 +968,12 @@ fun LibrariesOverviewScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (servers.size > 1) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyRow(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         item {
                             TvActionButton(
                                 text = "全部服务器 (${servers.size})",
@@ -1196,12 +1208,13 @@ fun LibraryCatalogGridScreen(
     val activeFilter by viewModel.activeCatalogFilter.collectAsState()
 
     val localCardFocus = remember { FocusRequester() }
+    val localBackFocus = remember { FocusRequester() }
     val firstCardFocus = if (items.isNotEmpty()) (contentEntryFocusRequester ?: localCardFocus) else localCardFocus
     val savedCardFocus = remember { FocusRequester() }
     val filterFirstFocus = remember { FocusRequester() }
     var pendingRestoreFocusKey by remember { mutableStateOf(viewModel.savedCatalogFocusKey) }
     var restoredInitialFocus by remember { mutableStateOf(false) }
-    val backBtnFocus = if (items.isEmpty()) (contentEntryFocusRequester ?: remember { FocusRequester() }) else remember { FocusRequester() }
+    val backBtnFocus = if (items.isEmpty()) (contentEntryFocusRequester ?: localBackFocus) else localBackFocus
     val showFilterRow = activeSort != "RECENT_PLAYED" && library.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN)
 
     val gridState = rememberLazyGridState(

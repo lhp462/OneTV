@@ -283,6 +283,7 @@ class AdaptivePlayerController(
     private var currentHintDvProfile: Int? = null
     private var currentExternalSubs: List<ExternalSubtitleStream> = emptyList()
     private val airdroppedSubUris = mutableListOf<MediaItem.SubtitleConfiguration>()
+    private var prepareMediaJob: Job? = null
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -881,6 +882,8 @@ class AdaptivePlayerController(
         preserveSessionFallback: Boolean
     ) {
         runOnMain {
+            prepareMediaJob?.cancel()
+            prepareMediaJob = null
             networkRetryJob?.cancel()
             currentStreamUrl = streamUrl
             currentRequestHeaders = headers
@@ -893,6 +896,7 @@ class AdaptivePlayerController(
             customIntroSkipSec = introSkipSec
             customOutroSkipSec = outroSkipSec
             if (!preserveSessionFallback) {
+                airdroppedSubUris.clear()
                 autoSkippedIntroThisSession = false
                 triggeredOutroNextThisSession = false
                 autoAudioFallbackTriggeredThisSession = false
@@ -927,11 +931,13 @@ class AdaptivePlayerController(
                 rebuildExoPlayerOnMain(effectiveSettings)
             }
 
-            scope.launch {
+            val airdroppedSnapshot = airdroppedSubUris.toList()
+            prepareMediaJob = scope.launch {
                 val normalizedSubs = mutableListOf<MediaItem.SubtitleConfiguration>()
-                normalizedSubs.addAll(airdroppedSubUris)
+                normalizedSubs.addAll(airdroppedSnapshot)
 
                 for (ext in externalSubtitles) {
+                    if (!isActive) return@launch
                     val localUtf8Uri = SubtitleCharsetHelper.downloadAndNormalizeToUtf8(
                         context = context,
                         httpClient = httpClient,
@@ -939,6 +945,7 @@ class AdaptivePlayerController(
                         headers = headers,
                         extHint = ext.codec
                     ) ?: Uri.parse(ext.url)
+                    if (!isActive) return@launch
 
                     val subMime = SubtitleCharsetHelper.inferSubtitleMimeType(ext.codec)
                     normalizedSubs += MediaItem.SubtitleConfiguration.Builder(localUtf8Uri)
@@ -949,6 +956,7 @@ class AdaptivePlayerController(
                         .build()
                 }
 
+                if (!isActive) return@launch
                 val player = exoPlayer ?: return@launch
 
                 val okHttpFactory = OkHttpDataSource.Factory(httpClient)
@@ -993,6 +1001,10 @@ class AdaptivePlayerController(
 
     fun stopAndSnapshotPosition(): Long {
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            prepareMediaJob?.cancel()
+            prepareMediaJob = null
+            networkRetryJob?.cancel()
+            networkRetryJob = null
             val p = exoPlayer ?: return _timelineState.value.positionMs
             val pos = p.currentPosition.coerceAtLeast(0L)
             p.stop()
@@ -1004,6 +1016,10 @@ class AdaptivePlayerController(
         }
         val snap = _timelineState.value.positionMs
         runOnMain {
+            prepareMediaJob?.cancel()
+            prepareMediaJob = null
+            networkRetryJob?.cancel()
+            networkRetryJob = null
             exoPlayer?.stop()
             exoPlayer?.clearMediaItems()
             _networkSpeedBytesPerSec.value = 0L
@@ -1068,7 +1084,7 @@ class AdaptivePlayerController(
             airdroppedSubUris.add(0, subCfg)
             if (currentStreamUrl.isNotBlank()) {
                 val pos = exoPlayer?.currentPosition ?: 0L
-                playMedia(
+                playMediaInternal(
                     streamUrl = currentStreamUrl,
                     headers = currentRequestHeaders,
                     startPositionMs = pos,
@@ -1077,7 +1093,8 @@ class AdaptivePlayerController(
                     externalSubtitles = currentExternalSubs,
                     chapters = currentChapters,
                     introSkipSec = customIntroSkipSec,
-                    outroSkipSec = customOutroSkipSec
+                    outroSkipSec = customOutroSkipSec,
+                    preserveSessionFallback = true
                 )
             }
         }
@@ -1396,6 +1413,8 @@ class AdaptivePlayerController(
             if (p != null && p.duration > 0L) {
                 onPeriodicProgressReport?.invoke(p.currentPosition, p.duration, true)
             }
+            prepareMediaJob?.cancel()
+            prepareMediaJob = null
             tickerJob?.cancel()
             networkRetryJob?.cancel()
             scope.cancel()

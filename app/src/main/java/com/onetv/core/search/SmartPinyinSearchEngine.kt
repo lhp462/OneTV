@@ -431,7 +431,44 @@ class MediaSearchIndexManager(context: android.content.Context) {
         updateTotalCount()
     }
 
-    fun loadDiskCacheIfPresent(serverId: String, serverName: String, serverType: ServerType): Int {
+    private val apiKeyParamRegex = Regex("""([?&])api_key=[^&]*(&?)""")
+
+    private fun stripApiKeyFromUrl(url: String): String {
+        if (!url.contains("api_key=")) return url
+        return apiKeyParamRegex.replace(url) { m ->
+            val leading = m.groupValues[1]
+            val trailing = m.groupValues[2]
+            if (leading == "?" && trailing == "&") "?" else ""
+        }.trimEnd('?', '&')
+    }
+
+    private fun reattachApiKey(url: String?, accessToken: String): String? {
+        if (url.isNullOrBlank()) return null
+        if (accessToken.isBlank() || url.contains("api_key=")) return url
+        if (!url.contains("/Items/") || !url.contains("/Images/")) return url
+        val sep = if (url.contains('?')) '&' else '?'
+        return "${url}${sep}api_key=$accessToken"
+    }
+
+    fun removeServer(serverId: String) {
+        serverMap.remove(serverId)
+        fullyIndexedServers.remove(serverId)
+        runCatching {
+            File(indexDir, "idx_${serverId.hashCode()}.tsv").delete()
+            File(indexDir, "idx_${serverId.hashCode()}.tsv.tmp").delete()
+        }
+        if (NativeDoviBridge.isNativeAvailable) {
+            runCatching { NativeDoviBridge.nativeSearchRemoveServer(serverId) }
+        }
+        updateTotalCount()
+    }
+
+    fun loadDiskCacheIfPresent(
+        serverId: String,
+        serverName: String,
+        serverType: ServerType,
+        accessToken: String = ""
+    ): Int {
         val existingCount = getIndexedCount(serverId)
         if (existingCount >= 200) return existingCount
         val file = File(indexDir, "idx_${serverId.hashCode()}.tsv")
@@ -448,7 +485,7 @@ class MediaSearchIndexManager(context: android.content.Context) {
                         val typeName = parts[1]
                         val year = parts[2].toIntOrNull()
                         val rating = parts[3].toFloatOrNull()
-                        val posterUrl = parts[4].ifBlank { null }
+                        val posterUrl = reattachApiKey(parts[4].ifBlank { null }, accessToken)
                         val title = parts[5]
                         val origTitle = parts.getOrNull(6).orEmpty()
                         if (id.isNotBlank() && title.isNotBlank() && !bucket.containsKey(id)) {
@@ -506,15 +543,20 @@ class MediaSearchIndexManager(context: android.content.Context) {
         val bucket = serverMap[serverId] ?: return
         if (bucket.isEmpty()) return
         val file = File(indexDir, "idx_${serverId.hashCode()}.tsv")
+        val tmp = File(indexDir, "idx_${serverId.hashCode()}.tsv.tmp")
         runCatching {
-            file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
                 for (rec in bucket.values) {
                     val it = rec.item
                     val cleanTitle = it.title.replace('\t', ' ').replace('\n', ' ')
                     val cleanOrig = it.originalTitle.replace('\t', ' ').replace('\n', ' ')
-                    val poster = it.posterUrl.orEmpty().replace('\t', ' ')
+                    val poster = stripApiKeyFromUrl(it.posterUrl.orEmpty()).replace('\t', ' ')
                     writer.write("${it.id}\t${it.type.name}\t${it.productionYear ?: ""}\t${it.communityRating ?: ""}\t$poster\t$cleanTitle\t$cleanOrig\n")
                 }
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
             }
         }
     }

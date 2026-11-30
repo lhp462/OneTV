@@ -490,15 +490,31 @@ object DoviBitstreamParser {
         )
     }
 
+    private fun isValidHvccChain4(data: ByteArray, len: Int): Boolean {
+        var pos = 0
+        var count = 0
+        while (pos <= len - 4) {
+            val nalSize = ((data[pos].toInt() and 0xFF) shl 24) or
+                ((data[pos + 1].toInt() and 0xFF) shl 16) or
+                ((data[pos + 2].toInt() and 0xFF) shl 8) or
+                (data[pos + 3].toInt() and 0xFF)
+            val nalStart = pos + 4
+            if (nalSize <= 0 || nalSize > len - nalStart) return false
+            // HEVC NAL header has forbidden_zero_bit (MSB) == 0
+            if ((data[nalStart].toInt() and 0x80) != 0) return false
+            pos = nalStart + nalSize
+            count++
+        }
+        return count > 0 && pos == len
+    }
+
     private fun looksLikeAnnexB(data: ByteArray, len: Int): Boolean {
         if (len >= 4 && data[0].toInt() == 0 && data[1].toInt() == 0) {
             if (data[2].toInt() == 0 && data[3].toInt() == 1) return true
             if (data[2].toInt() == 1) {
-                // Distinguish true 3-byte Annex-B start code [00 00 01] from a 4-byte length [00 00 01 XX]
-                val nalType = ((data[3].toInt() and 0xFF) ushr 1) and 0x3F
-                val possibleLen = ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
-                if (4 + possibleLen == len) return false
-                return nalType in 0..63
+                // Distinguish true 3-byte Annex-B start code [00 00 01] from a 4-byte HVCC length [00 00 01 XX]
+                if (isValidHvccChain4(data, len)) return false
+                return (data[3].toInt() and 0x80) == 0
             }
         }
         return false
@@ -516,16 +532,16 @@ object DoviBitstreamParser {
         var outPos = 0
         var rpuLen = 0
 
-        while (pos + nalLenSize <= len) {
+        while (pos <= len - nalLenSize) {
             var nalSize = 0
             for (k in 0 until nalLenSize) {
                 nalSize = (nalSize shl 8) or (data[pos + k].toInt() and 0xFF)
             }
-            if (nalSize <= 0 || pos + nalLenSize + nalSize > len) {
+            val nalStart = pos + nalLenSize
+            if (nalSize <= 0 || nalSize > len - nalStart) {
                 if (outPos == 0) return len.toLong() and 0xFFFF_FFFFL
                 break
             }
-            val nalStart = pos + nalLenSize
             val nalType = ((data[nalStart].toInt() and 0xFF) ushr 1) and 0x3F
             val layerId = ((data[nalStart].toInt() and 0x01) shl 5) or
                 (((data.getOrElse(nalStart + 1) { 0 }.toInt() and 0xFF) ushr 3) and 0x1F)

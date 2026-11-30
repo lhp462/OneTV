@@ -169,24 +169,45 @@ pub extern "system" fn Java_com_onetv_core_player_dv_NativeDoviBridge_nativePars
         return -1;
     }
 
-    let raw_rpu = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut lut_buf = vec![0.0f32; dovi::LUT_SIZE * 3];
-    let mut mmr_buf = vec![0.0f32; dovi::LUT_SIZE * 4];
-    let mut meta = [0.0f32; 28];
-    let mut flags = [0i32; 8];
-
-    let status = dovi::parse_rpu_direct(raw_rpu, &mut lut_buf, &mut mmr_buf, &mut meta, &mut flags);
-    if status < 0 {
-        return status;
+    let meta_cap = env.get_array_length(&meta_out_floats).unwrap_or(0).max(0) as usize;
+    let flags_cap = env.get_array_length(&flags_out_ints).unwrap_or(0).max(0) as usize;
+    let lut_cap = env.get_array_length(&lut_rgb_out).unwrap_or(0).max(0) as usize;
+    let mmr_cap = env.get_array_length(&mmr_row_out).unwrap_or(0).max(0) as usize;
+    if meta_cap < 28 || flags_cap < 8 || lut_cap < dovi::LUT_SIZE * 3 || mmr_cap < dovi::LUT_SIZE * 4 {
+        return -1;
     }
 
-    let _ = env.set_float_array_region(&meta_out_floats, 0, &meta);
-    let _ = env.set_int_array_region(&flags_out_ints, 0, &flags);
-    if flags[3] == 1 {
-        let _ = env.set_float_array_region(&lut_rgb_out, 0, &lut_buf);
-        if flags[7] == 1 {
-            let _ = env.set_float_array_region(&mmr_row_out, 0, &mmr_buf);
+    let raw_rpu = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut meta = [0.0f32; 28];
+    let mut flags = [0i32; 8];
+    let mut jni_write_ok = true;
+
+    let status = dovi::parse_rpu_with_callback(raw_rpu, &mut meta, &mut flags, |lut_rgb, mmr_opt| {
+        if env
+            .set_float_array_region(&lut_rgb_out, 0, &lut_rgb[..dovi::LUT_SIZE * 3])
+            .is_err()
+        {
+            jni_write_ok = false;
+            return;
         }
+        if let Some(mmr) = mmr_opt {
+            if env
+                .set_float_array_region(&mmr_row_out, 0, &mmr[..dovi::LUT_SIZE * 4])
+                .is_err()
+            {
+                jni_write_ok = false;
+            }
+        }
+    });
+    if status < 0 || !jni_write_ok {
+        return if status < 0 { status } else { -4 };
+    }
+
+    if env.set_float_array_region(&meta_out_floats, 0, &meta).is_err() {
+        return -4;
+    }
+    if env.set_int_array_region(&flags_out_ints, 0, &flags).is_err() {
+        return -4;
     }
     1
 }
@@ -231,6 +252,11 @@ pub extern "system" fn Java_com_onetv_core_player_dv_NativeDoviBridge_nativeDown
         .unwrap_or(0);
 
     if limit > in_cap || out_cap > real_out_cap {
+        return -1;
+    }
+
+    let state_cap = env.get_array_length(&state_floats).unwrap_or(0).max(0) as usize;
+    if state_cap < 32 {
         return -1;
     }
 
@@ -359,5 +385,31 @@ pub extern "system" fn Java_com_onetv_core_player_dv_NativeDoviBridge_nativeSear
     match pinyin::GLOBAL_SEARCH_INDEX.read() {
         Ok(guard) => guard.score_cached_or_compute(&srv, &iid, &t, &ot, &q),
         Err(_) => pinyin::score_single(&t, &ot, &q),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onetv_core_player_dv_NativeDoviBridge_nativeSearchRemoveServer(
+    mut env: JNIEnv,
+    _class: JClass,
+    server_id: JString,
+) -> jint {
+    let srv: String = match env.get_string(&server_id) {
+        Ok(s) => s.into(),
+        Err(_) => return -1,
+    };
+    match pinyin::GLOBAL_SEARCH_INDEX.write() {
+        Ok(mut guard) => guard.remove_server(&srv) as jint,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onetv_core_player_dv_NativeDoviBridge_nativeSearchClear(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(mut guard) = pinyin::GLOBAL_SEARCH_INDEX.write() {
+        guard.clear();
     }
 }

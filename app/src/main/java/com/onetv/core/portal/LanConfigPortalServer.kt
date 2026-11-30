@@ -137,12 +137,25 @@ class LanConfigPortalServer(
                                 val multipart = call.receiveMultipart()
                                 var subName = "remote.srt"
                                 var subBytes: ByteArray? = null
+                                var tooLarge = false
                                 multipart.forEachPart { part ->
                                     if (part is PartData.FileItem) {
                                         subName = part.originalFileName ?: "remote.srt"
-                                        subBytes = part.streamProvider().readBytes()
+                                        val readResult = readStreamBounded(part.streamProvider(), MAX_SUBTITLE_UPLOAD_BYTES)
+                                        if (readResult == null) {
+                                            tooLarge = true
+                                        } else {
+                                            subBytes = readResult
+                                        }
                                     }
                                     part.dispose()
+                                }
+                                if (tooLarge) {
+                                    call.respondText(
+                                        "字幕文件过大（上限 20 MB）",
+                                        status = HttpStatusCode.PayloadTooLarge
+                                    )
+                                    return@post
                                 }
                                 val bytes = subBytes
                                 if (bytes != null && bytes.isNotEmpty()) {
@@ -171,6 +184,33 @@ class LanConfigPortalServer(
     }
 
     companion object {
+        private const val MAX_SUBTITLE_UPLOAD_BYTES = 20 * 1024 * 1024
+
+        private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+            return input.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }
+
+        private fun isRfc1918Ipv4(ip: String): Boolean {
+            if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true
+            if (ip.startsWith("172.")) {
+                val secondOctet = ip.removePrefix("172.").substringBefore('.').toIntOrNull()
+                if (secondOctet != null && secondOctet in 16..31) return true
+            }
+            return false
+        }
+
         fun detectLanIp(): String {
             runCatching {
                 val interfaces = NetworkInterface.getNetworkInterfaces()
@@ -182,7 +222,7 @@ class LanConfigPortalServer(
                         val addr = addrs.nextElement()
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
                             val ip = addr.hostAddress.orEmpty()
-                            if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                            if (isRfc1918Ipv4(ip)) {
                                 return ip
                             }
                         }

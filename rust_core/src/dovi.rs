@@ -33,6 +33,27 @@ fn decode_coef(coef_data_type: u8, denom: u32, int_part: i64, frac_bits: u64) ->
     }
 }
 
+/// Validates whether `buf[0..len]` is a clean chain of 4-byte HVCC length-prefixed HEVC NALUs.
+#[inline]
+fn is_valid_hvcc_chain_4(buf: &[u8], len: usize) -> bool {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos <= len.saturating_sub(4) {
+        let nal_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let nal_start = pos + 4;
+        if nal_size == 0 || nal_size > len.saturating_sub(nal_start) {
+            return false;
+        }
+        // HEVC NAL header has forbidden_zero_bit (MSB) == 0
+        if (buf[nal_start] & 0x80) != 0 {
+            return false;
+        }
+        pos = nal_start + nal_size;
+        count += 1;
+    }
+    count > 0 && pos == len
+}
+
 /// Checks if `buf[0..len]` begins with an Annex-B start code (`00 00 00 01` or `00 00 01`).
 #[inline]
 pub fn looks_like_annex_b(buf: &[u8], len: usize) -> bool {
@@ -41,13 +62,12 @@ pub fn looks_like_annex_b(buf: &[u8], len: usize) -> bool {
             return true;
         }
         if buf[2] == 1 {
-            // Distinguish true 3-byte Annex-B start code [00 00 01] from 4-byte length [00 00 01 XX]
-            let nal_type = (buf[3] >> 1) & 0x3F;
-            let possible_len = ((buf[2] as usize) << 8) | (buf[3] as usize);
-            if 4 + possible_len == len {
+            // Distinguish true 3-byte Annex-B start code [00 00 01] from a 4-byte HVCC length [00 00 01 XX]
+            // (which occurs whenever the first NAL in a single- or multi-NAL HVCC frame is 256..511 bytes).
+            if is_valid_hvcc_chain_4(buf, len) {
                 return false;
             }
-            return nal_type <= 63;
+            return (buf[3] & 0x80) == 0;
         }
     }
     false
@@ -125,19 +145,19 @@ fn filter_length_prefixed_in_place(
     let mut rpu_len = 0usize;
     let mut active_end = len;
 
-    while pos + nal_len_sz <= active_end {
+    while pos <= active_end.saturating_sub(nal_len_sz) {
         let mut nal_size = 0usize;
         for k in 0..nal_len_sz {
             nal_size = (nal_size << 8) | (buf[pos + k] as usize);
         }
-        if nal_size == 0 || pos + nal_len_sz + nal_size > active_end {
+        let nal_start = pos + nal_len_sz;
+        if nal_size == 0 || nal_size > active_end.saturating_sub(nal_start) {
             if out_pos == 0 {
                 return (active_end, rpu_len);
             }
             break;
         }
 
-        let nal_start = pos + nal_len_sz;
         let nal_end = nal_start + nal_size;
         let b0 = buf[nal_start];
         let b1 = if nal_size > 1 { buf[nal_start + 1] } else { 0 };
@@ -152,25 +172,28 @@ fn filter_length_prefixed_in_place(
             if convert_p7_to_p81 && !strip_rpu {
                 if let Some(rewritten) = try_convert_p7_nalu_to_p81(&buf[nal_start..nal_end]) {
                     let new_nal_len = rewritten.len();
-                    let needed_end = out_pos + nal_len_sz + new_nal_len;
-                    if needed_end <= nal_end {
-                        // Safe in-place write (shrinks or fits in freed EL space)
-                        write_nal_length(&mut buf[out_pos..out_pos + nal_len_sz], new_nal_len);
-                        buf[out_pos + nal_len_sz..needed_end].copy_from_slice(&rewritten);
-                        out_pos = needed_end;
-                        pos = nal_end;
-                        continue;
-                    } else {
-                        // Shift trailing unread bytes right if backing buffer has capacity
-                        let grow = needed_end - nal_end;
-                        if active_end + grow <= buf.len() {
-                            buf.copy_within(nal_end..active_end, nal_end + grow);
-                            active_end += grow;
+                    if let Some(needed_end) = out_pos.checked_add(nal_len_sz).and_then(|v| v.checked_add(new_nal_len)) {
+                        if needed_end <= nal_end {
+                            // Safe in-place write (shrinks or fits in freed EL space)
                             write_nal_length(&mut buf[out_pos..out_pos + nal_len_sz], new_nal_len);
                             buf[out_pos + nal_len_sz..needed_end].copy_from_slice(&rewritten);
                             out_pos = needed_end;
-                            pos = nal_end + grow;
+                            pos = nal_end;
                             continue;
+                        } else {
+                            // Shift trailing unread bytes right if backing buffer has capacity
+                            let grow = needed_end - nal_end;
+                            if let Some(new_active_end) = active_end.checked_add(grow) {
+                                if new_active_end <= buf.len() {
+                                    buf.copy_within(nal_end..active_end, nal_end + grow);
+                                    active_end = new_active_end;
+                                    write_nal_length(&mut buf[out_pos..out_pos + nal_len_sz], new_nal_len);
+                                    buf[out_pos + nal_len_sz..needed_end].copy_from_slice(&rewritten);
+                                    out_pos = needed_end;
+                                    pos = nal_end + grow;
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -376,8 +399,7 @@ pub fn reset_rpu_session() {
     }
 }
 
-/// Parses a raw Dolby Vision RPU payload (with or without `7C 01` header / emulation-prevention `03` bytes),
-/// evaluates the true 1D Polynomial LUT and 3D MMR texel table, and writes outputs directly into caller slices.
+/// Parses a raw Dolby Vision RPU payload and writes outputs directly into caller slices.
 ///
 /// Returns `1` on success, `< 0` on parse error.
 pub fn parse_rpu_direct(
@@ -387,7 +409,29 @@ pub fn parse_rpu_direct(
     meta_out: &mut [f32; 28],
     flags_out: &mut [i32; 8],
 ) -> i32 {
-    if raw_rpu.len() < 4 || lut_rgb_out.len() < LUT_SIZE * 3 || mmr_row_out.len() < LUT_SIZE * 4 {
+    if lut_rgb_out.len() < LUT_SIZE * 3 || mmr_row_out.len() < LUT_SIZE * 4 {
+        return -1;
+    }
+    parse_rpu_with_callback(raw_rpu, meta_out, flags_out, |lut_rgb, mmr_opt| {
+        lut_rgb_out[..LUT_SIZE * 3].copy_from_slice(&lut_rgb[..LUT_SIZE * 3]);
+        if let Some(mmr) = mmr_opt {
+            mmr_row_out[..LUT_SIZE * 4].copy_from_slice(&mmr[..LUT_SIZE * 4]);
+        }
+    })
+}
+
+/// Zero-allocation RPU parser for hot JNI frame paths: invokes `on_lut_changed` ONLY when the
+/// 1D Polynomial / 3D MMR LUT signature actually changes (eliminating per-frame 28 KB heap churn).
+pub fn parse_rpu_with_callback<F>(
+    raw_rpu: &[u8],
+    meta_out: &mut [f32; 28],
+    flags_out: &mut [i32; 8],
+    on_lut_changed: F,
+) -> i32
+where
+    F: FnOnce(&[f32], Option<&[f32]>),
+{
+    if raw_rpu.len() < 4 {
         return -1;
     }
 
@@ -421,6 +465,9 @@ pub fn parse_rpu_direct(
         let coef_type = rpu.header.coefficient_data_type;
         let coef_denom = rpu.header.coefficient_log2_denom_length.max(1);
         let built = build_mapping_curve(mapping, bl_depth, coef_type, coef_denom, &mut state.sig_cache);
+        if state.vdr_id_cache.len() >= 32 {
+            state.vdr_id_cache.clear();
+        }
         state.vdr_id_cache.insert(mapping.vdr_rpu_id, built.clone());
         state.last_curve = Some(built.clone());
         Some(built)
@@ -438,10 +485,7 @@ pub fn parse_rpu_direct(
         mmr_flags = curve.mmr_flags;
         has_mmr = if curve.mmr_packed.is_some() { 1 } else { 0 };
         if curve.sig != state.last_emitted_sig {
-            lut_rgb_out[..LUT_SIZE * 3].copy_from_slice(&curve.lut_rgb);
-            if let Some(ref mmr) = curve.mmr_packed {
-                mmr_row_out[..LUT_SIZE * 4].copy_from_slice(mmr);
-            }
+            on_lut_changed(&curve.lut_rgb, curve.mmr_packed.as_deref());
             state.last_emitted_sig = curve.sig;
             lut_changed = 1;
         }
@@ -775,5 +819,43 @@ mod tests {
         assert_eq!(filtered_len, 8);
         assert_eq!(rpu_len, 3);
         assert_eq!(&rpu_out[..3], &[0x19, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn test_multi_nal_hvcc_with_256_to_511_first_nal_not_misclassified_as_annex_b() {
+        // First NAL has length = 300 (0x0000012C -> starts with 00 00 01!), followed by an RPU NAL.
+        let mut sample = Vec::new();
+        sample.extend_from_slice(&300u32.to_be_bytes());
+        sample.push(19 << 1); // HEVC IDR_W_RADL (forbidden_zero_bit = 0)
+        sample.push(0x01);
+        sample.resize(4 + 300, 0xAA);
+        // Second NAL: RPU (length 6)
+        sample.extend_from_slice(&6u32.to_be_bytes());
+        sample.extend_from_slice(&[(62 << 1), 0x01, 0x19, 0x01, 0x02, 0x03]);
+
+        assert!(
+            !looks_like_annex_b(&sample, sample.len()),
+            "Multi-NAL HVCC frame starting with 00 00 01 2C must NOT be classified as Annex-B"
+        );
+
+        let mut rpu_out = [0u8; 64];
+        let orig_len = sample.len();
+        let (filtered_len, rpu_len) =
+            filter_hevc_sample_in_place(&mut sample, orig_len, 4, true, false, false, &mut rpu_out);
+        assert_eq!(filtered_len, 4 + 300);
+        assert_eq!(rpu_len, 4);
+        assert_eq!(&rpu_out[..4], &[0x19, 0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn test_corrupted_huge_nal_size_does_not_overflow_or_panic() {
+        // Corrupt length = 0xFFFFFFFC (would wrap around 32-bit usize addition pos + 4 + nal_size)
+        let mut sample = vec![0xFF, 0xFF, 0xFF, 0xFC, (19 << 1), 0x01, 0xAA, 0xBB];
+        let mut rpu_out = [0u8; 64];
+        let orig_len = sample.len();
+        let (filtered_len, rpu_len) =
+            filter_hevc_sample_in_place(&mut sample, orig_len, 4, true, true, false, &mut rpu_out);
+        assert_eq!(filtered_len, orig_len);
+        assert_eq!(rpu_len, 0);
     }
 }

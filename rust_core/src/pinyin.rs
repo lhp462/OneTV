@@ -110,6 +110,30 @@ impl RustSearchIndex {
         self.entries.len()
     }
 
+    /// Removes all indexed entries belonging to `server_id` and rebuilds the dedup table.
+    pub fn remove_server(&mut self, server_id: &str) -> usize {
+        let Some(&srv_idx) = self.server_to_idx.get(server_id) else {
+            return self.entries.len();
+        };
+        let prev_len = self.entries.len();
+        self.entries.retain(|e| e.server_idx != srv_idx);
+        if self.entries.len() != prev_len {
+            self.dedup_map.clear();
+            for (pos, entry) in self.entries.iter().enumerate() {
+                self.dedup_map.insert((entry.server_idx, entry.item_id.clone()), pos);
+            }
+        }
+        self.entries.len()
+    }
+
+    /// Clears the entire off-heap index.
+    pub fn clear(&mut self) {
+        self.server_to_idx.clear();
+        self.idx_to_server.clear();
+        self.dedup_map.clear();
+        self.entries.clear();
+    }
+
     pub fn score_cached_or_compute(
         &self,
         server_id: &str,
@@ -152,16 +176,15 @@ impl RustSearchIndex {
             _ => None,
         };
 
-        // Precompute allowed server bitmask (up to 64 servers) for branchless inner-loop filtering!
-        let mut allowed_mask: u64 = u64::MAX;
-        if let Some(allowed) = allowed_servers {
-            allowed_mask = 0;
-            for (i, srv) in self.idx_to_server.iter().enumerate() {
-                if i < 64 && allowed.contains(srv.as_str()) {
-                    allowed_mask |= 1u64 << i;
-                }
-            }
-            if allowed_mask == 0 {
+        // Precompute allowed server flags (scales cleanly beyond 64 servers with O(1) lookup).
+        let allowed_flags: Option<Vec<bool>> = allowed_servers.map(|allowed| {
+            self.idx_to_server
+                .iter()
+                .map(|srv| allowed.contains(srv.as_str()))
+                .collect()
+        });
+        if let Some(ref flags) = allowed_flags {
+            if !flags.iter().any(|&ok| ok) {
                 return Vec::new();
             }
         }
@@ -172,8 +195,10 @@ impl RustSearchIndex {
                 if entry.server_idx != fidx {
                     continue;
                 }
-            } else if entry.server_idx < 64 && ((allowed_mask >> entry.server_idx) & 1) == 0 {
-                continue;
+            } else if let Some(ref flags) = allowed_flags {
+                if !flags.get(entry.server_idx as usize).copied().unwrap_or(false) {
+                    continue;
+                }
             }
             let sc = score_match_normalized(&entry.keys, &q, &q_compact);
             if sc > 0 {
@@ -484,5 +509,28 @@ srv1\tid7\t蜘蛛侠\tSpider-Man: No Way Home\t8.1
 
         // Hyphen-merged English "snwh" -> Spider-Man: No Way Home
         assert_eq!(idx.query("snwh", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid7"));
+    }
+
+    #[test]
+    fn test_remove_server_and_large_server_count_filtering() {
+        let mut idx = RustSearchIndex::new();
+        let mut tsv = String::new();
+        for s in 0..70 {
+            tsv.push_str(&format!("srv_{s}\tid_{s}\t测试影片{s}\tTest Movie {s}\t8.0\n"));
+        }
+        assert_eq!(idx.ingest_tsv_batch(&tsv), 70);
+
+        // Filtering for server #68 (beyond 64-bit mask limit) must only return srv_68!
+        let mut allowed = HashSet::new();
+        allowed.insert("srv_68");
+        let hits = idx.query("csyp", None, Some(&allowed), 10);
+        assert_eq!(hits, vec!["srv_68\tid_68".to_string()]);
+
+        // Remove server #68 -> must disappear from native RAM and subsequent queries
+        assert_eq!(idx.remove_server("srv_68"), 69);
+        assert!(idx.query("csyp", None, Some(&allowed), 10).is_empty());
+
+        idx.clear();
+        assert_eq!(idx.total_count(), 0);
     }
 }

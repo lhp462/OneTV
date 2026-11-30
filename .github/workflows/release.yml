@@ -76,14 +76,24 @@ jobs:
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "${APK_NAME}"
           fi
+          NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+          awk -v ver="${TAG}" '
+            $0 ~ "^## " ver "([[:space:]]|$)" { found=1; print; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$NOTES_FILE"
+          if [ ! -s "$NOTES_FILE" ]; then
+            cp CHANGELOG.md "$NOTES_FILE"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "apk=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "notes=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "OneTV ${{ steps.meta.outputs.tag }}"
-          body_path: CHANGELOG.md
+          body_path: ${{ steps.meta.outputs.notes }}
           files: ${{ steps.meta.outputs.apk }}
           generate_release_notes: false

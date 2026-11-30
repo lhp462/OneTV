@@ -93,8 +93,9 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
     val skipEditorFirstFocus = remember { FocusRequester() }
     val targetEpisodeFocus = remember { FocusRequester() }
 
-    val isShowingSkeleton = item == null ||
-        (state.isLoading && item.type == MediaItemType.EPISODE && !item.seriesId.isNullOrBlank())
+    val isLoadingParentSeries = item != null && state.isLoading &&
+        item.type == MediaItemType.EPISODE && !item.seriesId.isNullOrBlank()
+    val isShowingSkeleton = item == null || isLoadingParentSeries
 
     BackHandler(enabled = showSkipEditor) {
         showSkipEditor = false
@@ -115,7 +116,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
         }
     }
 
-    if (isShowingSkeleton || item == null) {
+    if (item == null || isLoadingParentSeries) {
         DetailScreenSkeleton()
         return
     }
@@ -464,9 +465,9 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             }
                         ) {
                             val playText = when {
-                                item.type == MediaItemType.SERIES && hasSeriesMidProgress && seriesTargetEp != null -> {
+                                item.type == MediaItemType.SERIES && hasSeriesMidProgress -> {
                                     val prefix = if (epCode.isNotBlank()) "继续播放 $epCode" else "继续播放"
-                                    "$prefix · ${formatDurationMs(seriesTargetEp.resumePositionMs)}"
+                                    "$prefix · ${formatDurationMs(seriesTargetEp?.resumePositionMs ?: 0L)}"
                                 }
                                 item.type == MediaItemType.SERIES && epCode.isNotBlank() -> "播放 $epCode"
                                 item.type == MediaItemType.SERIES -> "播放"
@@ -496,13 +497,13 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 }
                             )
 
-                            if (item.type == MediaItemType.SERIES && hasSeriesMidProgress && seriesTargetEp != null) {
+                            if (item.type == MediaItemType.SERIES && hasSeriesMidProgress) {
                                 TvActionButton(
                                     text = "本集从头",
                                     icon = Icons.Default.Replay,
                                     onClick = {
                                         viewModel.startPlayback(
-                                            item = seriesTargetEp,
+                                            item = seriesTargetEp ?: item,
                                             sourceIndex = state.selectedSourceIndex,
                                             episodePlaylist = state.episodes,
                                             fromBeginning = true

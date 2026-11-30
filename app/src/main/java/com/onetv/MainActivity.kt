@@ -6,6 +6,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -91,6 +92,12 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
 
+    private val videoStoragePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onLocalStoragePermissionResult(granted)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -99,7 +106,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             val route by viewModel.currentRoute.collectAsState()
             val playerUiState by viewModel.playerController.uiState.collectAsState()
+            val storagePermReqId by viewModel.localStoragePermissionRequestId.collectAsState()
             val keepScreenOn = route is ScreenRoute.Player && playerUiState.isPlaying
+
+            LaunchedEffect(storagePermReqId) {
+                if (storagePermReqId > 0) {
+                    videoStoragePermissionLauncher.launch(MainViewModel.requiredLocalVideoPermission())
+                }
+            }
 
             // OLED burn-in protection: hold FLAG_KEEP_SCREEN_ON only during active video playback,
             // allowing TV screensaver / auto-dim when idle on menus or left paused!

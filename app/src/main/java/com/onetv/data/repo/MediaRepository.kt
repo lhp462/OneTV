@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -32,6 +33,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 @Immutable
@@ -73,6 +75,42 @@ class MediaRepository(
     val searchIndex = MediaSearchIndexManager(context)
     private val indexScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeIndexingServers = ConcurrentHashMap.newKeySet<String>()
+    private val activePlaySessionIds = ConcurrentHashMap<String, String>()
+
+    /**
+     * Resolves logical SMB URLs (and legacy cached loopback proxy URLs) onto the live SMB proxy port
+     * and ensures SMB credentials + local HTTP proxy are ready before playback begins.
+     */
+    fun resolvePlayableSource(source: MediaSourceVersion): MediaSourceVersion {
+        val servers = settingsStore.servers.value
+        val resolvedStreamUrl = remoteClient.resolveSmbPlaybackUrl(source.streamUrl, servers)
+        val resolvedSubs = if (source.subtitleStreams.any {
+                it.url.startsWith("onetv-smb://") || it.url.contains("/smb/")
+            }
+        ) {
+            source.subtitleStreams.map { sub ->
+                sub.copy(url = remoteClient.resolveSmbPlaybackUrl(sub.url, servers))
+            }
+        } else {
+            source.subtitleStreams
+        }
+        return if (resolvedStreamUrl != source.streamUrl || resolvedSubs !== source.subtitleStreams) {
+            source.copy(streamUrl = resolvedStreamUrl, subtitleStreams = resolvedSubs)
+        } else {
+            source
+        }
+    }
+
+    fun removeServerData(serverId: String) {
+        activeIndexingServers.remove(serverId)
+        searchIndex.removeServer(serverId)
+        remoteClient.unregisterSmbServer(serverId)
+    }
+
+    fun close() {
+        indexScope.cancel()
+        remoteClient.close()
+    }
 
     // Pauses background 30,000-item catalog sync while video playback is active so Emby JSON parsing
     // and GC cycles NEVER steal CPU/network bandwidth or drop frames during 4K/60fps playback!
@@ -103,7 +141,7 @@ class MediaRepository(
                     if (searchIndex.isServerIndexed(srv.id) || !activeIndexingServers.add(srv.id)) continue
                     indexScope.launch {
                         try {
-                            searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type)
+                            searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type, srv.accessToken)
                             var offset = 0
                             val pageSize = 1500
                             val maxCatalogItems = 36_000
@@ -533,6 +571,7 @@ class MediaRepository(
             }
 
             ServerType.WEBDAV, ServerType.SMB -> {
+                withContext(Dispatchers.IO) { settingsStore.awaitInitialHydration() }
                 val tmdbKey = settingsStore.settings.value.tmdbApiKey
                 val cached = settingsStore.scrapedItems.value
                     .filter { it.serverId == active.id }
@@ -754,7 +793,7 @@ class MediaRepository(
         // Ensure disk cache or initial catalog page is loaded if user searches immediately on cold start
         val ensureIndexJobs = embyServers.map { srv ->
             async(Dispatchers.IO) {
-                val cachedCount = searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type)
+                val cachedCount = searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type, srv.accessToken)
                 if (cachedCount < 40) {
                     withTimeoutOrNull(6_000L) {
                         val (firstPage, _) = embyClient.fetchLightweightSearchCatalogPage(srv, startIndex = 0, limit = 1500)
@@ -842,7 +881,10 @@ class MediaRepository(
         recordLocalHistorySnapshot(item, streamUrl, positionMs, item.durationMs)
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
-            embyClient.reportPlaybackStart(server, item.id, sourceId, positionMs)
+            val sessionKey = "${item.serverId}::${item.id}"
+            val sessionId = "onetv_${UUID.randomUUID().toString().replace("-", "")}"
+            activePlaySessionIds[sessionKey] = sessionId
+            embyClient.reportPlaybackStart(server, item.id, sourceId, positionMs, sessionId)
         }
     }
 
@@ -857,7 +899,11 @@ class MediaRepository(
         recordLocalHistorySnapshot(item, streamUrl, positionMs, durationMs)
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
-            embyClient.reportPlaybackProgress(server, item.id, sourceId, positionMs, isPaused)
+            val sessionKey = "${item.serverId}::${item.id}"
+            val sessionId = activePlaySessionIds.computeIfAbsent(sessionKey) {
+                "onetv_${UUID.randomUUID().toString().replace("-", "")}"
+            }
+            embyClient.reportPlaybackProgress(server, item.id, sourceId, positionMs, isPaused, sessionId)
         }
     }
 
@@ -865,7 +911,9 @@ class MediaRepository(
         recordLocalHistorySnapshot(item, streamUrl, positionMs, durationMs)
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
-            embyClient.reportPlaybackStopped(server, item.id, sourceId, positionMs)
+            val sessionKey = "${item.serverId}::${item.id}"
+            val sessionId = activePlaySessionIds.remove(sessionKey)
+            embyClient.reportPlaybackStopped(server, item.id, sourceId, positionMs, sessionId)
         }
     }
 

@@ -63,33 +63,42 @@ class SettingsStore(context: Context) {
     @Volatile private var skipsMutated = false
     @Volatile private var scrapedMutated = false
     @Volatile private var searchesMutated = false
+    private val hydrationLatch = java.util.concurrent.CountDownLatch(1)
+
+    fun awaitInitialHydration(timeoutMs: Long = 1500L) {
+        runCatching { hydrationLatch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+    }
 
     init {
         // Hydrate secondary stores off the main thread immediately on startup
         ioExecutor.execute {
-            val loadedHistory = loadHistory()
-            synchronized(this) {
-                if (!historyMutated) {
-                    _history.value = loadedHistory
-                } else if (loadedHistory.isNotEmpty()) {
-                    val existingKeys = _history.value.mapTo(HashSet()) { "${it.serverId}::${it.itemId}" }
-                    val merged = (_history.value + loadedHistory.filterNot { "${it.serverId}::${it.itemId}" in existingKeys })
-                        .take(80)
-                    _history.value = merged
+            try {
+                val loadedHistory = loadHistory()
+                synchronized(this) {
+                    if (!historyMutated) {
+                        _history.value = loadedHistory
+                    } else if (loadedHistory.isNotEmpty()) {
+                        val existingKeys = _history.value.mapTo(HashSet()) { "${it.serverId}::${it.itemId}" }
+                        val merged = (_history.value + loadedHistory.filterNot { "${it.serverId}::${it.itemId}" in existingKeys })
+                            .take(80)
+                        _history.value = merged
+                    }
                 }
-            }
-            val loadedSkips = loadSkipConfigs()
-            synchronized(this) {
-                if (!skipsMutated) _skipConfigs.value = loadedSkips
-                else if (loadedSkips.isNotEmpty()) _skipConfigs.value = loadedSkips + _skipConfigs.value
-            }
-            val loadedScraped = loadScrapedItems()
-            synchronized(this) {
-                if (!scrapedMutated) _scrapedItems.value = loadedScraped
-            }
-            val loadedSearches = loadRecentSearches()
-            synchronized(this) {
-                if (!searchesMutated) _recentSearches.value = loadedSearches
+                val loadedSkips = loadSkipConfigs()
+                synchronized(this) {
+                    if (!skipsMutated) _skipConfigs.value = loadedSkips
+                    else if (loadedSkips.isNotEmpty()) _skipConfigs.value = loadedSkips + _skipConfigs.value
+                }
+                val loadedScraped = loadScrapedItems()
+                synchronized(this) {
+                    if (!scrapedMutated) _scrapedItems.value = loadedScraped
+                }
+                val loadedSearches = loadRecentSearches()
+                synchronized(this) {
+                    if (!searchesMutated) _recentSearches.value = loadedSearches
+                }
+            } finally {
+                hydrationLatch.countDown()
             }
         }
     }

@@ -127,11 +127,29 @@ private class DoviInterceptorTrackOutput(
         val isHdrTransfer = format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 ||
             format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG
 
+        val isAv1Base = mime.equals(MimeTypes.VIDEO_AV1, ignoreCase = true) ||
+            codecs.startsWith("av01", ignoreCase = true) ||
+            codecs.startsWith("dav1", ignoreCase = true) ||
+            detectedProfile == 10
+        val isAvcBase = mime.equals(MimeTypes.VIDEO_H264, ignoreCase = true) ||
+            codecs.startsWith("avc", ignoreCase = true) ||
+            codecs.startsWith("dvav", ignoreCase = true) ||
+            codecs.startsWith("dva1", ignoreCase = true) ||
+            detectedProfile == 9
+        val isHevcBase = !isAv1Base && !isAvcBase && (
+            isMimeDv ||
+                mime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) ||
+                codecs.startsWith("hev", ignoreCase = true) ||
+                codecs.startsWith("hvc", ignoreCase = true) ||
+                codecs.startsWith("dvhe", ignoreCase = true) ||
+                codecs.startsWith("dvh1", ignoreCase = true)
+            )
+
         val detectedRange = when {
             detectedProfile == 5 -> DynamicRangeType.DOLBY_VISION_P5
             detectedProfile == 7 -> DynamicRangeType.DOLBY_VISION_P7
             detectedProfile == 8 -> DynamicRangeType.DOLBY_VISION_P8
-            isMimeDv -> DynamicRangeType.DOLBY_VISION
+            detectedProfile == 10 || detectedProfile == 4 || isMimeDv -> DynamicRangeType.DOLBY_VISION
             format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> DynamicRangeType.HLG
             isHdrTransfer -> DynamicRangeType.HDR10
             sessionBridge.mediaHintDynamicRange != DynamicRangeType.SDR -> sessionBridge.mediaHintDynamicRange
@@ -177,13 +195,14 @@ private class DoviInterceptorTrackOutput(
             }
 
             DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH -> {
-                interceptSamples = true
-                stripRpuNal = true
-                stripElNal = true
+                // Only HEVC bitstreams carry HEVC NAL_UNIT_UNSPEC62/63; never feed AV1 OBUs or AVC NALUs to HEVC filter!
+                interceptSamples = isHevcBase
+                stripRpuNal = isHevcBase
+                stripElNal = isHevcBase
                 // Hardware SurfaceView passthrough never uses GL RPU LUTs -> skip 60fps RPU parsing!
                 parseRpuForGl = false
                 convertP7ToP81 = false
-                val hevcOnlyInit = format.initializationData.filterNot {
+                val cleanInit = format.initializationData.filterNot {
                     DoviBitstreamParser.isDoviConfigInitBlock(it)
                 }
                 val isHlgBase = doviRecord?.blSignalCompatibilityId == 4 ||
@@ -193,22 +212,28 @@ private class DoviInterceptorTrackOutput(
                     .setColorRange(C.COLOR_RANGE_LIMITED)
                     .setColorTransfer(if (isHlgBase) C.COLOR_TRANSFER_HLG else C.COLOR_TRANSFER_ST2084)
                     .build()
-                format.buildUpon()
-                    .setSampleMimeType(MimeTypes.VIDEO_H265)
-                    .setCodecs("hev1.2.4.L153.B0")
-                    .setInitializationData(hevcOnlyInit)
+                val builder = format.buildUpon()
+                    .setInitializationData(cleanInit)
                     .setColorInfo(hdrColor)
-                    .build()
+                when {
+                    isAv1Base -> builder
+                        .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                        .setCodecs(if (codecs.startsWith("av01", true)) codecs else "av01.0.08M.10")
+                    isAvcBase -> builder
+                        .setSampleMimeType(MimeTypes.VIDEO_H264)
+                        .setCodecs(if (codecs.startsWith("avc", true)) codecs else "avc1.640028")
+                    else -> builder
+                        .setSampleMimeType(MimeTypes.VIDEO_H265)
+                        .setCodecs("hev1.2.4.L153.B0")
+                }
+                builder.build()
             }
 
             DvPipelineStrategy.HDR10_TO_SDR_SHADER,
             DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10,
             DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR -> {
-                val isHevcBase = isMimeDv ||
-                    mime.equals(MimeTypes.VIDEO_H265, ignoreCase = true) ||
-                    codecs.startsWith("hev") || codecs.startsWith("hvc") || codecs.startsWith("dv")
                 val hasDolbyVisionStream = isMimeDv || detectedProfile != null || doviRecord != null
-                // Plain HDR10 / HLG / HDR10+ streams carry NO Dolby Vision RPU/EL NALs;
+                // Plain HDR10 / HLG / HDR10+ / AV1 streams carry NO HEVC Dolby Vision RPU/EL NALs;
                 // bypass per-sample staging buffer copies & NAL scans for zero-copy extractor passthrough!
                 interceptSamples = isHevcBase && (
                     strategy != DvPipelineStrategy.HDR10_TO_SDR_SHADER || hasDolbyVisionStream
@@ -224,10 +249,22 @@ private class DoviInterceptorTrackOutput(
                     DoviBitstreamParser.isDoviConfigInitBlock(it)
                 }
                 val builder = format.buildUpon()
-                if (isHevcBase) {
-                    builder.setSampleMimeType(MimeTypes.VIDEO_H265)
-                    builder.setCodecs("hev1.2.4.L153.B0")
-                    builder.setInitializationData(cleanInit)
+                when {
+                    isAv1Base -> {
+                        builder.setSampleMimeType(MimeTypes.VIDEO_AV1)
+                        builder.setCodecs(if (codecs.startsWith("av01", true)) codecs else "av01.0.08M.10")
+                        builder.setInitializationData(cleanInit)
+                    }
+                    isAvcBase -> {
+                        builder.setSampleMimeType(MimeTypes.VIDEO_H264)
+                        builder.setCodecs(if (codecs.startsWith("avc", true)) codecs else "avc1.640028")
+                        builder.setInitializationData(cleanInit)
+                    }
+                    isHevcBase -> {
+                        builder.setSampleMimeType(MimeTypes.VIDEO_H265)
+                        builder.setCodecs("hev1.2.4.L153.B0")
+                        builder.setInitializationData(cleanInit)
+                    }
                 }
                 // Neutralize ColorInfo so Android vendor SurfaceTexture drivers do not distort IPTPQc2 pixels
                 builder.setColorInfo(null)

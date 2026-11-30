@@ -9,12 +9,12 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.onetv.core.player.SubtitleCharsetHelper
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.net.InetAddress
 import java.net.Socket
 import java.security.KeyStore
 import java.security.cert.CertificateException
@@ -33,27 +33,47 @@ class OneTvApp : Application(), ImageLoaderFactory {
 
     companion object {
         /**
-         * Checks whether a host belongs to a private home LAN (RFC1918 / loopback / link-local / .local / .lan).
-         * Allows home NAS servers (Emby/Jellyfin/WebDAV) with self-signed HTTPS certs to connect seamlessly
-         * while keeping strict public CA verification for GitHub Releases, TMDB, and public servers.
+         * Non-blocking check for private home LAN hosts (RFC1918 / loopback / link-local / CGNAT / .local / .lan).
+         * Never triggers synchronous DNS lookups on public hostnames during TLS handshake verification.
          */
         fun isPrivateLanHost(host: String): Boolean {
             val h = host.trim().lowercase().removeSurrounding("[", "]")
             if (h.isEmpty()) return false
-            if (h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) {
+            if (h == "localhost" ||
+                h == "::1" ||
+                h.endsWith(".local") ||
+                h.endsWith(".lan") ||
+                h.endsWith(".home") ||
+                h.endsWith(".home.arpa") ||
+                h.endsWith(".internal") ||
+                h.endsWith(".localdomain")
+            ) {
                 return true
             }
-            if (h.startsWith("192.168.") || h.startsWith("10.") || h.startsWith("127.") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")) {
+            // Bare single-label LAN hostname (e.g., "nas", "emby-server") without TLD
+            if (!h.contains('.') && !h.contains(':')) {
                 return true
             }
-            if (h.startsWith("172.")) {
-                val secondOctet = h.removePrefix("172.").substringBefore('.').toIntOrNull()
-                if (secondOctet != null && secondOctet in 16..31) return true
+            // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
+            if (h.contains(':')) {
+                return h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")
             }
-            return runCatching {
-                val addr = InetAddress.getByName(h)
-                addr.isSiteLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress
-            }.getOrDefault(false)
+            // Strict numeric IPv4 parsing (no DNS!)
+            val parts = h.split('.')
+            if (parts.size == 4) {
+                val o0 = parts[0].toIntOrNull() ?: return false
+                val o1 = parts[1].toIntOrNull() ?: return false
+                val o2 = parts[2].toIntOrNull() ?: return false
+                val o3 = parts[3].toIntOrNull() ?: return false
+                if (o0 !in 0..255 || o1 !in 0..255 || o2 !in 0..255 || o3 !in 0..255) return false
+                return o0 == 10 ||
+                    o0 == 127 ||
+                    (o0 == 192 && o1 == 168) ||
+                    (o0 == 172 && o1 in 16..31) ||
+                    (o0 == 169 && o1 == 254) ||
+                    (o0 == 100 && o1 in 64..127)
+            }
+            return false
         }
 
         fun applyLanFriendlyTls(builder: OkHttpClient.Builder): OkHttpClient.Builder {
@@ -127,6 +147,9 @@ class OneTvApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         installCrashHandler()
+        Thread({ SubtitleCharsetHelper.cleanupStaleCache(applicationContext) }, "OneTvSubCacheCleanup")
+            .apply { isDaemon = true }
+            .start()
     }
 
     private fun installCrashHandler() {

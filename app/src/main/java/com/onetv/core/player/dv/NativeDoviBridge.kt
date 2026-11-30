@@ -96,4 +96,10 @@ object NativeDoviBridge {
         origTitle: String,
         query: String
     ): Int
+
+    @JvmStatic
+    external fun nativeSearchRemoveServer(serverId: String): Int
+
+    @JvmStatic
+    external fun nativeSearchClear()
 }
