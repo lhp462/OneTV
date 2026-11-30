@@ -624,14 +624,15 @@ class MediaRepository(
 
     suspend fun loadLibraryCatalogPaged(
         library: MediaLibraryView,
-        sortBy: String = "DateCreated,SortName",
-        sortOrder: String = "Descending",
+        sortBy: String = CatalogSortHelper.SORT_DATE_CREATED,
+        sortOrder: String = CatalogSortHelper.ORDER_DESC,
         filterKey: String = "ALL",
         startIndex: Int = 0,
         limit: Int = 60
     ): Pair<List<MediaItemModel>, Int> {
         val server = settingsStore.servers.value.firstOrNull { it.id == library.serverId }
             ?: return (emptyList<MediaItemModel>() to 0)
+        val normalizedOrder = CatalogSortHelper.normalizeOrder(sortOrder)
         return when (server.type) {
             ServerType.EMBY, ServerType.JELLYFIN -> {
                 val extraFilters = when (filterKey) {
@@ -643,7 +644,7 @@ class MediaRepository(
                     config = server,
                     libraryId = library.id,
                     sortBy = sortBy,
-                    sortOrder = sortOrder,
+                    sortOrder = normalizedOrder,
                     extraFilters = extraFilters,
                     is4kOnly = (filterKey == "4K"),
                     startIndex = startIndex,
@@ -654,11 +655,13 @@ class MediaRepository(
                 val all = settingsStore.scrapedItems.value
                     .filter { it.serverId == server.id }
                     .map { it.copy(serverName = server.name) }
-                if (startIndex == 0) (all to all.size) else (emptyList<MediaItemModel>() to all.size)
+                val sorted = CatalogSortHelper.sortLocalItems(all, sortBy, normalizedOrder)
+                CatalogSortHelper.paginate(sorted, startIndex, limit)
             }
             ServerType.LOCAL -> {
                 val all = scanLocalDeviceVideos().map { it.copy(serverName = server.name) }
-                if (startIndex == 0) (all to all.size) else (emptyList<MediaItemModel>() to all.size)
+                val sorted = CatalogSortHelper.sortLocalItems(all, sortBy, normalizedOrder)
+                CatalogSortHelper.paginate(sorted, startIndex, limit)
             }
         }
     }
@@ -913,7 +916,8 @@ class MediaRepository(
                 MediaStore.Video.Media.DURATION,
                 MediaStore.Video.Media.SIZE,
                 MediaStore.Video.Media.WIDTH,
-                MediaStore.Video.Media.HEIGHT
+                MediaStore.Video.Media.HEIGHT,
+                MediaStore.Video.Media.DATE_ADDED
             )
             context.contentResolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -928,6 +932,7 @@ class MediaRepository(
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
                 val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
                 val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+                val dateAddedCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
@@ -936,6 +941,7 @@ class MediaRepository(
                     val size = cursor.getLong(sizeCol)
                     val w = cursor.getInt(wCol)
                     val h = cursor.getInt(hCol)
+                    val dateAddedSec = cursor.getLong(dateAddedCol)
                     val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id).toString()
                     val parsed = SmartFilenameParser.parse(name)
                     val mergedSpec = parsed.videoSpec.copy(
@@ -952,7 +958,9 @@ class MediaRepository(
                         originalTitle = name,
                         type = MediaItemType.VIDEO_FILE,
                         overview = name,
+                        productionYear = parsed.year,
                         runtimeTicks = durMs * 10_000L,
+                        dateAddedEpochMs = if (dateAddedSec > 0L) dateAddedSec * 1000L else 0L,
                         videoSpec = mergedSpec,
                         primaryAudioSpec = parsed.audioSpec,
                         mediaSources = listOf(

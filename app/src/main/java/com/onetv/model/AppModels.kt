@@ -224,6 +224,7 @@ data class MediaItemModel(
     val playbackPositionTicks: Long = 0L,
     val playedPercentage: Float = 0f,
     val lastPlayedEpochMs: Long = 0L,
+    val dateAddedEpochMs: Long = 0L,
     val isPlayed: Boolean = false,
     val isFavorite: Boolean = false,
     val seriesId: String? = null,

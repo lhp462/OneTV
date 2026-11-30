@@ -238,7 +238,8 @@ private fun OneTvRootApp(
                             viewModel.reloadLibraryCatalog(
                                 r.library,
                                 viewModel.activeCatalogSort.value,
-                                viewModel.activeCatalogFilter.value
+                                viewModel.activeCatalogFilter.value,
+                                viewModel.activeCatalogSortOrder.value
                             )
                         },
                         hasAppUpdate = updateState.hasUpdate,

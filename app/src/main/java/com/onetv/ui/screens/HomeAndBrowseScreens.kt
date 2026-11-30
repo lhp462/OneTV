@@ -85,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.onetv.data.repo.CatalogSortHelper
 import com.onetv.data.repo.HomeDashboardData
 import com.onetv.model.MediaItemModel
 import com.onetv.model.MediaLibraryView
@@ -1193,6 +1194,7 @@ fun LibraryCatalogGridScreen(
     val libHistory by viewModel.libraryWatchHistory.collectAsState()
     val isLoading by viewModel.isCatalogLoading.collectAsState()
     val activeSort by viewModel.activeCatalogSort.collectAsState()
+    val activeSortOrder by viewModel.activeCatalogSortOrder.collectAsState()
     val activeFilter by viewModel.activeCatalogFilter.collectAsState()
 
     val localCardFocus = remember { FocusRequester() }
@@ -1202,7 +1204,7 @@ fun LibraryCatalogGridScreen(
     var pendingRestoreFocusKey by remember { mutableStateOf(viewModel.savedCatalogFocusKey) }
     var restoredInitialFocus by remember { mutableStateOf(false) }
     val backBtnFocus = if (items.isEmpty()) (contentEntryFocusRequester ?: remember { FocusRequester() }) else remember { FocusRequester() }
-    val showFilterRow = activeSort != "RECENT_PLAYED" && library.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN)
+    val showFilterRow = activeSort != CatalogSortHelper.SORT_RECENT_PLAYED && library.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN)
 
     val gridState = rememberLazyGridState(
         initialFirstVisibleItemIndex = viewModel.savedCatalogScrollIndex,
@@ -1216,9 +1218,9 @@ fun LibraryCatalogGridScreen(
         }
     }
 
-    // Reset grid scroll to top whenever user explicitly switches sort or filter!
+    // Reset grid scroll to top whenever user explicitly switches sort, sort order, or filter!
     var initializedSortFilter by remember { mutableStateOf(false) }
-    LaunchedEffect(activeSort, activeFilter) {
+    LaunchedEffect(activeSort, activeSortOrder, activeFilter) {
         if (initializedSortFilter) {
             pendingRestoreFocusKey = null
             runCatching { gridState.scrollToItem(0) }
@@ -1295,7 +1297,7 @@ fun LibraryCatalogGridScreen(
                 if (library.serverName.isNotBlank()) {
                     SpecBadgePill(library.serverName, OneTvColors.TextSecondary)
                 }
-                val countLabel = if (totalCount > items.size && activeSort != "RECENT_PLAYED") {
+                val countLabel = if (totalCount > items.size && activeSort != CatalogSortHelper.SORT_RECENT_PLAYED) {
                     "已载入 ${items.size} / 共 $totalCount 部"
                 } else {
                     "${items.size} 部"
@@ -1308,12 +1310,21 @@ fun LibraryCatalogGridScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                val isAsc = activeSortOrder == CatalogSortHelper.ORDER_ASC
                 listOf(
-                    "DateCreated,SortName" to "最新添加",
-                    "RECENT_PLAYED" to "播放记录 (${libHistory.size})",
-                    "CommunityRating,DateCreated" to "高分优先",
-                    "ProductionYear,SortName" to "按年份",
-                    "SortName" to "名称 A-Z"
+                    CatalogSortHelper.SORT_DATE_CREATED to if (activeSort == CatalogSortHelper.SORT_DATE_CREATED) {
+                        if (isAsc) "最早添加 ↑" else "最新添加 ↓"
+                    } else "最新添加",
+                    CatalogSortHelper.SORT_RECENT_PLAYED to "播放记录 (${libHistory.size})",
+                    CatalogSortHelper.SORT_COMMUNITY_RATING to if (activeSort == CatalogSortHelper.SORT_COMMUNITY_RATING) {
+                        if (isAsc) "评分 ↑" else "高分优先 ↓"
+                    } else "高分优先",
+                    CatalogSortHelper.SORT_PRODUCTION_YEAR to if (activeSort == CatalogSortHelper.SORT_PRODUCTION_YEAR) {
+                        if (isAsc) "年份 ↑" else "年份 ↓"
+                    } else "按年份",
+                    CatalogSortHelper.SORT_NAME to if (activeSort == CatalogSortHelper.SORT_NAME) {
+                        if (isAsc) "名称 A-Z" else "名称 Z-A"
+                    } else "名称 A-Z"
                 ).forEach { (sortKey, label) ->
                     TvActionButton(
                         text = label,
@@ -1323,7 +1334,7 @@ fun LibraryCatalogGridScreen(
                             viewModel.savedCatalogScrollIndex = 0
                             viewModel.savedCatalogScrollOffset = 0
                             viewModel.savedCatalogFocusKey = null
-                            viewModel.reloadLibraryCatalog(library, sortKey, activeFilter)
+                            viewModel.selectOrToggleCatalogSort(library, sortKey)
                         }
                     )
                 }
@@ -1362,7 +1373,7 @@ fun LibraryCatalogGridScreen(
                             viewModel.savedCatalogScrollIndex = 0
                             viewModel.savedCatalogScrollOffset = 0
                             viewModel.savedCatalogFocusKey = null
-                            viewModel.reloadLibraryCatalog(library, activeSort, filterKey)
+                            viewModel.reloadLibraryCatalog(library, activeSort, filterKey, activeSortOrder)
                         }
                     )
                 }
@@ -1378,7 +1389,7 @@ fun LibraryCatalogGridScreen(
         } else if (items.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (activeSort == "RECENT_PLAYED") "该媒体库暂无播放记录" else "暂无符合条件的影片内容",
+                    text = if (activeSort == CatalogSortHelper.SORT_RECENT_PLAYED) "该媒体库暂无播放记录" else "暂无符合条件的影片内容",
                     color = OneTvColors.TextMuted,
                     fontSize = 14.sp
                 )

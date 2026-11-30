@@ -13,6 +13,7 @@ import com.onetv.core.update.AppUpdateUiState
 import com.onetv.core.update.InstallLaunchResult
 import com.onetv.core.update.UpdateStatus
 import com.onetv.data.remote.SmartFilenameParser
+import com.onetv.data.repo.CatalogSortHelper
 import com.onetv.data.repo.HomeDashboardData
 import com.onetv.data.repo.MediaRepository
 import com.onetv.data.store.SettingsStore
@@ -109,14 +110,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isCatalogLoadingMore = MutableStateFlow(false)
     val isCatalogLoadingMore: StateFlow<Boolean> = _isCatalogLoadingMore.asStateFlow()
 
-    private val _activeCatalogSort = MutableStateFlow("DateCreated,SortName")
+    private val _activeCatalogSort = MutableStateFlow(CatalogSortHelper.SORT_DATE_CREATED)
     val activeCatalogSort: StateFlow<String> = _activeCatalogSort.asStateFlow()
+
+    private val _activeCatalogSortOrder = MutableStateFlow(CatalogSortHelper.ORDER_DESC)
+    val activeCatalogSortOrder: StateFlow<String> = _activeCatalogSortOrder.asStateFlow()
 
     private val _activeCatalogFilter = MutableStateFlow("ALL")
     val activeCatalogFilter: StateFlow<String> = _activeCatalogFilter.asStateFlow()
 
     private var activeCatalogLibrary: MediaLibraryView? = null
     private var catalogLoadJob: Job? = null
+    private var catalogLoadMoreJob: Job? = null
 
     private val _libraryWatchHistory = MutableStateFlow<List<MediaItemModel>>(emptyList())
     val libraryWatchHistory: StateFlow<List<MediaItemModel>> = _libraryWatchHistory.asStateFlow()
@@ -585,46 +590,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openLibraryCatalog(library: MediaLibraryView, sortBy: String = "DateCreated,SortName") {
+    fun openLibraryCatalog(
+        library: MediaLibraryView,
+        sortBy: String = CatalogSortHelper.SORT_DATE_CREATED,
+        sortOrder: String = CatalogSortHelper.defaultOrderFor(sortBy)
+    ) {
         val sameLib = activeCatalogLibrary?.id == library.id && activeCatalogLibrary?.serverId == library.serverId
         if (!sameLib) {
             savedCatalogScrollIndex = 0
             savedCatalogScrollOffset = 0
             savedCatalogFocusKey = null
             _activeCatalogSort.value = sortBy
+            _activeCatalogSortOrder.value = CatalogSortHelper.normalizeOrder(sortOrder)
             _activeCatalogFilter.value = "ALL"
         }
         activeCatalogLibrary = library
         navigateTo(ScreenRoute.LibraryCatalog(library))
-        reloadLibraryCatalog(library, _activeCatalogSort.value, _activeCatalogFilter.value)
+        reloadLibraryCatalog(library, _activeCatalogSort.value, _activeCatalogFilter.value, _activeCatalogSortOrder.value)
         viewModelScope.launch {
             _libraryWatchHistory.value = repository.loadLibraryWatchHistory(library)
         }
     }
 
+    fun selectOrToggleCatalogSort(library: MediaLibraryView, sortKey: String) {
+        val nextOrder = CatalogSortHelper.resolveNextSortOrder(
+            currentSortKey = _activeCatalogSort.value,
+            currentOrder = _activeCatalogSortOrder.value,
+            targetSortKey = sortKey
+        )
+        reloadLibraryCatalog(library, sortKey, _activeCatalogFilter.value, nextOrder)
+    }
+
     fun reloadLibraryCatalog(
         library: MediaLibraryView,
         sortKey: String,
-        filterKey: String = _activeCatalogFilter.value
+        filterKey: String = _activeCatalogFilter.value,
+        sortOrder: String = _activeCatalogSortOrder.value
     ) {
+        val normalizedOrder = CatalogSortHelper.normalizeOrder(sortOrder)
         activeCatalogLibrary = library
         _activeCatalogSort.value = sortKey
+        _activeCatalogSortOrder.value = normalizedOrder
         _activeCatalogFilter.value = filterKey
         catalogLoadJob?.cancel()
+        catalogLoadMoreJob?.cancel()
         catalogLoadJob = viewModelScope.launch {
             _isCatalogLoading.value = true
             _isCatalogLoadingMore.value = false
-            if (sortKey == "RECENT_PLAYED") {
+            if (sortKey == CatalogSortHelper.SORT_RECENT_PLAYED) {
                 val hist = repository.loadLibraryWatchHistory(library)
                 _libraryCatalogItems.value = hist
                 _libraryCatalogTotalCount.value = hist.size
                 _libraryCatalogHasMore.value = false
             } else {
-                val order = if (sortKey.startsWith("SortName")) "Ascending" else "Descending"
                 val (items, total) = repository.loadLibraryCatalogPaged(
                     library = library,
                     sortBy = sortKey,
-                    sortOrder = order,
+                    sortOrder = normalizedOrder,
                     filterKey = filterKey,
                     startIndex = 0,
                     limit = 60
@@ -640,21 +662,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadNextLibraryCatalogPage() {
         val library = activeCatalogLibrary ?: return
         val sortKey = _activeCatalogSort.value
-        if (sortKey == "RECENT_PLAYED") return
+        val sortOrder = _activeCatalogSortOrder.value
+        if (sortKey == CatalogSortHelper.SORT_RECENT_PLAYED) return
         if (_isCatalogLoading.value || _isCatalogLoadingMore.value || !_libraryCatalogHasMore.value) return
         val filterKey = _activeCatalogFilter.value
         val currentList = _libraryCatalogItems.value
-        viewModelScope.launch {
+        catalogLoadMoreJob = viewModelScope.launch {
             _isCatalogLoadingMore.value = true
-            val order = if (sortKey.startsWith("SortName")) "Ascending" else "Descending"
             val (nextPage, total) = repository.loadLibraryCatalogPaged(
                 library = library,
                 sortBy = sortKey,
-                sortOrder = order,
+                sortOrder = sortOrder,
                 filterKey = filterKey,
                 startIndex = currentList.size,
                 limit = 60
             )
+            if (_activeCatalogSort.value != sortKey ||
+                _activeCatalogSortOrder.value != sortOrder ||
+                _activeCatalogFilter.value != filterKey ||
+                activeCatalogLibrary?.id != library.id ||
+                activeCatalogLibrary?.serverId != library.serverId
+            ) {
+                _isCatalogLoadingMore.value = false
+                return@launch
+            }
             if (nextPage.isEmpty()) {
                 _libraryCatalogHasMore.value = false
             } else {

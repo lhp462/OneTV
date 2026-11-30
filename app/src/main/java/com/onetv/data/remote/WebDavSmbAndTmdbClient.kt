@@ -52,6 +52,10 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.EnumSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -399,6 +403,7 @@ class WebDavAndSmbClient {
                         communityRating = scraped?.rating,
                         posterUrl = scraped?.posterUrl,
                         backdropUrl = scraped?.backdropUrl,
+                        dateAddedEpochMs = video.lastModifiedEpochMs,
                         parentIndexNumber = parsed.season,
                         indexNumber = parsed.episode,
                         videoSpec = parsed.videoSpec,
@@ -459,6 +464,11 @@ class WebDavAndSmbClient {
                                     scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
                                 } else null
                                 val itemId = "smb_${config.id}_${relPath.hashCode()}"
+                                val smbTimeMs = runCatching {
+                                    fileInfo.lastWriteTime?.toEpochMillis()?.takeIf { it > 0L }
+                                        ?: fileInfo.creationTime?.toEpochMillis()?.takeIf { it > 0L }
+                                        ?: 0L
+                                }.getOrDefault(0L)
                                 results += MediaItemModel(
                                     id = itemId,
                                     serverId = config.id,
@@ -471,6 +481,7 @@ class WebDavAndSmbClient {
                                     communityRating = scraped?.rating,
                                     posterUrl = scraped?.posterUrl,
                                     backdropUrl = scraped?.backdropUrl,
+                                    dateAddedEpochMs = smbTimeMs,
                                     videoSpec = parsed.videoSpec,
                                     primaryAudioSpec = parsed.audioSpec,
                                     mediaSources = listOf(
@@ -501,8 +512,25 @@ class WebDavAndSmbClient {
         val fullUrl: String,
         val displayName: String,
         val isDirectory: Boolean,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val lastModifiedEpochMs: Long = 0L
     )
+
+    companion object {
+        internal fun parseWebDavDateToEpochMs(raw: String): Long {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return 0L
+            return runCatching {
+                ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant()
+                    .toEpochMilli()
+            }.recoverCatching {
+                Instant.parse(trimmed).toEpochMilli()
+            }.recoverCatching {
+                OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+            }.getOrDefault(0L)
+        }
+    }
 
     private fun propfindOnce(dirUrl: String, headers: Map<String, String>): List<WebDavEntry> {
         val body = """<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"""
@@ -530,6 +558,7 @@ class WebDavAndSmbClient {
             var href = ""
             var isCollection = false
             var size = 0L
+            var lastModifiedMs = 0L
             var currentTag = ""
 
             var event = parser.eventType
@@ -541,6 +570,7 @@ class WebDavAndSmbClient {
                             href = ""
                             isCollection = false
                             size = 0L
+                            lastModifiedMs = 0L
                         } else if (currentTag == "collection") {
                             isCollection = true
                         }
@@ -552,6 +582,15 @@ class WebDavAndSmbClient {
                             when (currentTag) {
                                 "href" -> href = txt
                                 "getcontentlength" -> size = txt.toLongOrNull() ?: 0L
+                                "getlastmodified" -> {
+                                    val parsedMs = parseWebDavDateToEpochMs(txt)
+                                    if (parsedMs > 0L) lastModifiedMs = parsedMs
+                                }
+                                "creationdate" -> {
+                                    if (lastModifiedMs <= 0L) {
+                                        lastModifiedMs = parseWebDavDateToEpochMs(txt)
+                                    }
+                                }
                             }
                         }
                     }
@@ -567,7 +606,8 @@ class WebDavAndSmbClient {
                                 fullUrl = resolvedUrl,
                                 displayName = decodedName,
                                 isDirectory = isCollection || href.endsWith("/"),
-                                sizeBytes = size
+                                sizeBytes = size,
+                                lastModifiedEpochMs = lastModifiedMs
                             )
                         }
                         currentTag = ""
