@@ -20,13 +20,16 @@ import kotlin.math.sqrt
  * universal 16-bit 2.0 Stereo PCM at <= 48kHz, while passing native 2.0 <= 48kHz 16-bit PCM
  * through with zero overhead.
  */
-class SafeStereoDownmixAudioProcessor : BaseAudioProcessor() {
+class SafeStereoDownmixAudioProcessor(
+    private val preserveMultichannel: Boolean = false
+) : BaseAudioProcessor() {
 
     private var inputChannels: Int = 2
     private var decimFactor: Int = 1
     private var invDecimFactor: Float = 1f
     private var accumL: Float = 0f
     private var accumR: Float = 0f
+    private var multiAccum = FloatArray(16)
     private var accumCount: Int = 0
     private val nativeFirState = FloatArray(32)
 
@@ -44,7 +47,11 @@ class SafeStereoDownmixAudioProcessor : BaseAudioProcessor() {
         }
 
         val ch = inputAudioFormat.channelCount
-        if (ch == 2 && decim == 1) {
+        if (preserveMultichannel && decim == 1) {
+            // Multichannel PCM already <= 48kHz: zero-copy bypass
+            return AudioFormat.NOT_SET
+        }
+        if (!preserveMultichannel && ch == 2 && decim == 1) {
             // Native 2.0 stereo <= 48kHz 16-bit PCM: zero-copy bypass
             return AudioFormat.NOT_SET
         }
@@ -54,10 +61,16 @@ class SafeStereoDownmixAudioProcessor : BaseAudioProcessor() {
         invDecimFactor = 1f / decim.toFloat()
         accumL = 0f
         accumR = 0f
+        if (multiAccum.size < ch) {
+            multiAccum = FloatArray(ch)
+        } else {
+            multiAccum.fill(0f)
+        }
         accumCount = 0
         nativeFirState.fill(0f)
 
-        return AudioFormat(sr / decim, 2, C.ENCODING_PCM_16BIT)
+        val outChannels = if (preserveMultichannel) ch else 2
+        return AudioFormat(sr / decim, outChannels, C.ENCODING_PCM_16BIT)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -70,6 +83,30 @@ class SafeStereoDownmixAudioProcessor : BaseAudioProcessor() {
         }
 
         val totalFrames = remaining / frameBytes
+        if (preserveMultichannel) {
+            val ch = inputChannels
+            val outFrames = (accumCount + totalFrames) / decimFactor
+            val outBuf = replaceOutputBuffer(outFrames * ch * 2)
+            var readOffset = pos
+            for (frame in 0 until totalFrames) {
+                for (c in 0 until ch) {
+                    multiAccum[c] += inputBuffer.getShort(readOffset + c * 2).toFloat()
+                }
+                readOffset += frameBytes
+                accumCount++
+                if (accumCount == decimFactor) {
+                    for (c in 0 until ch) {
+                        outBuf.putShort(softClip16(multiAccum[c] * invDecimFactor))
+                        multiAccum[c] = 0f
+                    }
+                    accumCount = 0
+                }
+            }
+            inputBuffer.position(readOffset)
+            outBuf.flip()
+            return
+        }
+
         if (NativeDoviBridge.isNativeAvailable && inputBuffer.isDirect) {
             val maxOutFrames = (totalFrames / decimFactor) + 2
             val outBuf = replaceOutputBuffer(maxOutFrames * 4)
@@ -215,6 +252,7 @@ class SafeStereoDownmixAudioProcessor : BaseAudioProcessor() {
     override fun onFlush() {
         accumL = 0f
         accumR = 0f
+        multiAccum.fill(0f)
         accumCount = 0
         nativeFirState.fill(0f)
     }
@@ -222,6 +260,7 @@ class SafeStereoDownmixAudioProcessor : BaseAudioProcessor() {
     override fun onReset() {
         accumL = 0f
         accumR = 0f
+        multiAccum.fill(0f)
         accumCount = 0
         nativeFirState.fill(0f)
         inputChannels = 2

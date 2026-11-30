@@ -31,8 +31,10 @@ data class HardwareCapabilities(
     val codecSupportsHwDvP5: Boolean = false,
     val codecSupportsHwDvP7: Boolean = false,
     val codecSupportsHwDvP8: Boolean = false,
+    val codecSupportsHwDvAv1: Boolean = false,
     val codecSupportsHwHevcMain10: Boolean = false,
     val codecSupportsHwAv1: Boolean = false,
+    val supportsSeamlessFrameRate: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
     val ignoredFakeDvDecoders: List<String> = emptyList(),
     val dvHardwareDecoderNames: List<String> = emptyList(),
     val hevcHardwareDecoderNames: List<String> = emptyList(),
@@ -99,6 +101,7 @@ object DeviceCapabilitiesDetector {
         var rawHwDvP5 = false
         var rawHwDvP7 = false
         var rawHwDvP8 = false
+        var rawHwDvAv1 = false
         var hwHevc10 = false
         var hwAv1 = false
         val dvDecoders = mutableListOf<String>()
@@ -135,7 +138,17 @@ object DeviceCapabilitiesDetector {
                                     ) {
                                         rawHwDvP7 = true
                                     }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        pl.profile == MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvav110
+                                    ) {
+                                        rawHwDvAv1 = true
+                                    }
                                 }
+                            }
+                            if (info.name.contains("av1", ignoreCase = true) ||
+                                info.name.contains("dvav1", ignoreCase = true)
+                            ) {
+                                rawHwDvAv1 = true
                             }
                         }
 
@@ -223,8 +236,10 @@ object DeviceCapabilitiesDetector {
             codecSupportsHwDvP5 = effectiveDvP5,
             codecSupportsHwDvP7 = effectiveDvP7,
             codecSupportsHwDvP8 = effectiveDvP8,
+            codecSupportsHwDvAv1 = if (isUncertifiedAmlogic) false else rawHwDvAv1,
             codecSupportsHwHevcMain10 = hwHevc10,
             codecSupportsHwAv1 = hwAv1,
+            supportsSeamlessFrameRate = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
             ignoredFakeDvDecoders = ignoredFakeDv,
             dvHardwareDecoderNames = if (isUncertifiedAmlogic) emptyList() else distinctDvDecoders,
             hevcHardwareDecoderNames = hevcDecoders.distinct(),
@@ -505,6 +520,39 @@ object DeviceCapabilitiesDetector {
             lower.contains("omx.ms.dolby_vision.dvhe.dtr") ||
                 lower.contains("omx.mtk.dolby_vision") ||
                 lower.contains("c2.mtk.dolby_vision")
+        }
+    }
+
+    /**
+     * Multi-stage automatic fallback when a hardware Dolby Vision or GPU shader pipeline fails
+     * during decoder init or frame decoding. Returns the next safer DvColorMode override and
+     * user-friendly explanation, or null when only software video decode remains.
+     */
+    fun selectFallbackDvMode(
+        currentStrategy: DvPipelineStrategy,
+        detectedProfile: Int?,
+        caps: HardwareCapabilities
+    ): Pair<DvColorMode, String>? {
+        return when (currentStrategy) {
+            DvPipelineStrategy.NATIVE_DV_PASSTHROUGH -> when {
+                detectedProfile == 7 && caps.codecSupportsHwDvP8 ->
+                    DvColorMode.FORCE_P7_TO_P81 to "原生 P7 硬解异常，已自动切换为 P7→P8.1 杜比直通"
+                detectedProfile == 5 && caps.supportsOpenGlEs3 ->
+                    DvColorMode.FORCE_SDR_TONEMAP to "原生杜比 P5 硬解异常，已自动切换为 GPU 3D-LUT 重塑"
+                else ->
+                    DvColorMode.FORCE_BASE_HEVC to "原生杜比硬解异常，已自动回落为标准 HDR10 基础层硬解"
+            }
+
+            DvPipelineStrategy.DV_P7_TO_P81_CONVERSION ->
+                DvColorMode.FORCE_BASE_HEVC to "杜比 P8.1 硬解异常，已自动回落为标准 HDR10 基础层硬解"
+
+            DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10,
+            DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR,
+            DvPipelineStrategy.HDR10_TO_SDR_SHADER ->
+                DvColorMode.FORCE_BASE_HEVC to "GPU 色彩管线异常，已自动切换为标准硬解直通"
+
+            DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH,
+            DvPipelineStrategy.STANDARD_PASSTHROUGH -> null
         }
     }
 

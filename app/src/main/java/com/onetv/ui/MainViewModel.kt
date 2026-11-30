@@ -203,6 +203,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsStore.updateSettings { it.copy(audioOutputMode = com.onetv.model.AudioPassthroughMode.PCM_DECODE) }
             showToast(notice)
         }
+        playerController.onAutoRecoveryNotice = { notice ->
+            showToast(notice)
+        }
         startPortal()
         viewModelScope.launch(Dispatchers.IO) { updateManager.cleanupStaleApks() }
         checkForUpdates(userInitiated = false)

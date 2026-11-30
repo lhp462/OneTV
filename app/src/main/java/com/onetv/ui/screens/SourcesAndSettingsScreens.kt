@@ -69,10 +69,8 @@ import kotlinx.coroutines.delay
 import com.onetv.core.update.UpdateStatus
 import com.onetv.model.AudioPassthroughMode
 import com.onetv.model.DvColorMode
-import com.onetv.model.GpuSamplerMode
 import com.onetv.model.MediaServerConfig
 import com.onetv.model.ServerType
-import com.onetv.model.TonemapCurve
 import com.onetv.ui.MainViewModel
 import com.onetv.ui.NavTab
 import com.onetv.ui.components.SpecBadgePill
@@ -592,16 +590,16 @@ fun SourcesManagementScreen(
 }
 
 private enum class SettingsSection(val title: String, val subtitle: String) {
-    DOVI_COLOR("杜比与色彩", "防泛绿管线与色调映射"),
-    DECODER_GPU("解码与渲染", "硬件加速与 GPU 采样"),
-    AUDIO_BUFFER("音频与缓冲", "源码直通与高码率预载"),
-    PLAYBACK_SCRAPE("观影与刮削", "连播跳过与 TMDB 密钥"),
+    PLAYBACK_AV("画质与音频", "杜比模式、音频输出与安全区"),
+    GENERAL("观影偏好", "跳过片头、连播与刮削"),
     APP_UPDATE("应用更新", "GitHub Release 在线升级"),
-    ABOUT_DEVICE("设备信息", "硬件解码器与显示能力")
+    ABOUT_DEVICE("设备信息", "硬件解码与自动保护状态")
 }
 
 /**
- * Clean Two-Pane Apple TV / Infuse style Settings Screen.
+ * Clean Two-Pane Apple TV / Infuse style Settings Screen:
+ * Only meaningful everyday TV choices are shown; low-level decoder, buffer, sampling,
+ * refresh rate, HDR subtitle dimming, and error fallback are 100% automated.
  */
 @Composable
 fun DecoderSettingsScreen(
@@ -615,7 +613,7 @@ fun DecoderSettingsScreen(
     val hwCaps = viewModel.playerController.hardwareCaps
     var selectedSection by remember {
         mutableStateOf(
-            if (viewModel.updateState.value.hasUpdate) SettingsSection.APP_UPDATE else SettingsSection.DOVI_COLOR
+            if (viewModel.updateState.value.hasUpdate) SettingsSection.APP_UPDATE else SettingsSection.PLAYBACK_AV
         )
     }
     var tmdbKeyDraft by remember(settings.tmdbApiKey) { mutableStateOf(settings.tmdbApiKey) }
@@ -716,19 +714,26 @@ fun DecoderSettingsScreen(
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             when (selectedSection) {
-                SettingsSection.DOVI_COLOR -> {
+                SettingsSection.PLAYBACK_AV -> {
                     item {
+                        val coreDvModes = listOf(
+                            DvColorMode.AUTO_ADAPTIVE to "自动适配（推荐）",
+                            DvColorMode.FORCE_SDR_TONEMAP to "SDR 柔和映射",
+                            DvColorMode.FORCE_BASE_HEVC to "仅解基础层 HDR10"
+                        )
                         SettingGroupBlock(
-                            title = "杜比视界色彩模式",
-                            description = settings.dvColorMode.description
+                            title = "杜比视界与 HDR 模式",
+                            description = "推荐「自动适配」：按芯片与电视能力自动选择原生杜比、P7→P8.1、HDR10 直通或 GPU 3D-LUT 重塑，解码异常时自动逐级兜底"
                         ) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(DvColorMode.entries) { idx, mode ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                coreDvModes.forEachIndexed { idx, (mode, label) ->
+                                    val isSelected = settings.dvColorMode == mode ||
+                                        (mode == DvColorMode.AUTO_ADAPTIVE && settings.dvColorMode !in listOf(DvColorMode.FORCE_SDR_TONEMAP, DvColorMode.FORCE_BASE_HEVC))
                                     TvActionButton(
-                                        text = mode.label,
+                                        text = label,
                                         focusRequester = if (idx == 0) firstRightSettingFocus else null,
                                         compact = true,
-                                        isSelected = settings.dvColorMode == mode,
+                                        isSelected = isSelected,
                                         onClick = {
                                             viewModel.updatePlayerSettings(restartIfNeeded = true) {
                                                 it.copy(dvColorMode = mode)
@@ -742,41 +747,19 @@ fun DecoderSettingsScreen(
 
                     item {
                         SettingGroupBlock(
-                            title = "动态色调映射曲线",
-                            description = "将高动态范围峰值亮度柔和压缩至电视最佳显示区间"
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TonemapCurve.entries.forEach { curve ->
-                                    TvActionButton(
-                                        text = curve.label,
-                                        compact = true,
-                                        isSelected = settings.tonemapCurve == curve,
-                                        onClick = {
-                                            viewModel.updatePlayerSettings { it.copy(tonemapCurve = curve) }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    item {
-                        SettingGroupBlock(
-                            title = "画面曝光与暗部层次平衡",
-                            description = "提亮暗部人像细节的同时平滑收敛高光，避免脸部与浅色背景过曝"
+                            title = "GPU 映射画面曝光",
+                            description = "仅在使用 SDR 映射或无杜比授权盒子播放 P5 时生效；原生直通画质由电视原厂校准"
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf(
-                                    0.85f to "柔和暗房 (85%)",
-                                    1.00f to "自然均衡 (100%)",
-                                    1.12f to "客厅适中 (112%)",
-                                    1.25f to "通透提亮 (125%)",
-                                    1.40f to "强光增亮 (140%)"
+                                    0.88f to "柔和暗房 (88%)",
+                                    1.00f to "标准自然 (100%)",
+                                    1.15f to "客厅提亮 (115%)"
                                 ).forEach { (gain, label) ->
                                     TvActionButton(
                                         text = label,
                                         compact = true,
-                                        isSelected = kotlin.math.abs(settings.toneExposureGain - gain) < 0.03f,
+                                        isSelected = kotlin.math.abs(settings.toneExposureGain - gain) < 0.05f,
                                         onClick = {
                                             viewModel.updatePlayerSettings { it.copy(toneExposureGain = gain) }
                                         }
@@ -787,93 +770,23 @@ fun DecoderSettingsScreen(
                     }
 
                     item {
-                        SettingToggleRow(
-                            title = "目标 SDR 峰值亮度",
-                            subtitle = "数值越低画面整体越明亮，推荐 180–250 nits",
-                            valueText = "${settings.sdrTargetPeakNits.toInt()} nits",
-                            onClick = {
-                                val presets = listOf(150f, 203f, 260f, 320f)
-                                val idx = presets.indexOfFirst { kotlin.math.abs(it - settings.sdrTargetPeakNits) < 15f }
-                                val next = presets[(idx + 1) % presets.size]
-                                viewModel.updatePlayerSettings { it.copy(sdrTargetPeakNits = next) }
-                            }
+                        val coreAudioModes = listOf(
+                            AudioPassthroughMode.PCM_DECODE,
+                            AudioPassthroughMode.AUTO_HDMI,
+                            AudioPassthroughMode.PCM_MULTICHANNEL
                         )
-                    }
-                }
-
-                SettingsSection.DECODER_GPU -> {
-                    item {
-                        SettingToggleRow(
-                            title = "优先硬件解码",
-                            subtitle = "使用芯片原生 HEVC / AV1 硬解模块，4K 高码率流畅低发热",
-                            valueText = if (settings.preferHardwareDecode) "开启" else "关闭",
-                            focusRequester = firstRightSettingFocus,
-                            onClick = {
-                                viewModel.updatePlayerSettings(restartIfNeeded = true) {
-                                    it.copy(preferHardwareDecode = !it.preferHardwareDecode)
-                                }
-                            }
-                        )
-                    }
-
-                    item {
                         SettingGroupBlock(
-                            title = "GPU 纹理采样模式",
-                            description = "若个别固件出现画面偏色，可切换为 OES 逆矩阵兼容模式"
+                            title = "音频输出",
+                            description = "默认「电视扬声器」全电视通用防静音；连回音壁/功放选源码直通，连接蓝牙耳机或异常时自动安全回落立体声"
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                GpuSamplerMode.entries.forEach { mode ->
+                                coreAudioModes.forEach { mode ->
+                                    val selected = settings.audioOutputMode == mode ||
+                                        (mode == AudioPassthroughMode.AUTO_HDMI && settings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH)
                                     TvActionButton(
                                         text = mode.label,
                                         compact = true,
-                                        isSelected = settings.gpuSamplerMode == mode,
-                                        onClick = {
-                                            viewModel.updatePlayerSettings { it.copy(gpuSamplerMode = mode) }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    item {
-                        SettingToggleRow(
-                            title = "Mali GPU 满帧渲染加速",
-                            subtitle = "OpenGL 合成层锁定 1080p 并交由 VPU 硬件缩放输出 4K60",
-                            valueText = if (settings.maliPerformanceCap1080p) "开启" else "关闭",
-                            onClick = {
-                                viewModel.updatePlayerSettings {
-                                    it.copy(maliPerformanceCap1080p = !it.maliPerformanceCap1080p)
-                                }
-                            }
-                        )
-                    }
-
-                    item {
-                        SettingToggleRow(
-                            title = "UV 色度通道互换",
-                            subtitle = "仅在个别精简固件出现红蓝肤色反转时开启",
-                            valueText = if (settings.swapUvChroma) "开启" else "关闭",
-                            onClick = {
-                                viewModel.updatePlayerSettings { it.copy(swapUvChroma = !it.swapUvChroma) }
-                            }
-                        )
-                    }
-                }
-
-                SettingsSection.AUDIO_BUFFER -> {
-                    item {
-                        SettingGroupBlock(
-                            title = "音频输出与源码直通",
-                            description = "默认「PCM 2.0 立体声」自动将 5.1/7.1 与高采样率下混为 48kHz 立体声，兼容小米/海信/索尼等所有电视；连接回音壁或功放时可切换源码直通"
-                        ) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(AudioPassthroughMode.entries) { idx, mode ->
-                                    TvActionButton(
-                                        text = mode.label,
-                                        focusRequester = if (idx == 0) firstRightSettingFocus else null,
-                                        compact = true,
-                                        isSelected = settings.audioOutputMode == mode,
+                                        isSelected = selected,
                                         onClick = {
                                             viewModel.updatePlayerSettings(restartIfNeeded = true) {
                                                 it.copy(audioOutputMode = mode)
@@ -887,17 +800,17 @@ fun DecoderSettingsScreen(
 
                     item {
                         SettingGroupBlock(
-                            title = "网络流预缓冲上限",
-                            description = "播放远程 Emby 高码率 4K 原盘时建议选择 50 秒以上"
+                            title = "画面边缘安全区（防电视过扫描裁切）",
+                            description = "若电视右上角时间或边缘文字被屏幕边框裁切，调至 2%–4% 即可完整收入可视区（不影响视频全屏）"
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf(25_000 to "25 秒", 50_000 to "50 秒", 90_000 to "90 秒").forEach { (ms, label) ->
+                                listOf(0 to "0% 关闭", 2 to "2% 轻微", 4 to "4% 标准", 6 to "6% 宽边距").forEach { (pct, label) ->
                                     TvActionButton(
                                         text = label,
                                         compact = true,
-                                        isSelected = settings.bufferMaxMs == ms,
+                                        isSelected = settings.overscanMarginPercent == pct,
                                         onClick = {
-                                            viewModel.updatePlayerSettings { it.copy(bufferMaxMs = ms) }
+                                            viewModel.updatePlayerSettings { it.copy(overscanMarginPercent = pct) }
                                         }
                                     )
                                 }
@@ -906,7 +819,7 @@ fun DecoderSettingsScreen(
                     }
                 }
 
-                SettingsSection.PLAYBACK_SCRAPE -> {
+                SettingsSection.GENERAL -> {
                     item {
                         SettingToggleRow(
                             title = "自动跳过剧集片头",
@@ -926,17 +839,6 @@ fun DecoderSettingsScreen(
                             valueText = if (settings.autoPlayNextEpisode) "开启" else "关闭",
                             onClick = {
                                 viewModel.updatePlayerSettings { it.copy(autoPlayNextEpisode = !it.autoPlayNextEpisode) }
-                            }
-                        )
-                    }
-
-                    item {
-                        SettingToggleRow(
-                            title = "过滤顶部图形特效字幕",
-                            subtitle = "屏蔽蓝光原盘 PGS 顶部注释字幕遮挡画面",
-                            valueText = if (settings.filterPgsTopSubtitles) "开启" else "关闭",
-                            onClick = {
-                                viewModel.updatePlayerSettings { it.copy(filterPgsTopSubtitles = !it.filterPgsTopSubtitles) }
                             }
                         )
                     }
@@ -1156,6 +1058,17 @@ fun DecoderSettingsScreen(
                                 } else {
                                     hwCaps.dvHardwareDecoderNames.joinToString().ifBlank { "自适应 GPU RPU 重塑" }
                                 }
+                            )
+                            InfoLine(
+                                "全自动兼容护航",
+                                buildList {
+                                    add("视频/杜比异常自动降级")
+                                    add("蓝牙热切换防静音")
+                                    add("HDR 字幕护眼柔光")
+                                    add("OLED 暂停自动防烧屏")
+                                    if (hwCaps.supportsSeamlessFrameRate) add("无缝帧率匹配 (AFR)")
+                                    add("局域网自签 HTTPS & 弱网自动重连")
+                                }.joinToString(" · ")
                             )
                         }
                     }

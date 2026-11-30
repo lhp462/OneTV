@@ -7,6 +7,7 @@ import android.opengl.EGLExt
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -53,9 +54,7 @@ class AdaptiveDvGlSurfaceView(
         preserveEGLContextOnPause = true
 
         val dm = resources.displayMetrics
-        if (sessionBridge.playerSettings.maliPerformanceCap1080p &&
-            (dm.widthPixels > 2048 || dm.heightPixels > 1152)
-        ) {
+        if (dm.widthPixels > 2048 || dm.heightPixels > 1152) {
             holder.setFixedSize(1920, 1080)
         }
 
@@ -128,8 +127,35 @@ class AdaptiveDvGlSurfaceView(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
+    private var lastAppliedFrameRate: Float = 0f
+
     fun notifyFramePts(presentationTimeUs: Long, releaseTimeNs: Long) {
         glRenderer.notifyIncomingFramePts(presentationTimeUs, releaseTimeNs)
+    }
+
+    /**
+     * Automatically hints Android 11+ TV panels to switch seamlessly (no HDMI black screen)
+     * to a matching integer multiple of the video frame rate (23.976 / 24 / 25 / 50 / 59.94Hz).
+     */
+    fun setVideoFrameRate(fps: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val normalized = if (fps in 15f..120f) fps else 0f
+        if (abs(normalized - lastAppliedFrameRate) < 0.05f) return
+        lastAppliedFrameRate = normalized
+        runCatching {
+            val surf = holder.surface ?: return
+            if (!surf.isValid) return
+            val compat = if (normalized > 0f) {
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+            } else {
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surf.setFrameRate(normalized, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            } else {
+                surf.setFrameRate(normalized, compat)
+            }
+        }
     }
 
     fun updateVideoDimensions(width: Int, height: Int, aspectMode: VideoAspectMode) {
@@ -139,6 +165,7 @@ class AdaptiveDvGlSurfaceView(
 
     override fun onDetachedFromWindow() {
         isDetached = true
+        setVideoFrameRate(0f)
         mainHandler.removeCallbacksAndMessages(null)
         val detachedPair = glRenderer.takeOwnedSurfaceForRelease()
         val oldSurface = detachedPair.first
@@ -534,7 +561,7 @@ private class DoviGlShaderRenderer(
         }
 
         val settings = sessionBridge.playerSettings
-        val videoHandles = pickActiveVideoProgram(settings.gpuSamplerMode) ?: return
+        val videoHandles = pickActiveVideoProgram(GpuSamplerMode.AUTO) ?: return
 
         val telemetry = sessionBridge.telemetry.value
         if (telemetry.glExtYuvTargetActive != videoHandles.isExtYuv) {
@@ -578,11 +605,11 @@ private class DoviGlShaderRenderer(
         val targetPeak = if (outputHdr10 == 1) {
             settings.hdrTargetPeakNits
         } else {
-            settings.sdrTargetPeakNits
+            203f
         }
 
         val useLutFlag = if (pipelineMode == 0 && !rpuMeta.hasIdentityLut) 1 else 0
-        val brightnessBoost = settings.toneExposureGain.coerceIn(0.65f, 2.20f)
+        val brightnessBoost = settings.toneExposureGain.coerceIn(0.70f, 1.60f)
 
         // Pass 1 (ONLY when RPU / scene peak / user settings actually changed!):
         // Bakes the entire DoVi P5 / HDR10 color & exposure pipeline into an L2-resident 32x32x32 10-bit LUT (128 KB).
@@ -593,7 +620,7 @@ private class DoviGlShaderRenderer(
             sourcePeakNits = smoothedPeakNits,
             targetPeakNits = targetPeak,
             brightnessBoost = brightnessBoost,
-            tonemapCurveOrdinal = settings.tonemapCurve.ordinal,
+            tonemapCurveOrdinal = 0, // Automated ITU-R BT.2390 EETF reference curve
             outputHdr10 = outputHdr10,
             saturation = settings.saturation,
             contrast = settings.contrast
@@ -618,7 +645,7 @@ private class DoviGlShaderRenderer(
         computeAspectScaleInto(aspectScaleOut)
         GLES30.glUniform2f(videoHandles.uScaleLoc, aspectScaleOut[0], aspectScaleOut[1])
         GLES30.glUniform1i(videoHandles.uPipelineModeLoc, pipelineMode)
-        GLES30.glUniform1i(videoHandles.uSwapChromaLoc, if (settings.swapUvChroma) 1 else 0)
+        GLES30.glUniform1i(videoHandles.uSwapChromaLoc, 0)
 
         if (videoQuadVboId != 0) {
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, videoQuadVboId)

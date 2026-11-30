@@ -129,13 +129,13 @@ flowchart LR
 
 ### 方式一：直接下载正式版 APK（推荐）
 
-前往 [**GitHub Releases**](https://github.com/lhp462/OneTV/releases/latest) 下载最新 `OneTV-v2.3.1-release.apk`（约 12.1 MB）：
+前往 [**GitHub Releases**](https://github.com/lhp462/OneTV/releases/latest) 下载最新 `OneTV-v2.4.0-release.apk`（约 12.1 MB）：
 
 - **U 盘安装**：将 APK 拷贝至 U 盘，插入电视或盒子用文件管理器直接安装。
 - **ADB 局域网安装**：
   ```bash
   adb connect <电视盒子局域网IP>:5555
-  adb install -r OneTV-v2.3.1-release.apk
+  adb install -r OneTV-v2.4.0-release.apk
   ```
 - 安装完成后打开 OneTV，点击首页 **「手机扫码添加」** 即可用手机浏览器快速录入 Emby / Jellyfin / WebDAV / SMB 媒体源；后续新版本可直接在 **「设置 → 应用更新」** 一键覆盖升级。
 

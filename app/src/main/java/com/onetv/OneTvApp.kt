@@ -14,24 +14,113 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.net.InetAddress
+import java.net.Socket
+import java.security.KeyStore
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.system.exitProcess
 
 class OneTvApp : Application(), ImageLoaderFactory {
 
     companion object {
         /**
+         * Checks whether a host belongs to a private home LAN (RFC1918 / loopback / link-local / .local / .lan).
+         * Allows home NAS servers (Emby/Jellyfin/WebDAV) with self-signed HTTPS certs to connect seamlessly
+         * while keeping strict public CA verification for GitHub Releases, TMDB, and public servers.
+         */
+        fun isPrivateLanHost(host: String): Boolean {
+            val h = host.trim().lowercase().removeSurrounding("[", "]")
+            if (h.isEmpty()) return false
+            if (h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) {
+                return true
+            }
+            if (h.startsWith("192.168.") || h.startsWith("10.") || h.startsWith("127.") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")) {
+                return true
+            }
+            if (h.startsWith("172.")) {
+                val secondOctet = h.removePrefix("172.").substringBefore('.').toIntOrNull()
+                if (secondOctet != null && secondOctet in 16..31) return true
+            }
+            return runCatching {
+                val addr = InetAddress.getByName(h)
+                addr.isSiteLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress
+            }.getOrDefault(false)
+        }
+
+        fun applyLanFriendlyTls(builder: OkHttpClient.Builder): OkHttpClient.Builder {
+            runCatching {
+                val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(null as KeyStore?)
+                }
+                val defaultTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull() ?: return builder
+                val lanAwareTm = object : X509ExtendedTrustManager() {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) =
+                        defaultTm.checkClientTrusted(chain, authType)
+
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) =
+                        defaultTm.checkClientTrusted(chain, authType)
+
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) =
+                        defaultTm.checkClientTrusted(chain, authType)
+
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        defaultTm.checkServerTrusted(chain, authType)
+                    }
+
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+                        try {
+                            defaultTm.checkServerTrusted(chain, authType)
+                        } catch (ce: CertificateException) {
+                            val host = socket?.inetAddress?.hostAddress ?: socket?.inetAddress?.hostName ?: ""
+                            if (!isPrivateLanHost(host)) throw ce
+                        }
+                    }
+
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+                        try {
+                            defaultTm.checkServerTrusted(chain, authType)
+                        } catch (ce: CertificateException) {
+                            val host = engine?.peerHost.orEmpty()
+                            if (!isPrivateLanHost(host)) throw ce
+                        }
+                    }
+
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTm.acceptedIssuers
+                }
+                val sslCtx = SSLContext.getInstance("TLS").apply {
+                    init(null, arrayOf(lanAwareTm), null)
+                }
+                val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                builder.sslSocketFactory(sslCtx.socketFactory, lanAwareTm)
+                builder.hostnameVerifier(HostnameVerifier { hostname, session ->
+                    defaultVerifier.verify(hostname, session) || isPrivateLanHost(hostname)
+                })
+            }
+            return builder
+        }
+
+        /**
          * Unified OkHttp connection pool shared across Emby API, WebDAV/TMDB, and Coil posters
          * so TLS handshakes and HTTP/2 multiplexed sockets are reused cleanly everywhere.
          */
         val sharedOkHttpClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .build()
+            applyLanFriendlyTls(
+                OkHttpClient.Builder()
+                    .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+            ).build()
         }
     }
 

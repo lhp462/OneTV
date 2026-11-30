@@ -165,4 +165,61 @@ class DeviceCapabilitiesDetectorTest {
             )
         )
     }
+
+    @Test
+    fun multiStageFallbackDegradesGracefullyWithoutCrashing() {
+        val dvTvCaps = HardwareCapabilities(
+            supportsOpenGlEs3 = true,
+            displaySupportsDolbyVision = true,
+            displaySupportsHdr10 = true,
+            codecSupportsHwDvP5 = true,
+            codecSupportsHwDvP7 = true,
+            codecSupportsHwDvP8 = true
+        )
+        // Native P7 -> P7 to P8.1
+        assertEquals(
+            DvColorMode.FORCE_P7_TO_P81,
+            DeviceCapabilitiesDetector.selectFallbackDvMode(
+                DvPipelineStrategy.NATIVE_DV_PASSTHROUGH,
+                7,
+                dvTvCaps
+            )?.first
+        )
+        // P7 to P8.1 -> HDR10 Base Layer
+        assertEquals(
+            DvColorMode.FORCE_BASE_HEVC,
+            DeviceCapabilitiesDetector.selectFallbackDvMode(
+                DvPipelineStrategy.DV_P7_TO_P81_CONVERSION,
+                7,
+                dvTvCaps
+            )?.first
+        )
+        // Native P5 -> GPU 3D-LUT SDR Reshape
+        assertEquals(
+            DvColorMode.FORCE_SDR_TONEMAP,
+            DeviceCapabilitiesDetector.selectFallbackDvMode(
+                DvPipelineStrategy.NATIVE_DV_PASSTHROUGH,
+                5,
+                dvTvCaps
+            )?.first
+        )
+        // GPU Shader -> Base HEVC passthrough
+        assertEquals(
+            DvColorMode.FORCE_BASE_HEVC,
+            DeviceCapabilitiesDetector.selectFallbackDvMode(
+                DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR,
+                5,
+                dvTvCaps
+            )?.first
+        )
+        // Standard passthrough -> null (triggers next stage: software video decode fallback)
+        assertEquals(
+            null,
+            DeviceCapabilitiesDetector.selectFallbackDvMode(
+                DvPipelineStrategy.STANDARD_PASSTHROUGH,
+                null,
+                dvTvCaps
+            )
+        )
+    }
 }

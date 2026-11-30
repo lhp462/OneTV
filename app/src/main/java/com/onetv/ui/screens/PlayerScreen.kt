@@ -19,6 +19,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -71,6 +72,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
@@ -79,6 +82,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -88,14 +92,15 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.text.Cue
 import com.onetv.core.player.AdaptivePlayerController
 import com.onetv.core.player.PlaybackUiState
 import com.onetv.core.player.dv.AdaptiveDvGlSurfaceView
 import com.onetv.core.player.dv.DvPipelineStrategy
+import com.onetv.model.AudioPassthroughMode
 import com.onetv.model.DvColorMode
-import com.onetv.model.GpuSamplerMode
+import com.onetv.model.DynamicRangeType
 import com.onetv.model.MediaItemModel
-import com.onetv.model.TonemapCurve
 import com.onetv.model.VideoAspectMode
 import com.onetv.ui.MainViewModel
 import com.onetv.ui.ScreenRoute
@@ -143,7 +148,14 @@ fun AdaptiveVideoPlayerScreen(
     val activeStrategy by remember(controller) {
         controller.sessionBridge.telemetry.map { it.activeStrategy }.distinctUntilChanged()
     }.collectAsState(initial = controller.sessionBridge.telemetry.value.activeStrategy)
+    val streamDetectedRange by remember(controller) {
+        controller.sessionBridge.telemetry.map { it.streamDetectedRange }.distinctUntilChanged()
+    }.collectAsState(initial = controller.sessionBridge.telemetry.value.streamDetectedRange)
     val settings by viewModel.settingsStore.settings.collectAsState()
+    val isNativeHdrOutput = !activeStrategy.requiresGlRenderer && streamDetectedRange != DynamicRangeType.SDR
+    val overscanPct = settings.overscanMarginPercent.coerceIn(0, 8)
+    val overscanHorizDp = (overscanPct * 4.8f).dp
+    val overscanVertDp = (overscanPct * 2.7f).dp
 
     var osdVisible by remember { mutableStateOf(false) }
     var activeDrawer by remember { mutableStateOf<OsdDrawerTab?>(null) }
@@ -553,6 +565,12 @@ fun AdaptiveVideoPlayerScreen(
                 )
             }
 
+            LaunchedEffect(uiState.frameRate, glSurfaceRef) {
+                if (uiState.frameRate > 0f) {
+                    glSurfaceRef?.setVideoFrameRate(uiState.frameRate)
+                }
+            }
+
             LaunchedEffect(settings, glSurfaceRef) {
                 glSurfaceRef?.requestRender()
             }
@@ -618,7 +636,7 @@ fun AdaptiveVideoPlayerScreen(
             )
         }
 
-        // 2. Isolated Cinema-Grade Subtitle Overlay (hidden in paused clean-frame view for 0% screen obstruction)
+        // 2. Isolated Cinema-Grade Subtitle Overlay (automatic HDR dimming + accurate PGS positioning; hidden in paused clean view)
         if (!uiState.subtitlesDisabled && !pauseCleanScreenMode) {
             PlayerSubtitleOverlay(
                 controller = controller,
@@ -626,7 +644,10 @@ fun AdaptiveVideoPlayerScreen(
                 bottomMarginPercent = settings.subtitleBottomMarginPercent,
                 bgOpacity = settings.subtitleBgOpacity,
                 colorHex = settings.subtitleColorHex,
-                modifier = Modifier.align(Alignment.BottomCenter)
+                isNativeHdrOutput = isNativeHdrOutput,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = overscanHorizDp, vertical = overscanVertDp)
             )
         }
 
@@ -894,7 +915,10 @@ fun AdaptiveVideoPlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
-                        .padding(horizontal = 48.dp, vertical = 28.dp),
+                        .padding(
+                            horizontal = 48.dp + overscanHorizDp,
+                            vertical = 28.dp + overscanVertDp
+                        ),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.Top
                 ) {
@@ -948,7 +972,10 @@ fun AdaptiveVideoPlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(horizontal = 48.dp, vertical = 28.dp),
+                        .padding(
+                            horizontal = 48.dp + overscanHorizDp,
+                            vertical = 28.dp + overscanVertDp
+                        ),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     AnimatedContent(
@@ -1347,64 +1374,52 @@ private fun DoviColorDrawerContent(
     firstFocusRequester: FocusRequester? = null
 ) {
     val settings by viewModel.settingsStore.settings.collectAsState()
+    val telemetry by viewModel.playerController.sessionBridge.telemetry.collectAsState()
+    val isGpuPipeline = telemetry.activeStrategy.requiresGlRenderer
+    val coreModes = listOf(
+        DvColorMode.AUTO_ADAPTIVE to "自动适配（推荐）",
+        DvColorMode.FORCE_SDR_TONEMAP to "SDR 柔和映射",
+        DvColorMode.FORCE_BASE_HEVC to "仅解基础层"
+    )
     val exposurePresets = listOf(
-        0.85f to "柔和暗房",
-        1.00f to "自然均衡",
-        1.12f to "客厅适中",
-        1.25f to "通透提亮",
-        1.40f to "强光增亮"
+        0.88f to "柔和暗房",
+        1.00f to "标准自然",
+        1.15f to "客厅提亮"
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-            text = "杜比视界与画面曝光调节",
-            color = Color.White,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "杜比与画质模式",
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "当前管线：${telemetry.activeStrategy.title}",
+                color = OneTvColors.AccentGold,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "画面曝光 ${(settings.toneExposureGain * 100).roundToInt()}%",
-                color = OneTvColors.TextMuted,
-                fontSize = 12.sp
-            )
-            val selectedPresetIdx = exposurePresets
-                .indexOfFirst { abs(settings.toneExposureGain - it.first) < 0.03f }
-                .let { if (it >= 0) it else 1 }
-            exposurePresets.forEachIndexed { idx, (value, label) ->
-                val isSelected = abs(settings.toneExposureGain - value) < 0.03f
+            Text("色彩策略", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            coreModes.forEachIndexed { idx, (mode, label) ->
+                val selected = settings.dvColorMode == mode ||
+                    (mode == DvColorMode.AUTO_ADAPTIVE && settings.dvColorMode !in listOf(DvColorMode.FORCE_SDR_TONEMAP, DvColorMode.FORCE_BASE_HEVC))
                 TvActionButton(
                     text = label,
-                    focusRequester = if (idx == selectedPresetIdx) firstFocusRequester else null,
+                    focusRequester = if (idx == 0) firstFocusRequester else null,
                     compact = true,
-                    isSelected = isSelected,
-                    onClick = {
-                        viewModel.updatePlayerSettings { it.copy(toneExposureGain = value) }
-                    }
-                )
-            }
-            TvActionButton("-5%", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(toneExposureGain = (it.toneExposureGain - 0.05f).coerceIn(0.70f, 1.80f))
-                }
-            })
-            TvActionButton("+5%", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(toneExposureGain = (it.toneExposureGain + 0.05f).coerceIn(0.70f, 1.80f))
-                }
-            })
-        }
-
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(DvColorMode.entries) { mode ->
-                TvActionButton(
-                    text = mode.label,
-                    compact = true,
-                    isSelected = settings.dvColorMode == mode,
+                    isSelected = selected,
                     onClick = {
                         viewModel.updatePlayerSettings(restartIfNeeded = true) {
                             it.copy(dvColorMode = mode)
@@ -1414,58 +1429,42 @@ private fun DoviColorDrawerContent(
             }
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text("映射曲线", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            TonemapCurve.entries.forEach { curve ->
-                TvActionButton(
-                    text = curve.label,
-                    compact = true,
-                    isSelected = settings.tonemapCurve == curve,
-                    onClick = {
-                        viewModel.updatePlayerSettings { it.copy(tonemapCurve = curve) }
-                    }
+        if (isGpuPipeline) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "画面曝光 ${(settings.toneExposureGain * 100).roundToInt()}%",
+                    color = OneTvColors.TextMuted,
+                    fontSize = 12.sp
                 )
-            }
-
-            Spacer(Modifier.width(8.dp))
-            Text("高光上限 ${settings.sdrTargetPeakNits.toInt()} nits", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            TvActionButton("-25", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(sdrTargetPeakNits = (it.sdrTargetPeakNits - 25f).coerceAtLeast(130f))
+                exposurePresets.forEach { (value, label) ->
+                    TvActionButton(
+                        text = label,
+                        compact = true,
+                        isSelected = abs(settings.toneExposureGain - value) < 0.04f,
+                        onClick = {
+                            viewModel.updatePlayerSettings { it.copy(toneExposureGain = value) }
+                        }
+                    )
                 }
-            })
-            TvActionButton("+25", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(sdrTargetPeakNits = (it.sdrTargetPeakNits + 25f).coerceAtMost(400f))
-                }
-            })
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text("采样模式", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            GpuSamplerMode.entries.forEach { mode ->
-                TvActionButton(
-                    text = mode.label,
-                    compact = true,
-                    isSelected = settings.gpuSamplerMode == mode,
-                    onClick = {
-                        viewModel.updatePlayerSettings { it.copy(gpuSamplerMode = mode) }
+                TvActionButton("-5%", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(toneExposureGain = (it.toneExposureGain - 0.05f).coerceIn(0.75f, 1.45f))
                     }
-                )
+                })
+                TvActionButton("+5%", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(toneExposureGain = (it.toneExposureGain + 0.05f).coerceIn(0.75f, 1.45f))
+                    }
+                })
             }
-            TvActionButton(
-                text = if (settings.swapUvChroma) "UV互换: 开" else "UV互换: 关",
-                compact = true,
-                isSelected = settings.swapUvChroma,
-                onClick = {
-                    viewModel.updatePlayerSettings { it.copy(swapUvChroma = !it.swapUvChroma) }
-                }
+        } else {
+            Text(
+                text = "当前为电视原生硬件直通输出，色域与高光由电视原厂引擎自动校准；GPU 采样与 BT.2390 曲线已全自动接管。",
+                color = OneTvColors.TextMuted,
+                fontSize = 12.sp
             )
         }
     }
@@ -1479,9 +1478,14 @@ private fun AudioDrawerContent(
     val controller = viewModel.playerController
     val uiState by controller.uiState.collectAsState()
     val settings by viewModel.settingsStore.settings.collectAsState()
+    val coreAudioModes = listOf(
+        AudioPassthroughMode.PCM_DECODE,
+        AudioPassthroughMode.AUTO_HDMI,
+        AudioPassthroughMode.PCM_MULTICHANNEL
+    )
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("音轨选择与音量增益", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text("音轨、输出与音画同步", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         if (uiState.audioTracks.isEmpty()) {
             Text("当前片源仅包含默认音轨", color = OneTvColors.TextMuted, fontSize = 13.sp)
         } else {
@@ -1500,36 +1504,53 @@ private fun AudioDrawerContent(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text("输出模式", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(com.onetv.model.AudioPassthroughMode.entries) { idx, mode ->
-                    TvActionButton(
-                        text = mode.label,
-                        focusRequester = if (uiState.audioTracks.isEmpty() && idx == 0) firstFocusRequester else null,
-                        compact = true,
-                        isSelected = settings.audioOutputMode == mode,
-                        onClick = {
-                            viewModel.updatePlayerSettings(restartIfNeeded = true) {
-                                it.copy(audioOutputMode = mode)
-                            }
+            coreAudioModes.forEachIndexed { idx, mode ->
+                val selected = settings.audioOutputMode == mode ||
+                    (mode == AudioPassthroughMode.AUTO_HDMI && settings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH)
+                TvActionButton(
+                    text = mode.label,
+                    focusRequester = if (uiState.audioTracks.isEmpty() && idx == 0) firstFocusRequester else null,
+                    compact = true,
+                    isSelected = selected,
+                    onClick = {
+                        viewModel.updatePlayerSettings(restartIfNeeded = true) {
+                            it.copy(audioOutputMode = mode)
                         }
-                    )
-                }
+                    }
+                )
             }
         }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("人声响度增强", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            listOf(100, 130, 160, 200, 250).forEach { pct ->
+            val delaySign = if (settings.audioDelayMs > 0) "+" else ""
+            Text("音画同步 ${delaySign}${settings.audioDelayMs}ms", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            TvActionButton("提前50ms", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(audioDelayMs = (it.audioDelayMs - 50).coerceIn(-500, 500))
+                }
+            })
+            TvActionButton("重置", compact = true, isSelected = settings.audioDelayMs == 0, onClick = {
+                viewModel.updatePlayerSettings { it.copy(audioDelayMs = 0) }
+            })
+            TvActionButton("延后50ms", compact = true, onClick = {
+                viewModel.updatePlayerSettings {
+                    it.copy(audioDelayMs = (it.audioDelayMs + 50).coerceIn(-500, 500))
+                }
+            })
+
+            Spacer(Modifier.width(8.dp))
+            Text("人声增强", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            listOf(100 to "关闭", 140 to "适中", 200 to "强效").forEach { (pct, label) ->
                 TvActionButton(
-                    text = "${pct}%",
+                    text = label,
                     compact = true,
-                    isSelected = settings.audioBoostPercent == pct,
+                    isSelected = abs(settings.audioBoostPercent - pct) <= 20,
                     onClick = {
                         viewModel.updatePlayerSettings { it.copy(audioBoostPercent = pct) }
                     }
@@ -1549,7 +1570,7 @@ private fun SubtitleDrawerContent(
     val settings by viewModel.settingsStore.settings.collectAsState()
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("字幕选择与样式调节", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text("字幕选择与同步调节", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
                 TvActionButton(
@@ -1573,7 +1594,7 @@ private fun SubtitleDrawerContent(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text("字号 ${settings.subtitleSizeSp.toInt()}", color = OneTvColors.TextMuted, fontSize = 12.sp)
             TvActionButton("A-", compact = true, onClick = {
@@ -1587,8 +1608,8 @@ private fun SubtitleDrawerContent(
                 }
             })
 
-            Spacer(Modifier.width(6.dp))
-            Text("位置 ${settings.subtitleBottomMarginPercent}%", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            Spacer(Modifier.width(4.dp))
+            Text("高度", color = OneTvColors.TextMuted, fontSize = 12.sp)
             TvActionButton("下移", compact = true, onClick = {
                 viewModel.updatePlayerSettings {
                     it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent - 2).coerceAtLeast(2))
@@ -1600,22 +1621,8 @@ private fun SubtitleDrawerContent(
                 }
             })
 
-            Spacer(Modifier.width(6.dp))
-            Text("底框", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            listOf(0f to "无底", 0.40f to "半透", 0.72f to "深色").forEach { (alpha, label) ->
-                TvActionButton(
-                    text = label,
-                    compact = true,
-                    isSelected = abs(settings.subtitleBgOpacity - alpha) < 0.12f,
-                    onClick = {
-                        viewModel.updatePlayerSettings { it.copy(subtitleBgOpacity = alpha) }
-                    }
-                )
-            }
-
-            Spacer(Modifier.width(6.dp))
-            Text("颜色", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            listOf(0xFFFFFFFFL to "纯白", 0xFFFFE082L to "暖黄").forEach { (hex, label) ->
+            Spacer(Modifier.width(4.dp))
+            listOf(0xFFFFFFFFL to "柔和白", 0xFFFFE082L to "暖黄").forEach { (hex, label) ->
                 TvActionButton(
                     text = label,
                     compact = true,
@@ -1625,6 +1632,15 @@ private fun SubtitleDrawerContent(
                     }
                 )
             }
+
+            Spacer(Modifier.width(4.dp))
+            val subSecStr = String.format("%+.1fs", uiState.subtitleOffsetMs / 1000.0)
+            Text("偏移 $subSecStr", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            TvActionButton("-0.5s", compact = true, onClick = { controller.adjustSubtitleOffset(-500L) })
+            TvActionButton("归零", compact = true, isSelected = uiState.subtitleOffsetMs == 0L, onClick = {
+                controller.resetSubtitleOffset()
+            })
+            TvActionButton("+0.5s", compact = true, onClick = { controller.adjustSubtitleOffset(500L) })
         }
     }
 }
@@ -1798,15 +1814,34 @@ private fun PlayerSubtitleOverlay(
     bottomMarginPercent: Int,
     bgOpacity: Float,
     colorHex: Long,
+    isNativeHdrOutput: Boolean,
     modifier: Modifier = Modifier
 ) {
     val activeCues by controller.activeCues.collectAsState()
     if (activeCues.isEmpty()) return
 
     val bottomFraction = (bottomMarginPercent / 100f).coerceIn(0.02f, 0.30f)
-    val subTextStyle = remember(subtitleSizeSp, colorHex) {
+    // Automatic eye-comfort HDR/DoVi subtitle dimming: prevents pure-white text & Blu-ray PGS bitmaps
+    // from blasting at peak HDR luminance on OLED & high-nit Mini-LED TVs in dark rooms.
+    val effectiveTextColor = remember(colorHex, isNativeHdrOutput) {
+        val base = Color(colorHex)
+        if (isNativeHdrOutput) {
+            Color(
+                red = base.red * 0.74f,
+                green = base.green * 0.74f,
+                blue = base.blue * 0.74f,
+                alpha = base.alpha
+            )
+        } else base
+    }
+    val hdrBitmapFilter = remember(isNativeHdrOutput) {
+        if (isNativeHdrOutput) {
+            ColorFilter.colorMatrix(ColorMatrix().apply { setToScale(0.70f, 0.70f, 0.70f, 1.0f) })
+        } else null
+    }
+    val subTextStyle = remember(subtitleSizeSp, effectiveTextColor) {
         TextStyle(
-            color = Color(colorHex),
+            color = effectiveTextColor,
             fontSize = subtitleSizeSp.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
@@ -1817,35 +1852,93 @@ private fun PlayerSubtitleOverlay(
             )
         )
     }
-    Column(
-        modifier = modifier
-            .fillMaxWidth(0.86f)
-            .padding(bottom = (bottomFraction * 520f).dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        activeCues.forEach { cue ->
-            val bmp = cue.bitmap
-            val txt = cue.text?.toString()?.trim()
-            if (bmp != null) {
+
+    val bitmapCues = activeCues.filter { it.bitmap != null }
+    val textCues = activeCues.filter { it.bitmap == null && !it.text?.toString()?.trim().isNullOrEmpty() }
+
+    BoxWithConstraints(modifier = modifier) {
+        val containerW = maxWidth
+        val containerH = maxHeight
+
+        // 1. Accurate authored positioning for PGS / VobSub graphic subtitles (top notes stay top, dialogue stays bottom)
+        bitmapCues.forEach { cue ->
+            val bmp = cue.bitmap ?: return@forEach
+            val hasCoords = cue.position != Cue.DIMEN_UNSET &&
+                cue.line != Cue.DIMEN_UNSET &&
+                cue.size != Cue.DIMEN_UNSET &&
+                cue.size > 0f
+            if (hasCoords) {
+                val widthDp = containerW * cue.size.coerceIn(0.05f, 1.0f)
+                val heightDp = if (cue.bitmapHeight != Cue.DIMEN_UNSET && cue.bitmapHeight > 0f) {
+                    containerH * cue.bitmapHeight.coerceIn(0.02f, 1.0f)
+                } else {
+                    widthDp * (bmp.height.toFloat() / bmp.width.coerceAtLeast(1).toFloat())
+                }
+                val rawX = containerW * cue.position.coerceIn(0f, 1f)
+                val anchoredX = when (cue.positionAnchor) {
+                    Cue.ANCHOR_TYPE_MIDDLE -> rawX - widthDp / 2f
+                    Cue.ANCHOR_TYPE_END -> rawX - widthDp
+                    else -> rawX
+                }
+                val rawY = containerH * cue.line.coerceIn(0f, 1f)
+                val anchoredY = when (cue.lineAnchor) {
+                    Cue.ANCHOR_TYPE_MIDDLE -> rawY - heightDp / 2f
+                    Cue.ANCHOR_TYPE_END -> rawY - heightDp
+                    else -> rawY
+                }
+                val clampedX = anchoredX.coerceIn(0.dp, (containerW - widthDp).coerceAtLeast(0.dp))
+                val clampedY = anchoredY.coerceIn(0.dp, (containerH - heightDp).coerceAtLeast(0.dp))
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = null,
-                    modifier = Modifier.fillMaxWidth(0.65f)
+                    colorFilter = hdrBitmapFilter,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .offset(x = clampedX, y = clampedY)
+                        .width(widthDp)
+                        .height(heightDp)
                 )
-            } else if (!txt.isNullOrEmpty()) {
-                val bgAlpha = bgOpacity.coerceIn(0f, 0.85f)
-                Box(
-                    modifier = if (bgAlpha > 0.02f) {
-                        Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black.copy(alpha = bgAlpha))
-                            .padding(horizontal = 16.dp, vertical = 5.dp)
-                    } else {
-                        Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+            } else {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    colorFilter = hdrBitmapFilter,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = (bottomFraction * 520f).dp)
+                        .fillMaxWidth(0.65f)
+                )
+            }
+        }
+
+        // 2. Crisp bottom-centered text subtitles (SRT / ASS / VTT / TTML)
+        if (textCues.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(0.86f)
+                    .padding(bottom = (bottomFraction * 520f).dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                textCues.forEach { cue ->
+                    val txt = cue.text?.toString()?.trim().orEmpty()
+                    if (txt.isNotEmpty()) {
+                        val bgAlpha = bgOpacity.coerceIn(0f, 0.85f)
+                        Box(
+                            modifier = if (bgAlpha > 0.02f) {
+                                Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = bgAlpha))
+                                    .padding(horizontal = 16.dp, vertical = 5.dp)
+                            } else {
+                                Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                            }
+                        ) {
+                            Text(text = txt, style = subTextStyle)
+                        }
                     }
-                ) {
-                    Text(text = txt, style = subTextStyle)
                 }
             }
         }

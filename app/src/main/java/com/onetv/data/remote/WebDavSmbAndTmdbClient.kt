@@ -14,6 +14,7 @@ import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
+import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.share.DiskShare
 import io.ktor.http.ContentType
@@ -186,8 +187,18 @@ class WebDavAndSmbClient {
     private val originRegex = Regex("""^(https?://[^/]+)""")
 
     private val smbConfigs = ConcurrentHashMap<String, MediaServerConfig>()
-    // Lazy-init SMBClient so zero BouncyCastle / SMB classes touch classloader during app startup!
-    private val sharedSmbClient: SMBClient by lazy { SMBClient() }
+    // Lazy-init SMBClient with 1MB streaming buffer, DFS & multi-protocol negotiation for high-bitrate 4K NAS playback
+    private val sharedSmbClient: SMBClient by lazy {
+        val cfg = SmbConfig.builder()
+            .withDfsEnabled(true)
+            .withMultiProtocolNegotiate(true)
+            .withBufferSize(1024 * 1024)
+            .withReadBufferSize(1024 * 1024)
+            .withTimeout(15, TimeUnit.SECONDS)
+            .withSoTimeout(30, TimeUnit.SECONDS)
+            .build()
+        SMBClient(cfg)
+    }
     private val cachedSmbShares = ConcurrentHashMap<String, DiskShare>()
     private var smbProxyEngine: ApplicationEngine? = null
     private var smbProxyPort: Int = 18689

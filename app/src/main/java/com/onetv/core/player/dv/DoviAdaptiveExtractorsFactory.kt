@@ -186,10 +186,12 @@ private class DoviInterceptorTrackOutput(
                 val hevcOnlyInit = format.initializationData.filterNot {
                     DoviBitstreamParser.isDoviConfigInitBlock(it)
                 }
+                val isHlgBase = doviRecord?.blSignalCompatibilityId == 4 ||
+                    format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG
                 val hdrColor = format.colorInfo ?: ColorInfo.Builder()
                     .setColorSpace(C.COLOR_SPACE_BT2020)
                     .setColorRange(C.COLOR_RANGE_LIMITED)
-                    .setColorTransfer(C.COLOR_TRANSFER_ST2084)
+                    .setColorTransfer(if (isHlgBase) C.COLOR_TRANSFER_HLG else C.COLOR_TRANSFER_ST2084)
                     .build()
                 format.buildUpon()
                     .setSampleMimeType(MimeTypes.VIDEO_H265)

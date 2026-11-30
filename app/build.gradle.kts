@@ -15,8 +15,8 @@ android {
         applicationId = "com.onetv.player"
         minSdk = 26
         targetSdk = 36
-        versionCode = 231
-        versionName = "2.3.1"
+        versionCode = 240
+        versionName = "2.4.0"
     }
 
     buildFeatures {

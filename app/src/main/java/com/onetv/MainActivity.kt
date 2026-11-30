@@ -93,11 +93,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         applyImmersiveStickyFullscreen()
 
         setContent {
+            val route by viewModel.currentRoute.collectAsState()
+            val playerUiState by viewModel.playerController.uiState.collectAsState()
+            val keepScreenOn = route is ScreenRoute.Player && playerUiState.isPlaying
+
+            // OLED burn-in protection: hold FLAG_KEEP_SCREEN_ON only during active video playback,
+            // allowing TV screensaver / auto-dim when idle on menus or left paused!
+            LaunchedEffect(keepScreenOn) {
+                if (keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
             LaunchedEffect(Unit) {
                 handleExternalVideoIntent(intent)
             }
@@ -169,6 +182,10 @@ private fun OneTvRootApp(
     val showQrModal by viewModel.showQrModal.collectAsState()
     val toast by viewModel.toastMessage.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    val settings by viewModel.settingsStore.settings.collectAsState()
+    val overscanPct = settings.overscanMarginPercent.coerceIn(0, 8)
+    val overscanHorizDp = (overscanPct * 4.8f).dp
+    val overscanVertDp = (overscanPct * 2.7f).dp
 
     var rootExitConfirmVisible by remember { mutableStateOf(false) }
     var lastRootExitBackMs by remember { mutableLongStateOf(0L) }
@@ -206,6 +223,11 @@ private fun OneTvRootApp(
         modifier = Modifier
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
+            .let { mod ->
+                if (route !is ScreenRoute.Player && overscanPct > 0) {
+                    mod.padding(horizontal = overscanHorizDp, vertical = overscanVertDp)
+                } else mod
+            }
     ) {
         when (val r = route) {
             is ScreenRoute.Player -> {

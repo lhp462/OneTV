@@ -287,9 +287,9 @@ enum class TonemapCurve(val label: String, val shaderId: Int) {
 
 @Serializable
 enum class AudioPassthroughMode(val label: String) {
-    PCM_DECODE("PCM 2.0 立体声 (全电视通用)"),
-    PCM_MULTICHANNEL("PCM 多声道原样 (5.1/7.1功放)"),
-    AUTO_HDMI("自动源码直通 (回音壁/功放)"),
+    PCM_DECODE("电视扬声器 (PCM 2.0)"),
+    PCM_MULTICHANNEL("多声道 PCM (5.1/7.1)"),
+    AUTO_HDMI("回音壁 / 功放源码直通"),
     FORCE_PASSTHROUGH("强制源码直通")
 }
 
@@ -335,6 +335,8 @@ data class PlayerSettings(
     val preferHardwareDecode: Boolean = true,
     val audioOutputMode: AudioPassthroughMode = AudioPassthroughMode.PCM_DECODE,
     val audioBoostPercent: Int = 100,
+    val audioDelayMs: Int = 0,
+    val overscanMarginPercent: Int = 0,
     val subtitleSizeSp: Float = 26f,
     val subtitleBottomMarginPercent: Int = 8,
     val subtitleBgOpacity: Float = 0.45f,
