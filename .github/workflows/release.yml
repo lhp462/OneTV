@@ -72,12 +72,19 @@ jobs:
           fi
           APK_NAME="OneTV-${TAG}-release.apk"
           cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          echo "Using apksigner: ${APKSIGNER}"
           test -x "$APKSIGNER"
-          CERTS="$("$APKSIGNER" verify --print-certs "${APK_NAME}")"
-          EXPECTED="$(tr -d '[:space:]' < release-cert.sha256)"
-          ACTUAL="$(printf '%s\n' "$CERTS" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')"
-          test "$ACTUAL" = "$EXPECTED" || { echo "::error::Unexpected update signer"; exit 1; }
+          CERTS="$("$APKSIGNER" verify -v --print-certs "${APK_NAME}" 2>&1)"
+          printf '%s\n' "$CERTS"
+          EXPECTED="$(tr -d '[:space:]' < release-cert.sha256 | tr '[:upper:]' '[:lower:]')"
+          ACTUAL="$(printf '%s\n' "$CERTS" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { sub(/^Signer #[0-9]+ certificate SHA-256 digest:[ \t]*/, ""); gsub(/[ \t\r\n]/, ""); print tolower($0) }')"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            ACTUAL_LOG="$(printf '%s' "$ACTUAL" | tr '\r\n' ',')"
+            CERTS_ONE_LINE="$(printf '%s' "$CERTS" | tr '\r\n' '  ' | cut -c1-300)"
+            echo "::error::Unexpected update signer (apksigner=${APKSIGNER}, expected=${EXPECTED}, actual=${ACTUAL_LOG}, certs=${CERTS_ONE_LINE})"
+            exit 1
+          fi
           NOTES_FILE="$RUNNER_TEMP/release_notes.md"
           awk -v ver="${TAG}" '
             $0 ~ "^## " ver "([[:space:]]|$)" { found=1; print; next }
