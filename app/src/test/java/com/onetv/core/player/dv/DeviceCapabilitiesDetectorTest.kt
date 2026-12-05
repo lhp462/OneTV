@@ -203,12 +203,21 @@ class DeviceCapabilitiesDetectorTest {
                 dvTvCaps
             )?.first
         )
-        // GPU Shader -> Base HEVC passthrough
+        // P5 GPU Shader -> null (triggers SW HEVC decode while keeping GPU 3D-LUT reshape, avoiding raw green IPTPQc2!)
         assertEquals(
-            DvColorMode.FORCE_BASE_HEVC,
+            null,
             DeviceCapabilitiesDetector.selectFallbackDvMode(
                 DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR,
                 5,
+                dvTvCaps
+            )
+        )
+        // HDR10 GPU Shader -> Base HEVC passthrough
+        assertEquals(
+            DvColorMode.FORCE_BASE_HEVC,
+            DeviceCapabilitiesDetector.selectFallbackDvMode(
+                DvPipelineStrategy.HDR10_TO_SDR_SHADER,
+                8,
                 dvTvCaps
             )?.first
         )
@@ -219,6 +228,46 @@ class DeviceCapabilitiesDetectorTest {
                 DvPipelineStrategy.STANDARD_PASSTHROUGH,
                 null,
                 dvTvCaps
+            )
+        )
+    }
+
+    @Test
+    fun profile10Av1RoutesToAv1CapableOrHdr10NeverProfile5Shader() {
+        val hdr10NoAv1Dv = HardwareCapabilities(
+            displaySupportsDolbyVision = true,
+            displaySupportsHdr10 = true,
+            codecSupportsHwDvP5 = true,
+            codecSupportsHwDvAv1 = false,
+            codecSupportsHwAv1 = true
+        )
+        assertEquals(
+            DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(
+                DynamicRangeType.DOLBY_VISION,
+                10,
+                hdr10NoAv1Dv,
+                PlayerSettings()
+            )
+        )
+        val sdrNoAv1Dv = hdr10NoAv1Dv.copy(displaySupportsDolbyVision = false, displaySupportsHdr10 = false)
+        assertEquals(
+            DvPipelineStrategy.HDR10_TO_SDR_SHADER,
+            DeviceCapabilitiesDetector.selectStrategy(
+                DynamicRangeType.DOLBY_VISION,
+                10,
+                sdrNoAv1Dv,
+                PlayerSettings()
+            )
+        )
+        val fullAv1Dv = hdr10NoAv1Dv.copy(codecSupportsHwDvAv1 = true)
+        assertEquals(
+            DvPipelineStrategy.NATIVE_DV_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(
+                DynamicRangeType.DOLBY_VISION,
+                10,
+                fullAv1Dv,
+                PlayerSettings()
             )
         )
     }

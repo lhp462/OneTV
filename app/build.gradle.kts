@@ -1,3 +1,6 @@
+import java.security.KeyStore
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     kotlin("android")
@@ -17,6 +20,11 @@ android {
         targetSdk = 36
         versionCode = 241
         versionName = "2.4.1"
+
+        // Package only real Android TV ARM ABIs matching libonetv_dovi.so (strips ~2.95 MB unused x86/x86_64 FFmpeg .so)
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildFeatures {
@@ -33,6 +41,7 @@ android {
             excludes += "META-INF/BCKEY.DSA"
             excludes += "META-INF/BCKEY.SF"
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            excludes += "DebugProbesKt.bin"
         }
     }
 
@@ -44,9 +53,6 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
-        freeCompilerArgs += listOf(
-            "-opt-in=androidx.media3.common.util.UnstableApi"
-        )
     }
 
     val envKeystorePath = System.getenv("ONETV_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
@@ -68,15 +74,23 @@ android {
         }
     }
 
-    val resolvedReleaseSigning = if (hasReleaseKeystore) {
-        signingConfigs.getByName("oneTvRelease")
-    } else {
-        signingConfigs.getByName("debug")
+    val resolvedReleaseSigning = signingConfigs.findByName("oneTvRelease")
+    val verifyReleaseKey = tasks.register("verifyOneTvReleaseKey") {
+        doLast {
+            check(resolvedKeystoreFile.isFile) { "Release signing key missing; refusing unsigned/debug release" }
+            val config = signingConfigs.getByName("oneTvRelease")
+            val store = KeyStore.getInstance(resolvedKeystoreFile, config.storePassword!!.toCharArray())
+            val certificate = requireNotNull(store.getCertificate(config.keyAlias)) { "Missing release alias" }
+            val digest = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+                .joinToString("") { "%02x".format(it) }
+            check(digest == rootProject.file("release-cert.sha256").readText().trim()) { "Unexpected release signing certificate" }
+        }
     }
+    tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyReleaseKey) }
 
     buildTypes {
         getByName("debug") {
-            signingConfig = resolvedReleaseSigning
+            if (resolvedReleaseSigning != null) signingConfig = resolvedReleaseSigning
         }
         getByName("release") {
             isMinifyEnabled = true
@@ -101,7 +115,6 @@ dependencies {
     implementation(compose.foundation)
     implementation(compose.material3)
     implementation(compose.runtime)
-    implementation(compose.materialIconsExtended)
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
@@ -114,7 +127,6 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-extractor:$media3Version")
-    implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-session:$media3Version")
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 
@@ -123,8 +135,6 @@ dependencies {
     val ktorVersion = "2.3.12"
     implementation("io.ktor:ktor-server-core:$ktorVersion")
     implementation("io.ktor:ktor-server-cio:$ktorVersion")
-    implementation("io.ktor:ktor-server-content-negotiation:$ktorVersion")
-    implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
 
     implementation("org.slf4j:slf4j-nop:2.0.9")
 

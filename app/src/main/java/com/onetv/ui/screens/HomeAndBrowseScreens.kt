@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -33,19 +34,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ChevronLeft
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SpaceBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -59,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -68,6 +61,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -76,6 +70,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +88,9 @@ import com.onetv.model.SERVER_SCOPE_ALL
 import com.onetv.model.ServerType
 import com.onetv.ui.MainViewModel
 import com.onetv.ui.NavTab
+import com.onetv.ui.common.AppIcons
+import com.onetv.ui.common.CatalogFilterOption
+import com.onetv.ui.common.CatalogSortOption
 import com.onetv.ui.components.LiveWallClockText
 import com.onetv.ui.components.MediaSpecBadgesRow
 import com.onetv.ui.components.SpecBadgePill
@@ -104,6 +102,7 @@ import com.onetv.ui.components.TvPosterCard
 import com.onetv.ui.components.TvShimmerBlock
 import com.onetv.ui.theme.OneTvColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 fun Modifier.escapeUpToTopNav(
     focusManager: FocusManager,
@@ -146,7 +145,8 @@ fun OneTvTopNavBar(
     contentEntryFocusRequester: FocusRequester? = null
 ) {
     val focusManager = LocalFocusManager.current
-    Box(
+    val compactNav = LocalConfiguration.current.screenWidthDp < 960
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(
@@ -156,7 +156,7 @@ fun OneTvTopNavBar(
                     1.0f to Color.Transparent
                 )
             )
-            .padding(horizontal = 48.dp, vertical = 20.dp)
+            .padding(horizontal = if (compactNav) 24.dp else 48.dp, vertical = 20.dp)
             .onKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
                     if (!requestFocusSafely(contentEntryFocusRequester)) {
@@ -166,21 +166,24 @@ fun OneTvTopNavBar(
                 } else {
                     false
                 }
-            }
+            },
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
         // Left: Minimalist Brand Wordmark + Multi-Server Switcher Pill
         Row(
-            modifier = Modifier.align(Alignment.CenterStart),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compactNav) 8.dp else 14.dp)
         ) {
-            Text(
-                text = "OneTV",
-                color = Color.White,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.4.sp
-            )
+            if (!compactNav) {
+                Text(
+                    text = "OneTV",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp
+                )
+            }
 
             val scopeLabel = when {
                 servers.isEmpty() -> "添加媒体源"
@@ -197,7 +200,8 @@ fun OneTvTopNavBar(
                 focusedBackgroundColor = OneTvColors.FocusFill,
                 unfocusedBorderColor = Color(0x1CFFFFFF),
                 focusedBorderWidth = 0.dp,
-                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = if (compactNav) 10.dp else 13.dp, vertical = 6.dp),
+                modifier = Modifier.widthIn(max = if (compactNav) 168.dp else 240.dp)
             ) { isFocused ->
                 val fg = if (isFocused) OneTvColors.FocusInk else Color(0xFFE4E4E7)
                 Row(
@@ -219,7 +223,8 @@ fun OneTvTopNavBar(
                         color = fg,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Icon(
                         imageVector = Icons.Default.KeyboardArrowDown,
@@ -234,12 +239,11 @@ fun OneTvTopNavBar(
         // Center: Floating Smoked-Glass Segmented Capsule
         Row(
             modifier = Modifier
-                .align(Alignment.Center)
                 .clip(RoundedCornerShape(50))
                 .background(Color(0xA6141418))
                 .border(1.dp, Color(0x1CFFFFFF), RoundedCornerShape(50))
                 .padding(horizontal = 5.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compactNav) 2.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val effectiveSelectedTab = selectedTab ?: NavTab.HOME
@@ -254,7 +258,7 @@ fun OneTvTopNavBar(
                     focusedBackgroundColor = OneTvColors.FocusFill,
                     unfocusedBorderColor = Color.Transparent,
                     focusedBorderWidth = 0.dp,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 7.dp)
+                    contentPadding = PaddingValues(horizontal = if (compactNav) 12.dp else 18.dp, vertical = 7.dp)
                 ) { isFocused ->
                     val tint = when {
                         isFocused -> OneTvColors.FocusInk
@@ -286,9 +290,8 @@ fun OneTvTopNavBar(
 
         // Right: QR Quick-Setup + Refresh + Clean Wall Clock
         Row(
-            modifier = Modifier.align(Alignment.CenterEnd),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compactNav) 6.dp else 10.dp)
         ) {
             TvFocusableBox(
                 onClick = onOpenQrModal,
@@ -300,7 +303,7 @@ fun OneTvTopNavBar(
                 contentPadding = PaddingValues(8.dp)
             ) { isFocused ->
                 Icon(
-                    imageVector = Icons.Default.QrCode2,
+                    imageVector = AppIcons.QrCode2,
                     contentDescription = "手机扫码快配",
                     tint = if (isFocused) OneTvColors.FocusInk else Color(0xFFE4E4E7),
                     modifier = Modifier.size(16.dp)
@@ -324,15 +327,17 @@ fun OneTvTopNavBar(
                 )
             }
 
-            Spacer(Modifier.width(4.dp))
-            LiveWallClockText(color = Color(0xFFE4E4E7), fontSizeSp = 14)
+            if (!compactNav) {
+                Spacer(Modifier.width(4.dp))
+                LiveWallClockText(color = Color(0xFFE4E4E7), fontSizeSp = 14)
+            }
         }
     }
 }
 
 @Composable
 private fun AmbientCinemaBackdrop(targetUrl: String?) {
-    val context = LocalContext.current
+    val appCtx = LocalContext.current.applicationContext
     var settledUrl by remember { mutableStateOf(targetUrl) }
 
     // Debounce rapid D-Pad focus sweeps (260ms) so holding Left/Right never floods Coil or stalls Mali GPU!
@@ -357,7 +362,7 @@ private fun AmbientCinemaBackdrop(targetUrl: String?) {
         ) { bgUrl ->
             if (!bgUrl.isNullOrBlank()) {
                 val req = remember(bgUrl) {
-                    ImageRequest.Builder(context)
+                    ImageRequest.Builder(appCtx)
                         .data(bgUrl)
                         .size(1280, 720)
                         .allowRgb565(true)
@@ -414,6 +419,7 @@ fun HomeDashboardScreen(
     val isMultiServer = servers.size > 1
     var ambientBackdropUrl by remember { mutableStateOf<String?>(null) }
     var heroIndex by remember { mutableIntStateOf(0) }
+    var heroManualTick by remember { mutableIntStateOf(0) }
     val localPlayFocus = remember { FocusRequester() }
     val initialPlayFocus = contentEntryFocusRequester ?: localPlayFocus
     val savedItemFocus = remember { FocusRequester() }
@@ -439,15 +445,16 @@ fun HomeDashboardScreen(
             requestedInitialFocus = true
             delay(85L)
             if (savedFocusKey != null && requestFocusSafely(savedItemFocus)) {
-                // Restored exact focus onto the card the user previously opened!
+                viewModel.savedHomeFocusKey = null
             } else {
                 requestFocusSafely(initialPlayFocus)
             }
         }
     }
 
-    // Pause Hero auto-rotation whenever the user has scrolled down or focused a lower poster card!
-    LaunchedEffect(dashboard.heroItems) {
+    // Pause Hero auto-rotation whenever the user has scrolled down or focused a lower poster card,
+    // and reset the 12s timer whenever the user manually switches Hero via < / >!
+    LaunchedEffect(dashboard.heroItems, heroManualTick) {
         if (dashboard.heroItems.size > 1) {
             while (true) {
                 delay(12_000L)
@@ -489,13 +496,14 @@ fun HomeDashboardScreen(
                 if (dashboard.heroItems.isNotEmpty()) {
                     val safeIdx = heroIndex.coerceIn(0, dashboard.heroItems.lastIndex)
                     val hero = dashboard.heroItems[safeIdx]
-                    item {
+                    item(key = "hero_stage", contentType = "hero") {
                         OpenHeroCinemaStage(
                             item = hero,
                             showServerName = isMultiServer,
                             currentIndex = safeIdx,
                             totalCount = dashboard.heroItems.size,
                             playFocusRequester = initialPlayFocus,
+                            onHeroFocused = { ambientBackdropUrl = null },
                             onPlay = {
                                 viewModel.savedHomeFocusKey = null
                                 viewModel.startPlayback(hero)
@@ -507,6 +515,7 @@ fun HomeDashboardScreen(
                             onSelectHeroIndex = { idx ->
                                 val wrapped = (idx + dashboard.heroItems.size) % dashboard.heroItems.size
                                 heroIndex = wrapped
+                                heroManualTick += 1
                                 ambientBackdropUrl = null
                             }
                         )
@@ -515,7 +524,16 @@ fun HomeDashboardScreen(
 
                 // 2. Continue Watching / Playback Records (Merged across all Emby servers + Local)
                 if (dashboard.resumeItems.isNotEmpty()) {
-                    item {
+                    item(key = "resume_shelf", contentType = "landscape_shelf") {
+                        val rowKey = "resume_shelf"
+                        val savedPos = viewModel.savedHomeRowScrolls[rowKey]
+                        val rowState = rememberLazyListState(savedPos?.first ?: 0, savedPos?.second ?: 0)
+                        DisposableEffect(rowKey) {
+                            onDispose {
+                                viewModel.savedHomeRowScrolls[rowKey] =
+                                    rowState.firstVisibleItemIndex to rowState.firstVisibleItemScrollOffset
+                            }
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             SectionHeader(
                                 title = "继续观看",
@@ -523,10 +541,15 @@ fun HomeDashboardScreen(
                                 onTrailingClick = { viewModel.switchMainTab(NavTab.LIBRARIES) }
                             )
                             LazyRow(
+                                state = rowState,
                                 contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
-                                rowItemsIndexed(dashboard.resumeItems, key = { _, it -> "resume_${it.serverId}_${it.id}" }) { idx, item ->
+                                rowItemsIndexed(
+                                    items = dashboard.resumeItems,
+                                    key = { _, it -> "resume_${it.serverId}_${it.id}" },
+                                    contentType = { _, _ -> "landscape_card" }
+                                ) { idx, item ->
                                     val cardKey = "resume_${item.serverId}_${item.id}"
                                     val cardFocusReq = when {
                                         savedFocusKey == cardKey -> savedItemFocus
@@ -551,14 +574,28 @@ fun HomeDashboardScreen(
 
                 // 3. Next Up Episodes
                 if (dashboard.nextUpItems.isNotEmpty()) {
-                    item {
+                    item(key = "next_up_shelf", contentType = "landscape_shelf") {
+                        val rowKey = "next_up_shelf"
+                        val savedPos = viewModel.savedHomeRowScrolls[rowKey]
+                        val rowState = rememberLazyListState(savedPos?.first ?: 0, savedPos?.second ?: 0)
+                        DisposableEffect(rowKey) {
+                            onDispose {
+                                viewModel.savedHomeRowScrolls[rowKey] =
+                                    rowState.firstVisibleItemIndex to rowState.firstVisibleItemScrollOffset
+                            }
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             SectionHeader(title = "待看新集")
                             LazyRow(
+                                state = rowState,
                                 contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
-                                items(dashboard.nextUpItems, key = { "next_${it.serverId}_${it.id}" }) { item ->
+                                items(
+                                    items = dashboard.nextUpItems,
+                                    key = { "next_${it.serverId}_${it.id}" },
+                                    contentType = { "landscape_card" }
+                                ) { item ->
                                     val cardKey = "next_${item.serverId}_${item.id}"
                                     TvLandscapeCard(
                                         item = item,
@@ -579,8 +616,18 @@ fun HomeDashboardScreen(
                 // 4. Each Library Poster Shelf
                 items(
                     items = dashboard.libraryRows,
-                    key = { "row_${it.library.serverId}_${it.library.id}" }
+                    key = { "row_${it.library.serverId}_${it.library.id}" },
+                    contentType = { "poster_shelf" }
                 ) { row ->
+                    val rowKey = "row_${row.library.serverId}_${row.library.id}"
+                    val savedPos = viewModel.savedHomeRowScrolls[rowKey]
+                    val rowState = rememberLazyListState(savedPos?.first ?: 0, savedPos?.second ?: 0)
+                    DisposableEffect(rowKey) {
+                        onDispose {
+                            viewModel.savedHomeRowScrolls[rowKey] =
+                                rowState.firstVisibleItemIndex to rowState.firstVisibleItemScrollOffset
+                        }
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val rowTitle = if (row.showServerBadge && row.library.serverName.isNotBlank()) {
                             "${row.library.name} · ${row.library.serverName}"
@@ -594,13 +641,15 @@ fun HomeDashboardScreen(
                         )
 
                         LazyRow(
+                            state = rowState,
                             contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
                             val isFirstShelf = attachEntryToFirstRow && dashboard.libraryRows.firstOrNull()?.library?.id == row.library.id
                             rowItemsIndexed(
                                 items = row.items,
-                                key = { _, it -> "${row.library.serverId}_${row.library.id}_${it.id}" }
+                                key = { _, it -> "${row.library.serverId}_${row.library.id}_${it.id}" },
+                                contentType = { _, _ -> "poster_card" }
                             ) { idx, media ->
                                 val cardKey = "${row.library.serverId}_${row.library.id}_${media.id}"
                                 val cardFocusReq = when {
@@ -634,21 +683,23 @@ private fun OpenHeroCinemaStage(
     currentIndex: Int,
     totalCount: Int,
     playFocusRequester: FocusRequester,
+    onHeroFocused: () -> Unit,
     onPlay: () -> Unit,
     onDetail: () -> Unit,
     onSelectHeroIndex: (Int) -> Unit
 ) {
-    val context = LocalContext.current
+    val appCtx = LocalContext.current.applicationContext
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .height(292.dp)
-            .padding(horizontal = 48.dp),
+            .padding(horizontal = 48.dp)
+            .onFocusChanged { if (it.hasFocus) onHeroFocused() },
         verticalArrangement = Arrangement.Bottom
     ) {
         if (!item.logoUrl.isNullOrBlank()) {
             val logoReq = remember(item.logoUrl) {
-                ImageRequest.Builder(context)
+                ImageRequest.Builder(appCtx)
                     .data(item.logoUrl)
                     .size(640, 180)
                     .build()
@@ -755,7 +806,7 @@ private fun OpenHeroCinemaStage(
                         contentPadding = PaddingValues(6.dp)
                     ) { isFocused ->
                         Icon(
-                            imageVector = Icons.Default.ChevronLeft,
+                            imageVector = AppIcons.ChevronLeft,
                             contentDescription = "上一部",
                             tint = if (isFocused) OneTvColors.FocusInk else Color.White,
                             modifier = Modifier.size(16.dp)
@@ -789,7 +840,7 @@ private fun OpenHeroCinemaStage(
                         contentPadding = PaddingValues(6.dp)
                     ) { isFocused ->
                         Icon(
-                            imageVector = Icons.Default.ChevronRight,
+                            imageVector = AppIcons.ChevronRight,
                             contentDescription = "下一部",
                             tint = if (isFocused) OneTvColors.FocusInk else Color.White,
                             modifier = Modifier.size(16.dp)
@@ -840,7 +891,7 @@ private fun MinimalWelcomeStage(
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TvActionButton(
                     text = "手机扫码添加",
-                    icon = Icons.Default.QrCode2,
+                    icon = AppIcons.QrCode2,
                     isPrimary = true,
                     focusRequester = primaryFocus,
                     onClick = { viewModel.setQrModalVisible(true) }
@@ -852,7 +903,7 @@ private fun MinimalWelcomeStage(
                 )
                 TvActionButton(
                     text = "浏览本机存储",
-                    icon = Icons.Default.Folder,
+                    icon = AppIcons.Folder,
                     onClick = {
                         viewModel.saveWebDavOrSmbOrLocalServer(
                             MediaServerConfig(
@@ -1091,7 +1142,7 @@ fun LibrariesOverviewScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             TvActionButton(
                                 text = "手机扫码快配",
-                                icon = Icons.Default.QrCode2,
+                                icon = AppIcons.QrCode2,
                                 focusRequester = if (entryOnEmptyScanBtn) entryFocus else null,
                                 isPrimary = true,
                                 compact = true,
@@ -1215,7 +1266,7 @@ fun LibraryCatalogGridScreen(
     var pendingRestoreFocusKey by remember { mutableStateOf(viewModel.savedCatalogFocusKey) }
     var restoredInitialFocus by remember { mutableStateOf(false) }
     val backBtnFocus = if (items.isEmpty()) (contentEntryFocusRequester ?: localBackFocus) else localBackFocus
-    val showFilterRow = activeSort != "RECENT_PLAYED" && library.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN)
+    val showFilterRow = activeSort != CatalogSortOption.RECENT_PLAYED.queryKey
 
     val gridState = rememberLazyGridState(
         initialFirstVisibleItemIndex = viewModel.savedCatalogScrollIndex,
@@ -1240,15 +1291,27 @@ fun LibraryCatalogGridScreen(
         }
     }
 
-    // Infinite scroll: auto-load next 60-item page whenever cursor nears bottom of grid!
-    LaunchedEffect(gridState, items.size, hasMore) {
+    // Infinite scroll: emit itemCount when eligible (not Boolean) so consecutive page appends never stall!
+    val currentItemCount by rememberUpdatedState(items.size)
+    val currentHasMore by rememberUpdatedState(hasMore)
+    val currentIsLoading by rememberUpdatedState(isLoading)
+    val currentIsLoadingMore by rememberUpdatedState(isLoadingMore)
+    LaunchedEffect(gridState) {
         snapshotFlow {
-            gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-        }.collect { lastVisible ->
-            if (hasMore && items.isNotEmpty() && lastVisible >= items.size - 12) {
-                viewModel.loadNextLibraryCatalogPage()
-            }
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val ready = currentHasMore &&
+                !currentIsLoading &&
+                !currentIsLoadingMore &&
+                currentItemCount > 0 &&
+                lastVisible >= currentItemCount - 12
+            if (ready) currentItemCount else -1
         }
+            .distinctUntilChanged()
+            .collect { triggerCount ->
+                if (triggerCount > 0) {
+                    viewModel.loadNextLibraryCatalogPage()
+                }
+            }
     }
 
     LaunchedEffect(items.isNotEmpty()) {
@@ -1320,23 +1383,23 @@ fun LibraryCatalogGridScreen(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                listOf(
-                    "DateCreated,SortName" to "最新添加",
-                    "RECENT_PLAYED" to "播放记录 (${libHistory.size})",
-                    "CommunityRating,DateCreated" to "高分优先",
-                    "ProductionYear,SortName" to "按年份",
-                    "SortName" to "名称 A-Z"
-                ).forEach { (sortKey, label) ->
+            LazyRow(
+                modifier = Modifier.weight(1f, fill = false),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                items(CatalogSortOption.entries, key = { it.queryKey }) { option ->
+                    val label = if (option == CatalogSortOption.RECENT_PLAYED) {
+                        "${option.label} (${libHistory.size})"
+                    } else option.label
                     TvActionButton(
                         text = label,
                         compact = true,
-                        isSelected = activeSort == sortKey,
+                        isSelected = activeSort == option.queryKey,
                         onClick = {
                             viewModel.savedCatalogScrollIndex = 0
                             viewModel.savedCatalogScrollOffset = 0
                             viewModel.savedCatalogFocusKey = null
-                            viewModel.reloadLibraryCatalog(library, sortKey, activeFilter)
+                            viewModel.reloadLibraryCatalog(library, option.queryKey, activeFilter)
                         }
                     )
                 }
@@ -1360,22 +1423,17 @@ fun LibraryCatalogGridScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text("筛选", color = OneTvColors.TextMuted, fontSize = 12.sp)
-                listOf(
-                    "ALL" to "全部",
-                    "UNPLAYED" to "未观看",
-                    "4K" to "4K 超清",
-                    "FAVORITE" to "已收藏"
-                ).forEachIndexed { idx, (filterKey, label) ->
+                CatalogFilterOption.entries.forEachIndexed { idx, opt ->
                     TvActionButton(
-                        text = label,
+                        text = opt.label,
                         focusRequester = if (idx == 0) filterFirstFocus else null,
                         compact = true,
-                        isSelected = activeFilter == filterKey,
+                        isSelected = activeFilter == opt.queryKey,
                         onClick = {
                             viewModel.savedCatalogScrollIndex = 0
                             viewModel.savedCatalogScrollOffset = 0
                             viewModel.savedCatalogFocusKey = null
-                            viewModel.reloadLibraryCatalog(library, activeSort, filterKey)
+                            viewModel.reloadLibraryCatalog(library, activeSort, opt.queryKey)
                         }
                     )
                 }
@@ -1405,7 +1463,11 @@ fun LibraryCatalogGridScreen(
                 verticalArrangement = Arrangement.spacedBy(18.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                itemsIndexed(items, key = { _, it -> "${it.serverId}_${it.id}" }) { index, media ->
+                itemsIndexed(
+                    items = items,
+                    key = { _, it -> "${it.serverId}_${it.id}" },
+                    contentType = { _, _ -> "poster_card" }
+                ) { index, media ->
                     val cardKey = "${media.serverId}_${media.id}"
                     val cardFocusReq = when {
                         pendingRestoreFocusKey == cardKey -> savedCardFocus
@@ -1471,6 +1533,15 @@ fun GlobalSearchScreen(
     val firstResultFocus = remember { FocusRequester() }
     val savedResultFocus = remember { FocusRequester() }
     var pendingSearchRestoreKey by remember { mutableStateOf(viewModel.savedSearchFocusKey) }
+    val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 900
+    var resultsOpen by remember { mutableStateOf(pendingSearchRestoreKey != null || query.isNotBlank()) }
+    var restorePad by remember { mutableStateOf(false) }
+    val backToPad = keyAFocus
+    BackHandler(enabled = narrow && resultsOpen) { resultsOpen = false; restorePad = true }
+    LaunchedEffect(narrow, resultsOpen) {
+        if (narrow && resultsOpen) requestFocusSafely(backToPad)
+        else if (narrow && restorePad) { requestFocusSafely(keyAFocus); restorePad = false }
+    }
 
     BackHandler(enabled = showSystemInput) {
         showSystemInput = false
@@ -1524,9 +1595,9 @@ fun GlobalSearchScreen(
         horizontalArrangement = Arrangement.spacedBy(32.dp)
     ) {
         // Left: Clean TV Remote Alphanumeric Pad
-        Column(
+        if (!narrow || !resultsOpen) Column(
             modifier = Modifier
-                .width(308.dp)
+                .then(if (narrow) Modifier.fillMaxWidth() else Modifier.width(308.dp))
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color(0xFF121216))
                 .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(18.dp))
@@ -1560,15 +1631,16 @@ fun GlobalSearchScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (narrow) TvActionButton("查看结果 (${results.size})", compact = true, onClick = { showSystemInput = false; resultsOpen = true })
                 TvActionButton(
                     text = "空格",
-                    icon = Icons.Default.SpaceBar,
+                    icon = AppIcons.SpaceBar,
                     compact = true,
                     onClick = { viewModel.updateSearchQuery("$query ") }
                 )
                 TvActionButton(
                     text = "退格",
-                    icon = Icons.AutoMirrored.Filled.Backspace,
+                    icon = AppIcons.Backspace,
                     compact = true,
                     onClick = {
                         if (query.isNotEmpty()) viewModel.updateSearchQuery(query.dropLast(1))
@@ -1576,7 +1648,7 @@ fun GlobalSearchScreen(
                 )
                 TvActionButton(
                     text = "清空",
-                    icon = Icons.Default.DeleteSweep,
+                    icon = AppIcons.DeleteSweep,
                     compact = true,
                     onClick = { viewModel.updateSearchQuery("") }
                 )
@@ -1619,7 +1691,7 @@ fun GlobalSearchScreen(
             Spacer(Modifier.height(2.dp))
             TvActionButton(
                 text = if (showSystemInput) "收起中文输入法" else "唤起系统中文输入",
-                icon = Icons.Default.Keyboard,
+                icon = AppIcons.Keyboard,
                 compact = true,
                 onClick = { showSystemInput = !showSystemInput }
             )
@@ -1646,7 +1718,7 @@ fun GlobalSearchScreen(
         }
 
         // Right: Multi-Emby Search Results
-        Column(
+        if (!narrow || resultsOpen) Column(
             modifier = Modifier
                 .weight(1f)
                 .onKeyEvent { event ->
@@ -1658,6 +1730,7 @@ fun GlobalSearchScreen(
                     } else false
                 }
         ) {
+            if (narrow) TvActionButton("返回搜索", compact = true, focusRequester = backToPad, onClick = { resultsOpen = false; restorePad = true })
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1732,7 +1805,7 @@ fun GlobalSearchScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.History,
+                                        imageVector = AppIcons.History,
                                         contentDescription = null,
                                         tint = OneTvColors.TextSecondary,
                                         modifier = Modifier.size(16.dp)
@@ -1791,7 +1864,11 @@ fun GlobalSearchScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    itemsIndexed(results, key = { _, it -> "${it.serverId}_${it.id}" }) { idx, item ->
+                    itemsIndexed(
+                        items = results,
+                        key = { _, it -> "${it.serverId}_${it.id}" },
+                        contentType = { _, _ -> "poster_card" }
+                    ) { idx, item ->
                         val cardKey = "${item.serverId}_${item.id}"
                         val cardFocusReq = when {
                             pendingSearchRestoreKey == cardKey -> savedResultFocus

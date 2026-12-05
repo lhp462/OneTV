@@ -1,6 +1,8 @@
 package com.onetv.data.remote
 
 import com.onetv.OneTvApp
+import com.onetv.core.network.NetworkSecurityUtils
+import com.onetv.core.network.executeCancellable
 import com.onetv.model.AudioStreamSpec
 import com.onetv.model.DynamicRangeType
 import com.onetv.model.ExternalSubtitleStream
@@ -16,25 +18,36 @@ import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.connection.Connection
+import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.header
+import io.ktor.server.response.respond
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.head
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -45,17 +58,22 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
-import java.io.StringReader
-import java.net.URLDecoder
+import java.io.ByteArrayOutputStream
+import java.net.URI
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Collections
 import java.util.EnumSet
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 data class ParsedFilenameInfo(
     val cleanTitle: String,
@@ -68,7 +86,7 @@ data class ParsedFilenameInfo(
 
 object SmartFilenameParser {
     private val videoExtensions = setOf("mkv", "mp4", "ts", "m2ts", "mov", "avi", "webm", "iso", "flv")
-    private val subExtensions = setOf("srt", "ass", "ssa", "vtt", "sup")
+    private val subExtensions = setOf("srt", "ass", "ssa", "vtt", "sup", "sub", "idx")
 
     private val SE_REGEX = Regex("""[Ss](\d{1,2})[Ee](\d{1,3})""")
     private val YEAR_REGEX = Regex("""(?:^|\.)((?:19|20)\d{2})(?:\.|$)""")
@@ -176,18 +194,70 @@ object SmartFilenameParser {
 }
 
 class WebDavAndSmbClient {
-    private val httpClient = OneTvApp.sharedOkHttpClient.newBuilder()
+    private val webDavHttpClient = OneTvApp.sharedOkHttpClient.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
+    // Strict public HTTPS client for TMDB API (no LAN self-signed bypass, no HTTPS->HTTP downgrade)
+    private val tmdbHttpClient = OneTvApp.strictPublicOkHttpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
     private val json = Json { ignoreUnknownKeys = true }
     private val xmlMediaType = "application/xml; charset=utf-8".toMediaType()
-    private val tmdbCache = ConcurrentHashMap<String, TmdbScrapedMeta>()
     private val originRegex = Regex("""^(https?://[^/]+)""")
+    private val legacySmbUrlRegex = Regex("""^http://127\.0\.0\.1:\d+/smb/([^?]+)\?path=(.+)$""")
+
+    private val xmlParserFactory: XmlPullParserFactory by lazy {
+        XmlPullParserFactory.newInstance().apply {
+            isNamespaceAware = true
+            runCatching { setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
+        }
+    }
+
+    // Bounded LRU TMDB cache with negative-hit sentinel + single-flight in-flight request deduplication
+    private data class TmdbCacheEntry(val meta: TmdbScrapedMeta?)
+    private val tmdbCache: MutableMap<String, TmdbCacheEntry> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, TmdbCacheEntry>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TmdbCacheEntry>?): Boolean =
+                size > 2000
+        }
+    )
+    private val inFlightTmdb = ConcurrentHashMap<String, CompletableDeferred<TmdbScrapedMeta?>>()
+
+    // Per-process 256-bit random token authenticating local SMB proxy requests against other apps on the device
+    private val smbProxyToken: String = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
+    private val smbProxyTokenBytes = smbProxyToken.toByteArray(Charsets.UTF_8)
+
+    fun smbProxyAuthHeaders(): Map<String, String> = mapOf(SMB_PROXY_AUTH_HEADER to smbProxyToken)
+
+    fun webDavAuthHeaders(config: MediaServerConfig): Map<String, String> {
+        return if (config.username.isNotBlank()) {
+            mapOf("Authorization" to Credentials.basic(config.username, config.password, Charsets.UTF_8))
+        } else {
+            emptyMap()
+        }
+    }
+
+    private class PooledSmbConnection(
+        val connection: Connection,
+        val session: Session,
+        val share: DiskShare
+    ) {
+        val isAlive: Boolean
+            get() = connection.isConnected && share.isConnected
+
+        fun closeQuietly() {
+            runCatching { share.close() }
+            runCatching { session.close() }
+            runCatching { connection.close() }
+        }
+    }
 
     private val smbConfigs = ConcurrentHashMap<String, MediaServerConfig>()
-    // Lazy-init SMBClient with 1MB streaming buffer, DFS & multi-protocol negotiation for high-bitrate 4K NAS playback
     @Volatile
     private var smbClientInitialized = false
     private val sharedSmbClient: SMBClient by lazy {
@@ -202,21 +272,18 @@ class WebDavAndSmbClient {
             .build()
         SMBClient(cfg)
     }
-    private val cachedSmbShares = ConcurrentHashMap<String, DiskShare>()
+    private val pooledSmbConnections = ConcurrentHashMap<String, PooledSmbConnection>()
+    private val smbServerLocks = ConcurrentHashMap<String, Any>()
     private var smbProxyEngine: ApplicationEngine? = null
-    private var smbProxyPort: Int = 18689
+    @Volatile
+    private var smbProxyPort: Int = 0
 
     fun unregisterSmbServer(serverId: String) {
         smbConfigs.remove(serverId)
-        cachedSmbShares.remove(serverId)?.let { runCatching { it.close() } }
+        pooledSmbConnections.remove(serverId)?.closeQuietly()
+        smbServerLocks.remove(serverId)
     }
 
-    /**
-     * Resolves a port-independent logical SMB URI (`onetv-smb://<serverId>?path=...`) or a legacy
-     * cached loopback proxy URL (`http://127.0.0.1:<oldPort>/smb/<serverId>?path=...`) into a live
-     * HTTP URL on the currently running SMB proxy port, registering credentials and starting the
-     * proxy lazily on demand so cached SMB media stays playable across app restarts and port shifts.
-     */
     fun resolveSmbPlaybackUrl(rawUrl: String, servers: List<MediaServerConfig>): String {
         val (serverId, encodedPath) = parseSmbLogicalOrLegacyUrl(rawUrl) ?: return rawUrl
         val serverCfg = servers.firstOrNull { it.id == serverId }
@@ -225,12 +292,14 @@ class WebDavAndSmbClient {
             if (prev != null && (prev.baseUrl != serverCfg.baseUrl || prev.shareName != serverCfg.shareName ||
                     prev.username != serverCfg.username || prev.password != serverCfg.password)
             ) {
-                cachedSmbShares.remove(serverId)?.let { runCatching { it.close() } }
+                pooledSmbConnections.remove(serverId)?.closeQuietly()
             }
         }
         val activePort = ensureSmbProxyStarted()
         return "http://127.0.0.1:$activePort/smb/$serverId?path=$encodedPath"
     }
+
+    fun isSmbUrl(rawUrl: String): Boolean = parseSmbLogicalOrLegacyUrl(rawUrl) != null
 
     private fun parseSmbLogicalOrLegacyUrl(url: String): Pair<String, String>? {
         val logicalPrefix = "onetv-smb://"
@@ -242,7 +311,7 @@ class WebDavAndSmbClient {
             }
             return null
         }
-        val legacyMatch = Regex("""^http://127\.0\.0\.1:\d+/smb/([^?]+)\?path=(.+)$""").matchEntire(url)
+        val legacyMatch = legacySmbUrlRegex.matchEntire(url)
         if (legacyMatch != null) {
             return legacyMatch.groupValues[1] to legacyMatch.groupValues[2]
         }
@@ -252,83 +321,164 @@ class WebDavAndSmbClient {
     fun close() {
         runCatching { smbProxyEngine?.stop(250, 500) }
         smbProxyEngine = null
-        val shares = cachedSmbShares.values.toList()
-        cachedSmbShares.clear()
-        for (share in shares) {
-            runCatching { share.close() }
-        }
+        smbProxyPort = 0
+        val conns = pooledSmbConnections.values.toList()
+        pooledSmbConnections.clear()
+        for (c in conns) c.closeQuietly()
         if (smbClientInitialized) {
             runCatching { sharedSmbClient.close() }
         }
     }
 
-    fun ensureSmbProxyStarted(): Int {
-        if (smbProxyEngine != null) return smbProxyPort
-        synchronized(this) {
-            if (smbProxyEngine != null) return smbProxyPort
-            for (candidate in 18689..18705) {
-                val started = runCatching {
-                    embeddedServer(CIO, host = "127.0.0.1", port = candidate) {
-                        routing {
-                            get("/smb/{serverId}") {
-                                val srvId = call.parameters["serverId"].orEmpty()
-                                val remotePath = call.request.queryParameters["path"].orEmpty()
-                                val cfg = smbConfigs[srvId]
-                                if (cfg == null || remotePath.isBlank()) {
-                                    call.respondText("Missing SMB target", status = HttpStatusCode.NotFound)
-                                    return@get
-                                }
-                                streamSmbFileWithRange(call, cfg, remotePath)
-                            }
-                        }
-                    }.start(wait = false)
-                }.getOrNull()
-                if (started != null) {
-                    smbProxyEngine = started
-                    smbProxyPort = candidate
-                    return smbProxyPort
-                }
-            }
-        }
-        return smbProxyPort
+    private fun isSmbProxyAuthorized(call: ApplicationCall): Boolean {
+        val token = call.request.headers[SMB_PROXY_AUTH_HEADER] ?: return false
+        return MessageDigest.isEqual(token.toByteArray(Charsets.UTF_8), smbProxyTokenBytes)
     }
 
-    private fun acquirePooledSmbShare(cfg: MediaServerConfig): DiskShare {
-        val existing = cachedSmbShares[cfg.id]
-        if (existing != null && existing.isConnected) {
-            return existing
+    /**
+     * Canonicalizes and confines an SMB share path strictly under `cfg.rootPath`
+     * while allowing only recognized video or subtitle files (prevents `..` path traversal).
+     */
+    internal fun sanitizeSmbRelativePath(rawPath: String, rootPath: String): String? {
+        if (rawPath.isBlank() || '\u0000' in rawPath) return null
+        val normalized = rawPath.replace('\\', '/').trim()
+        val segments = normalized.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return null
+        for (seg in segments) {
+            if (seg == "." || seg == ".." || seg.contains(':')) return null
         }
-        synchronized(cachedSmbShares) {
-            val again = cachedSmbShares[cfg.id]
-            if (again != null && again.isConnected) return again
-            val hostParts = cfg.baseUrl.removePrefix("smb://").split(':')
-            val host = hostParts[0]
-            val port = hostParts.getOrNull(1)?.toIntOrNull() ?: 445
-            val connection = sharedSmbClient.connect(host, port)
-            val auth = if (cfg.username.isBlank()) {
-                AuthenticationContext.anonymous()
-            } else {
-                AuthenticationContext(cfg.username, cfg.password.toCharArray(), "")
+        val cleanRootSegs = rootPath.replace('\\', '/').split('/').filter { it.isNotEmpty() && it != "." && it != ".." }
+        if (cleanRootSegs.isNotEmpty()) {
+            if (segments.size < cleanRootSegs.size) return null
+            for (i in cleanRootSegs.indices) {
+                if (!segments[i].equals(cleanRootSegs[i], ignoreCase = true)) return null
             }
-            val session = connection.authenticate(auth)
-            val share = session.connectShare(cfg.shareName) as DiskShare
-            cachedSmbShares[cfg.id] = share
-            return share
+        }
+        val fileName = segments.last()
+        if (!SmartFilenameParser.isVideoFile(fileName) && !SmartFilenameParser.isSubtitleFile(fileName)) {
+            return null
+        }
+        return segments.joinToString("\\")
+    }
+
+    fun ensureSmbProxyStarted(): Int {
+        if (smbProxyEngine != null && smbProxyPort > 0) return smbProxyPort
+        synchronized(this) {
+            if (smbProxyEngine != null && smbProxyPort > 0) return smbProxyPort
+            // Bind to OS-assigned ephemeral port 0 on loopback to eliminate port collisions completely!
+            val started = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+                routing {
+                    head("/smb/{serverId}") {
+                        if (!isSmbProxyAuthorized(call)) {
+                            call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                            return@head
+                        }
+                        val srvId = call.parameters["serverId"].orEmpty()
+                        val remotePath = call.request.queryParameters["path"].orEmpty()
+                        val cfg = smbConfigs[srvId]
+                        val safePath = cfg?.let { sanitizeSmbRelativePath(remotePath, it.rootPath) }
+                        if (cfg == null || safePath == null) {
+                            call.respond(HttpStatusCode.NotFound)
+                            return@head
+                        }
+                        streamSmbFileWithRange(call, cfg, safePath, headOnly = true)
+                    }
+                    get("/smb/{serverId}") {
+                        if (!isSmbProxyAuthorized(call)) {
+                            call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                            return@get
+                        }
+                        val srvId = call.parameters["serverId"].orEmpty()
+                        val remotePath = call.request.queryParameters["path"].orEmpty()
+                        val cfg = smbConfigs[srvId]
+                        val safePath = cfg?.let { sanitizeSmbRelativePath(remotePath, it.rootPath) }
+                        if (cfg == null || safePath == null) {
+                            call.respondText("Missing SMB target", status = HttpStatusCode.NotFound)
+                            return@get
+                        }
+                        streamSmbFileWithRange(call, cfg, safePath, headOnly = false)
+                    }
+                }
+            }.start(wait = false)
+            val resolvedPort = runBlocking { started.resolvedConnectors().firstOrNull()?.port ?: 0 }
+            check(resolvedPort > 0) { "本地 SMB 流媒体代理启动失败" }
+            smbProxyEngine = started
+            smbProxyPort = resolvedPort
+            return resolvedPort
+        }
+    }
+
+    private fun parseSmbHostPort(baseUrl: String): Pair<String, Int> {
+        val raw = baseUrl.trim()
+        val withScheme = if (raw.startsWith("smb://", ignoreCase = true)) raw else "smb://$raw"
+        val uri = runCatching { URI(withScheme) }.getOrNull()
+        val host = uri?.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() }
+            ?: raw.removePrefix("smb://").substringBefore('/').substringBefore(':')
+        val port = uri?.port?.takeIf { it in 1..65535 } ?: 445
+        return host to port
+    }
+
+    /**
+     * Per-server locked SMB connection pool that properly tracks AND closes (Connection, Session, DiskShare)
+     * on failure or eviction — eliminating TCP FD & smbj PacketReader thread leaks.
+     */
+    private fun acquirePooledSmbConnection(cfg: MediaServerConfig): PooledSmbConnection {
+        pooledSmbConnections[cfg.id]?.takeIf { it.isAlive }?.let { return it }
+        val lock = smbServerLocks.computeIfAbsent(cfg.id) { Any() }
+        synchronized(lock) {
+            pooledSmbConnections[cfg.id]?.takeIf { it.isAlive }?.let { return it }
+            pooledSmbConnections.remove(cfg.id)?.closeQuietly()
+
+            val (host, port) = parseSmbHostPort(cfg.baseUrl)
+            var conn: Connection? = null
+            var sess: Session? = null
+            var share: DiskShare? = null
+            try {
+                conn = sharedSmbClient.connect(host, port)
+                val auth = if (cfg.username.isBlank()) {
+                    AuthenticationContext.anonymous()
+                } else {
+                    AuthenticationContext(cfg.username, cfg.password.toCharArray(), "")
+                }
+                sess = conn.authenticate(auth)
+                share = sess.connectShare(cfg.shareName) as DiskShare
+                val pooled = PooledSmbConnection(conn, sess, share)
+                pooledSmbConnections[cfg.id] = pooled
+                return pooled
+            } catch (t: Throwable) {
+                runCatching { share?.close() }
+                runCatching { sess?.close() }
+                runCatching { conn?.close() }
+                throw t
+            }
+        }
+    }
+
+    private fun evictPooledSmbConnection(serverId: String, broken: PooledSmbConnection?) {
+        val lock = smbServerLocks.computeIfAbsent(serverId) { Any() }
+        synchronized(lock) {
+            val current = pooledSmbConnections[serverId]
+            if (broken == null || current === broken) {
+                pooledSmbConnections.remove(serverId)?.closeQuietly()
+            }
         }
     }
 
     private suspend fun streamSmbFileWithRange(
-        call: io.ktor.server.application.ApplicationCall,
+        call: ApplicationCall,
         cfg: MediaServerConfig,
-        remotePath: String
+        sanitizedSmbPath: String,
+        headOnly: Boolean
     ) {
+        var pooledConn: PooledSmbConnection? = null
         var smbFile: com.hierynomus.smbj.share.File? = null
         var ownershipTransferredToStream = false
         try {
-            val share = withContext(Dispatchers.IO) { acquirePooledSmbShare(cfg) }
+            val conn = withContext(Dispatchers.IO) { acquirePooledSmbConnection(cfg) }
+            pooledConn = conn
             val openedFile = withContext(Dispatchers.IO) {
-                share.openFile(
-                    remotePath.trimStart('/', '\\').replace('/', '\\'),
+                conn.share.openFile(
+                    sanitizedSmbPath,
                     EnumSet.of(AccessMask.GENERIC_READ),
                     null,
                     SMB2ShareAccess.ALL,
@@ -345,7 +495,7 @@ class WebDavAndSmbClient {
                 smbFile = null
                 call.response.header(HttpHeaders.AcceptRanges, "bytes")
                 call.response.header(HttpHeaders.ContentLength, "0")
-                call.respondText("", status = HttpStatusCode.OK)
+                call.respond(HttpStatusCode.OK)
                 return
             }
 
@@ -354,21 +504,42 @@ class WebDavAndSmbClient {
             var endOffset = totalSize - 1L
             var isPartial = false
 
-            if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
-                val spec = rangeHeader.removePrefix("bytes=").substringBefore(',').trim().split('-')
-                val rawStart = spec.getOrNull(0)?.trim().orEmpty()
-                val rawEnd = spec.getOrNull(1)?.trim().orEmpty()
-                if (rawStart.isEmpty() && rawEnd.isNotEmpty()) {
-                    // Suffix byte range: bytes=-N
-                    val suffixLen = rawEnd.toLongOrNull() ?: 0L
-                    startOffset = (totalSize - suffixLen).coerceAtLeast(0L)
-                    endOffset = totalSize - 1L
-                } else {
-                    startOffset = rawStart.toLongOrNull() ?: 0L
-                    endOffset = rawEnd.takeIf { it.isNotBlank() }?.toLongOrNull() ?: (totalSize - 1L)
-                    endOffset = endOffset.coerceAtMost(totalSize - 1L)
+            if (!rangeHeader.isNullOrBlank()) {
+                if (!rangeHeader.startsWith("bytes=")) {
+                    runCatching { openedFile.close() }
+                    smbFile = null
+                    call.response.header(HttpHeaders.ContentRange, "bytes */$totalSize")
+                    call.respondText("Range Not Satisfiable", status = HttpStatusCode.RequestedRangeNotSatisfiable)
+                    return
                 }
-                if (startOffset < 0L || startOffset >= totalSize || endOffset < startOffset) {
+                val firstRange = rangeHeader.removePrefix("bytes=").substringBefore(',').trim()
+                val dashIdx = firstRange.indexOf('-')
+                if (dashIdx < 0) {
+                    runCatching { openedFile.close() }
+                    smbFile = null
+                    call.response.header(HttpHeaders.ContentRange, "bytes */$totalSize")
+                    call.respondText("Range Not Satisfiable", status = HttpStatusCode.RequestedRangeNotSatisfiable)
+                    return
+                }
+                val rawStart = firstRange.substring(0, dashIdx).trim()
+                val rawEnd = firstRange.substring(dashIdx + 1).trim()
+                val validRange = if (rawStart.isEmpty() && rawEnd.isNotEmpty()) {
+                    val suffixLen = rawEnd.toLongOrNull()
+                    if (suffixLen == null || suffixLen <= 0L) false else {
+                        startOffset = (totalSize - suffixLen).coerceAtLeast(0L)
+                        endOffset = totalSize - 1L
+                        true
+                    }
+                } else {
+                    val parsedStart = rawStart.toLongOrNull()
+                    val parsedEnd = if (rawEnd.isEmpty()) totalSize - 1L else rawEnd.toLongOrNull()
+                    if (parsedStart == null || parsedEnd == null) false else {
+                        startOffset = parsedStart
+                        endOffset = parsedEnd.coerceAtMost(totalSize - 1L)
+                        true
+                    }
+                }
+                if (!validRange || startOffset < 0L || startOffset >= totalSize || endOffset < startOffset) {
                     runCatching { openedFile.close() }
                     smbFile = null
                     call.response.header(HttpHeaders.ContentRange, "bytes */$totalSize")
@@ -385,9 +556,17 @@ class WebDavAndSmbClient {
                 call.response.header(HttpHeaders.ContentRange, "bytes $startOffset-$endOffset/$totalSize")
             }
 
-            val contentType = when {
-                SmartFilenameParser.isSubtitleFile(remotePath) -> ContentType.Text.Plain
-                else -> ContentType.Video.Any
+            if (headOnly) {
+                runCatching { openedFile.close() }
+                smbFile = null
+                call.respond(if (isPartial) HttpStatusCode.PartialContent else HttpStatusCode.OK)
+                return
+            }
+
+            val contentType = if (SmartFilenameParser.isSubtitleFile(sanitizedSmbPath)) {
+                ContentType.Text.Plain
+            } else {
+                ContentType.Video.Any
             }
 
             ownershipTransferredToStream = true
@@ -395,19 +574,35 @@ class WebDavAndSmbClient {
                 contentType = contentType,
                 status = if (isPartial) HttpStatusCode.PartialContent else HttpStatusCode.OK
             ) {
-                // Async 4 x 512 KB pre-read pipeline for zero-stall 4K Remux streaming over LAN SMB
+                // Recycled 5 x 512KB buffer ring: 0 bytes/sec steady-state LOS allocation during 4K Remux streaming!
                 val chunkChannel = Channel<Pair<ByteArray, Int>>(capacity = 4)
+                val freeBuffers = Channel<ByteArray>(capacity = 5).apply {
+                    repeat(5) { trySend(ByteArray(SMB_CHUNK_BYTES)) }
+                }
                 val outStream = this
+                val smbReadError = AtomicReference<Throwable?>(null)
                 try {
                     coroutineScope {
                         val readerJob = launch(Dispatchers.IO) {
                             var pos = startOffset
                             try {
-                                while (pos <= endOffset) {
-                                    val toRead = minOf(512L * 1024L, endOffset - pos + 1L).toInt()
-                                    val buf = ByteArray(toRead)
-                                    val read = openedFile.read(buf, pos, 0, toRead)
-                                    if (read <= 0) break
+                                while (pos <= endOffset && isActive) {
+                                    val buf = freeBuffers.receive()
+                                    val toRead = minOf(SMB_CHUNK_BYTES.toLong(), endOffset - pos + 1L).toInt()
+                                    val read = try {
+                                        openedFile.read(buf, pos, 0, toRead)
+                                    } catch (e: Throwable) {
+                                        freeBuffers.trySend(buf)
+                                        // Only mark SMB read error if we weren't deliberately cancelled by client seek!
+                                        if (isActive && e !is CancellationException) {
+                                            smbReadError.set(e)
+                                        }
+                                        break
+                                    }
+                                    if (read <= 0) {
+                                        freeBuffers.trySend(buf)
+                                        break
+                                    }
                                     chunkChannel.send(buf to read)
                                     pos += read
                                 }
@@ -417,26 +612,42 @@ class WebDavAndSmbClient {
                         }
                         try {
                             for ((buf, count) in chunkChannel) {
-                                outStream.write(buf, 0, count)
+                                try {
+                                    outStream.write(buf, 0, count)
+                                } finally {
+                                    freeBuffers.trySend(buf)
+                                }
                             }
+                        } catch (_: Throwable) {
+                            // Downstream ExoPlayer seek/close aborted HTTP write — healthy SMB pool MUST stay alive!
                         } finally {
+                            // Cancel readerJob BEFORE closing openedFile so intentional seek abort never flags smbReadError!
                             readerJob.cancel()
+                            runCatching { openedFile.close() }
                         }
                     }
                 } finally {
                     runCatching { openedFile.close() }
+                    // Evict pooled SMB connection on any genuine upstream read error (including expired sessions)
+                    if (smbReadError.get() != null) {
+                        evictPooledSmbConnection(cfg.id, conn)
+                    }
                 }
             }
+        } catch (ce: CancellationException) {
+            if (!ownershipTransferredToStream) runCatching { smbFile?.close() }
+            throw ce
         } catch (e: Exception) {
             if (!ownershipTransferredToStream) {
                 runCatching { smbFile?.close() }
-            }
-            cachedSmbShares.remove(cfg.id)?.let { runCatching { it.close() } }
-            runCatching {
-                call.respondText(
-                    "SMB streaming error: ${e.message ?: "I/O failure"}",
-                    status = HttpStatusCode.BadGateway
-                )
+                // Upstream open/auth/stat error: evict broken pooled connection cleanly
+                evictPooledSmbConnection(cfg.id, pooledConn)
+                runCatching {
+                    call.respondText(
+                        "SMB streaming error: ${e.message ?: "I/O failure"}",
+                        status = HttpStatusCode.BadGateway
+                    )
+                }
             }
         }
     }
@@ -454,12 +665,17 @@ class WebDavAndSmbClient {
 
         val foundVideos = mutableListOf<WebDavEntry>()
         val foundSubsByDir = mutableMapOf<String, MutableList<WebDavEntry>>()
+        val visitedDirs = HashSet<String>()
 
-        fun crawl(dirUrl: String, depth: Int) {
+        suspend fun crawl(dirUrl: String, depth: Int) {
+            coroutineContext.ensureActive()
             if (depth > maxDepthDirs) return
+            val canonicalDir = dirUrl.trimEnd('/').lowercase()
+            if (!visitedDirs.add(canonicalDir)) return
             val entries = propfindOnce(dirUrl, authHeader)
             for (e in entries) {
-                if (e.fullUrl.trimEnd('/') == dirUrl.trimEnd('/')) continue
+                coroutineContext.ensureActive()
+                if (e.fullUrl.trimEnd('/').equals(dirUrl.trimEnd('/'), ignoreCase = true)) continue
                 if (e.isDirectory) {
                     crawl(e.fullUrl, depth + 1)
                 } else if (SmartFilenameParser.isVideoFile(e.displayName)) {
@@ -502,7 +718,7 @@ class WebDavAndSmbClient {
                         }
                     } else null
 
-                    val itemId = "webdav_${video.fullUrl.hashCode()}"
+                    val itemId = "webdav_${NetworkSecurityUtils.sha256Hex(video.fullUrl, 16)}"
                     MediaItemModel(
                         id = itemId,
                         serverId = config.id,
@@ -527,7 +743,8 @@ class WebDavAndSmbClient {
                                 streamUrl = video.fullUrl,
                                 container = parsed.videoSpec.container,
                                 sizeBytes = video.sizeBytes,
-                                httpHeaders = authHeader,
+                                // Auth header injected dynamically at playback time (never persisted in plaintext cache!)
+                                httpHeaders = emptyMap(),
                                 videoSpec = parsed.videoSpec,
                                 audioStreams = listOfNotNull(parsed.audioSpec),
                                 subtitleStreams = matchingSubs
@@ -559,9 +776,7 @@ class WebDavAndSmbClient {
         val subsByFolder = mutableMapOf<String, MutableList<SmbFoundFile>>()
 
         runCatching {
-            val hostParts = config.baseUrl.removePrefix("smb://").split(':')
-            val host = hostParts[0]
-            val port = hostParts.getOrNull(1)?.toIntOrNull() ?: 445
+            val (host, port) = parseSmbHostPort(config.baseUrl)
             sharedSmbClient.connect(host, port).use { conn ->
                 val auth = if (config.username.isBlank()) {
                     AuthenticationContext.anonymous()
@@ -599,7 +814,6 @@ class WebDavAndSmbClient {
             foundVideos.map { vid ->
                 async(Dispatchers.IO) {
                     val encodedPath = URLEncoder.encode(vid.relPath, "UTF-8")
-                    // Port-independent logical URI resolved dynamically to active proxy port on playback
                     val logicalUri = "onetv-smb://${config.id}?path=$encodedPath"
                     val parsed = SmartFilenameParser.parse(vid.fileName)
                     val videoStem = vid.fileName.substringBeforeLast('.').lowercase()
@@ -621,7 +835,7 @@ class WebDavAndSmbClient {
                             scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
                         }
                     } else null
-                    val itemId = "smb_${config.id}_${vid.relPath.hashCode()}"
+                    val itemId = "smb_${config.id}_${NetworkSecurityUtils.sha256Hex(vid.relPath, 16)}"
                     MediaItemModel(
                         id = itemId,
                         serverId = config.id,
@@ -665,76 +879,103 @@ class WebDavAndSmbClient {
         val sizeBytes: Long
     )
 
-    private fun propfindOnce(dirUrl: String, headers: Map<String, String>): List<WebDavEntry> {
-        val body = """<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"""
+    /** RFC 3986 percent-decoding for URL path segments (preserves literal `+` and raw UTF-8/CJK characters!). */
+    internal fun decodeUrlPathSegment(encoded: String): String {
+        if (!encoded.contains('%')) return encoded
+        val out = ByteArrayOutputStream(encoded.length * 2)
+        var i = 0
+        while (i < encoded.length) {
+            val ch = encoded[i]
+            if (ch == '%' && i + 2 < encoded.length) {
+                val hi = Character.digit(encoded[i + 1], 16)
+                val lo = Character.digit(encoded[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            if (ch.code < 0x80) {
+                out.write(ch.code)
+                i++
+            } else {
+                val cp = Character.codePointAt(encoded, i)
+                val charCount = Character.charCount(cp)
+                val utf8 = encoded.substring(i, i + charCount).toByteArray(Charsets.UTF_8)
+                out.write(utf8)
+                i += charCount
+            }
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    private suspend fun propfindOnce(dirUrl: String, headers: Map<String, String>): List<WebDavEntry> {
+        // Minimal PROPFIND requesting only resourcetype & getcontentlength instead of heavy <D:allprop/>!
+        val body = """<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"""
         val reqBuilder = Request.Builder()
             .url(if (dirUrl.endsWith("/")) dirUrl else "$dirUrl/")
             .header("Depth", "1")
             .method("PROPFIND", body.toRequestBody(xmlMediaType))
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-        val xml = runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 207) return emptyList()
-                resp.body?.string().orEmpty()
-            }
-        }.getOrDefault("")
-
-        if (xml.isBlank()) return emptyList()
-
         val entries = mutableListOf<WebDavEntry>()
         runCatching {
-            val originMatch = originRegex.find(dirUrl)?.value.orEmpty()
-            val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }.newPullParser()
-            parser.setInput(StringReader(xml))
+            webDavHttpClient.executeCancellable(reqBuilder.build()).use { resp ->
+                if (!resp.isSuccessful && resp.code != 207) return emptyList()
+                val stream = resp.body?.byteStream() ?: return emptyList()
+                val originMatch = originRegex.find(dirUrl)?.value.orEmpty()
+                val parser = xmlParserFactory.newPullParser()
+                parser.setInput(stream, "UTF-8")
 
-            var href = ""
-            var isCollection = false
-            var size = 0L
-            var currentTag = ""
+                val hrefBuilder = StringBuilder(128)
+                val sizeBuilder = StringBuilder(24)
+                var isCollection = false
+                var currentTag = ""
 
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        currentTag = parser.name.lowercase()
-                        if (currentTag == "response") {
-                            href = ""
-                            isCollection = false
-                            size = 0L
-                        } else if (currentTag == "collection") {
-                            isCollection = true
-                        }
-                    }
-
-                    XmlPullParser.TEXT -> {
-                        val txt = parser.text.trim()
-                        if (txt.isNotEmpty()) {
-                            when (currentTag) {
-                                "href" -> href = txt
-                                "getcontentlength" -> size = txt.toLongOrNull() ?: 0L
+                var event = parser.eventType
+                while (event != XmlPullParser.END_DOCUMENT) {
+                    when (event) {
+                        XmlPullParser.START_TAG -> {
+                            currentTag = parser.name.lowercase()
+                            if (currentTag == "response") {
+                                hrefBuilder.setLength(0)
+                                sizeBuilder.setLength(0)
+                                isCollection = false
+                            } else if (currentTag == "collection") {
+                                isCollection = true
                             }
                         }
-                    }
 
-                    XmlPullParser.END_TAG -> {
-                        if (parser.name.equals("response", true) && href.isNotBlank()) {
-                            val resolvedUrl = if (href.startsWith("http")) href else "$originMatch$href"
-                            val decodedName = URLDecoder.decode(
-                                href.trimEnd('/').substringAfterLast('/'),
-                                "UTF-8"
-                            )
-                            entries += WebDavEntry(
-                                fullUrl = resolvedUrl,
-                                displayName = decodedName,
-                                isDirectory = isCollection || href.endsWith("/"),
-                                sizeBytes = size
-                            )
+                        XmlPullParser.TEXT -> {
+                            val txt = parser.text.orEmpty()
+                            if (txt.isNotEmpty()) {
+                                when (currentTag) {
+                                    "href" -> hrefBuilder.append(txt)
+                                    "getcontentlength" -> sizeBuilder.append(txt)
+                                }
+                            }
                         }
-                        currentTag = ""
+
+                        XmlPullParser.END_TAG -> {
+                            val tag = parser.name
+                            if (tag.equals("response", true)) {
+                                val href = hrefBuilder.toString().trim()
+                                if (href.isNotBlank()) {
+                                    val resolvedUrl = if (href.startsWith("http", ignoreCase = true)) href else "$originMatch$href"
+                                    val decodedName = decodeUrlPathSegment(href.trimEnd('/').substringAfterLast('/'))
+                                    entries += WebDavEntry(
+                                        fullUrl = resolvedUrl,
+                                        displayName = decodedName,
+                                        isDirectory = isCollection || href.endsWith("/"),
+                                        sizeBytes = sizeBuilder.toString().trim().toLongOrNull() ?: 0L
+                                    )
+                                }
+                            }
+                            currentTag = ""
+                        }
                     }
+                    event = parser.next()
                 }
-                event = parser.next()
             }
         }
         return entries
@@ -749,37 +990,97 @@ class WebDavAndSmbClient {
         val backdropUrl: String?
     )
 
-    private fun scrapeFromTmdb(
+    private data class TmdbFetchOutcome(
+        val meta: TmdbScrapedMeta?,
+        val cacheable: Boolean
+    )
+
+    /**
+     * Single-flight deduplicated TMDB scraper with bounded LRU cache (caching negative hits ONLY
+     * on definitive 200-empty/404 responses, never on transient network errors) and HTTP 429 backoff.
+     */
+    private suspend fun scrapeFromTmdb(
         query: String,
         year: Int?,
         isTv: Boolean,
         apiKey: String
     ): TmdbScrapedMeta? {
-        val cacheKey = "${query.lowercase()}_${year ?: 0}_$isTv"
-        tmdbCache[cacheKey]?.let { return it }
-        return runCatching {
-            val typeSeg = if (isTv) "tv" else "movie"
-            val yearParam = if (year != null) {
-                if (isTv) "&first_air_date_year=$year" else "&year=$year"
-            } else ""
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val url = "https://api.themoviedb.org/3/search/$typeSeg?api_key=$apiKey&language=zh-CN&query=$encoded$yearParam"
-            val req = Request.Builder().url(url).get().build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                val first = root["results"]?.jsonArray?.firstOrNull()?.jsonObject ?: return null
-                val title = (first["title"] ?: first["name"])?.jsonPrimitive?.content ?: query
-                val overview = first["overview"]?.jsonPrimitive?.content.orEmpty()
-                val dateStr = (first["release_date"] ?: first["first_air_date"])?.jsonPrimitive?.content.orEmpty()
-                val parsedYear = dateStr.take(4).toIntOrNull() ?: year
-                val rating = first["vote_average"]?.jsonPrimitive?.floatOrNull
-                val poster = first["poster_path"]?.jsonPrimitive?.content?.let { "https://image.tmdb.org/t/p/w500$it" }
-                val backdrop = first["backdrop_path"]?.jsonPrimitive?.content?.let { "https://image.tmdb.org/t/p/w1280$it" }
-                TmdbScrapedMeta(title, overview, parsedYear, rating, poster, backdrop).also {
-                    tmdbCache[cacheKey] = it
-                }
+        val keyTag = com.onetv.core.network.NetworkSecurityUtils.sha256Hex(apiKey, 8)
+        val cacheKey = "${keyTag}_${query.lowercase()}_${year ?: 0}_$isTv"
+        tmdbCache[cacheKey]?.let { return it.meta }
+
+        val newDeferred = CompletableDeferred<TmdbScrapedMeta?>()
+        val existing = inFlightTmdb.putIfAbsent(cacheKey, newDeferred)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        try {
+            val outcome = fetchTmdbWithRetry(query, year, isTv, apiKey)
+            if (outcome.cacheable) {
+                tmdbCache[cacheKey] = TmdbCacheEntry(outcome.meta)
             }
-        }.getOrNull()
+            newDeferred.complete(outcome.meta)
+            return outcome.meta
+        } catch (ce: CancellationException) {
+            newDeferred.cancel(ce)
+            throw ce
+        } catch (_: Throwable) {
+            newDeferred.complete(null)
+            return null
+        } finally {
+            inFlightTmdb.remove(cacheKey, newDeferred)
+        }
+    }
+
+    private suspend fun fetchTmdbWithRetry(
+        query: String,
+        year: Int?,
+        isTv: Boolean,
+        apiKey: String
+    ): TmdbFetchOutcome {
+        val typeSeg = if (isTv) "tv" else "movie"
+        val yearParam = if (year != null) {
+            if (isTv) "&first_air_date_year=$year" else "&year=$year"
+        } else ""
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://api.themoviedb.org/3/search/$typeSeg?api_key=$apiKey&language=zh-CN&query=$encoded$yearParam"
+        val req = Request.Builder().url(url).get().build()
+
+        repeat(2) { attempt ->
+            val res = runCatching {
+                tmdbHttpClient.executeCancellable(req).use { resp ->
+                    if (resp.code == 429 && attempt == 0) {
+                        val retrySec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 10L) ?: 2L
+                        return@use Pair(retrySec, TmdbFetchOutcome(null, cacheable = false))
+                    }
+                    if (resp.code == 404) return@use Pair(0L, TmdbFetchOutcome(null, cacheable = true))
+                    if (!resp.isSuccessful) return@use Pair(0L, TmdbFetchOutcome(null, cacheable = false))
+                    val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                    val first = root["results"]?.jsonArray?.firstOrNull()?.jsonObject
+                        ?: return@use Pair(0L, TmdbFetchOutcome(null, cacheable = true))
+                    val title = (first["title"] ?: first["name"])?.jsonPrimitive?.content ?: query
+                    val overview = first["overview"]?.jsonPrimitive?.content.orEmpty()
+                    val dateStr = (first["release_date"] ?: first["first_air_date"])?.jsonPrimitive?.content.orEmpty()
+                    val parsedYear = dateStr.take(4).toIntOrNull() ?: year
+                    val rating = first["vote_average"]?.jsonPrimitive?.floatOrNull
+                    val poster = first["poster_path"]?.jsonPrimitive?.content?.let { "https://image.tmdb.org/t/p/w500$it" }
+                    val backdrop = first["backdrop_path"]?.jsonPrimitive?.content?.let { "https://image.tmdb.org/t/p/w1280$it" }
+                    Pair(0L, TmdbFetchOutcome(TmdbScrapedMeta(title, overview, parsedYear, rating, poster, backdrop), cacheable = true))
+                }
+            }.getOrNull() ?: return TmdbFetchOutcome(null, cacheable = false)
+
+            if (res.first > 0L) {
+                delay(res.first * 1000L)
+            } else {
+                return res.second
+            }
+        }
+        return TmdbFetchOutcome(null, cacheable = false)
+    }
+
+    companion object {
+        const val SMB_PROXY_AUTH_HEADER = "X-OneTV-Proxy-Auth"
+        private const val SMB_CHUNK_BYTES = 512 * 1024
     }
 }

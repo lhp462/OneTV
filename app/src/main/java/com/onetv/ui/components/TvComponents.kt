@@ -15,7 +15,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -37,12 +36,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,9 +49,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
@@ -72,6 +71,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -86,11 +88,13 @@ import com.onetv.model.DynamicRangeType
 import com.onetv.model.MediaItemModel
 import com.onetv.model.MediaLibraryView
 import com.onetv.model.VideoStreamSpec
+import com.onetv.ui.common.AppIcons
 import com.onetv.ui.theme.OneTvColors
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun TvFocusableBox(
@@ -114,7 +118,7 @@ fun TvFocusableBox(
     val isFocused by interactionSource.collectIsFocusedAsState()
     var armedByKeyDown by remember { mutableStateOf(false) }
 
-    // Read animated scale ONLY inside graphicsLayer lambda -> ZERO Compose recompositions per animation frame!
+    // Read animated scale & background color ONLY inside graphicsLayer / drawBehind -> ZERO recompositions per animation frame!
     val scaleState = animateFloatAsState(
         targetValue = if (isFocused) focusScale else 1f,
         animationSpec = spring(
@@ -124,20 +128,13 @@ fun TvFocusableBox(
         label = "tvSpringScale"
     )
 
-    val animatedBg by animateColorAsState(
+    val animatedBgState = animateColorAsState(
         targetValue = if (isFocused) focusedBackgroundColor else backgroundColor,
         animationSpec = tween(durationMillis = 120),
         label = "tvBgColor"
     )
 
-    LaunchedEffect(isFocused) {
-        onFocusStateChanged?.invoke(isFocused)
-        if (isFocused) {
-            onFocused?.invoke()
-        } else {
-            armedByKeyDown = false
-        }
-    }
+    var lastReportedFocus by remember { mutableStateOf(false) }
 
     val borderStroke = when {
         isFocused && focusedBorderWidth > 0.dp -> BorderStroke(focusedBorderWidth, focusedBorderColor)
@@ -151,7 +148,13 @@ fun TvFocusableBox(
         Modifier
     }
 
-    Surface(
+    val borderModifier = if (borderStroke != null) {
+        Modifier.border(borderStroke, shape)
+    } else {
+        Modifier
+    }
+
+    Box(
         modifier = modifier
             .zIndex(if (isFocused) 4f else 0f)
             .graphicsLayer {
@@ -159,7 +162,22 @@ fun TvFocusableBox(
                 scaleX = s
                 scaleY = s
             }
+            .clip(shape)
+            .drawBehind { drawRect(animatedBgState.value) }
+            .then(borderModifier)
             .then(focusReqModifier)
+            .onFocusChanged { state ->
+                val nowFocused = state.isFocused
+                if (nowFocused != lastReportedFocus) {
+                    lastReportedFocus = nowFocused
+                    onFocusStateChanged?.invoke(nowFocused)
+                    if (nowFocused) {
+                        onFocused?.invoke()
+                    } else {
+                        armedByKeyDown = false
+                    }
+                }
+            }
             .onKeyEvent { event ->
                 val isConfirmKey = event.key == Key.DirectionCenter ||
                     event.key == Key.Enter ||
@@ -184,22 +202,49 @@ fun TvFocusableBox(
                     else -> false
                 }
             }
-            .focusable(interactionSource = interactionSource)
+            // Single FocusTargetNode via clickable (handles D-Pad focus, TalkBack Role.Button, and pointer taps)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
+                role = Role.Button,
                 onClick = onClick
-            ),
-        shape = shape,
-        color = animatedBg,
-        border = borderStroke,
-        // Avoid allocating HWUI shadow passes for dozens of unfocused cards on low-end Mali GPUs!
-        shadowElevation = if (isFocused) 10.dp else 0.dp
+            )
+            .padding(contentPadding)
     ) {
-        Box(modifier = Modifier.padding(contentPadding)) {
-            content(isFocused)
+        content(isFocused)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+private fun Modifier.bringCardIntoViewOnFocus(
+    cardFocused: Boolean,
+    extraTopDp: Dp,
+    extraBottomDp: Dp
+): Modifier = composed {
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var cardSize by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current
+    val extraTopPx = with(density) { extraTopDp.toPx() }
+    val extraBottomPx = with(density) { extraBottomDp.toPx() }
+
+    LaunchedEffect(cardFocused) {
+        if (cardFocused) {
+            withFrameNanos { }
+            val rect = if (cardSize.width > 0 && cardSize.height > 0) {
+                Rect(
+                    left = 0f,
+                    top = -extraTopPx,
+                    right = cardSize.width.toFloat(),
+                    bottom = cardSize.height.toFloat() + extraBottomPx
+                )
+            } else null
+            bringIntoViewRequester.bringIntoView(rect)
         }
     }
+
+    this
+        .onSizeChanged { cardSize = it }
+        .bringIntoViewRequester(bringIntoViewRequester)
 }
 
 /**
@@ -257,9 +302,9 @@ fun TvActionButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            if (icon != null) {
+            if (icon != null || isSelected) {
                 Icon(
-                    imageVector = icon,
+                    imageVector = if (isSelected) Icons.Default.Check else requireNotNull(icon),
                     contentDescription = null,
                     tint = contentTint,
                     modifier = Modifier.size(if (compact) 15.dp else 17.dp)
@@ -347,7 +392,6 @@ fun MediaSpecBadgesRow(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TvPosterCard(
     item: MediaItemModel,
@@ -359,34 +403,23 @@ fun TvPosterCard(
     width: Dp = 152.dp
 ) {
     var cardFocused by remember { mutableStateOf(false) }
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    var cardSize by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current
-    val extraTopPx = with(density) { 12.dp.toPx() }
-    val extraBottomPx = with(density) { 20.dp.toPx() }
-
-    // Ensure LazyVerticalGrid / LazyColumn brings the ENTIRE card (including bottom title + year/rating)
-    // into view when the poster receives D-pad focus, preventing last-row title clipping.
-    LaunchedEffect(cardFocused) {
-        if (cardFocused) {
-            withFrameNanos { }
-            val rect = if (cardSize.width > 0 && cardSize.height > 0) {
-                Rect(
-                    left = 0f,
-                    top = -extraTopPx,
-                    right = cardSize.width.toFloat(),
-                    bottom = cardSize.height.toFloat() + extraBottomPx
-                )
-            } else null
-            bringIntoViewRequester.bringIntoView(rect)
+    val decodeW = with(density) { width.toPx().roundToInt().coerceIn(220, 480) }
+    val decodeH = (decodeW * 3 / 2).coerceIn(330, 720)
+    val a11yLabel = remember(item.title, item.productionYear, item.videoSpec.dynamicRange) {
+        buildString {
+            append(item.title)
+            item.productionYear?.let { append("，").append(it).append("年") }
+            if (item.videoSpec.dynamicRange != DynamicRangeType.SDR) {
+                append("，").append(item.videoSpec.dynamicRange.badge)
+            }
         }
     }
 
     Column(
         modifier = modifier
             .width(width)
-            .onSizeChanged { cardSize = it }
-            .bringIntoViewRequester(bringIntoViewRequester)
+            .bringCardIntoViewOnFocus(cardFocused, extraTopDp = 12.dp, extraBottomDp = 20.dp)
             .padding(vertical = 6.dp)
     ) {
         TvFocusableBox(
@@ -404,20 +437,21 @@ fun TvPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
+                .semantics { contentDescription = a11yLabel }
         ) { _ ->
             Box(modifier = Modifier.fillMaxSize()) {
                 if (!item.posterUrl.isNullOrBlank()) {
-                    val context = LocalContext.current
-                    val posterRequest = remember(item.posterUrl) {
-                        ImageRequest.Builder(context)
+                    val appCtx = LocalContext.current.applicationContext
+                    val posterRequest = remember(item.posterUrl, decodeW, decodeH) {
+                        ImageRequest.Builder(appCtx)
                             .data(item.posterUrl)
-                            .size(320, 480)
+                            .size(decodeW, decodeH)
                             .allowRgb565(true)
                             .build()
                     }
                     AsyncImage(
                         model = posterRequest,
-                        contentDescription = item.title,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -429,7 +463,7 @@ fun TvPosterCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Movie,
+                            imageVector = AppIcons.Movie,
                             contentDescription = null,
                             tint = OneTvColors.TextMuted,
                             modifier = Modifier.size(36.dp)
@@ -564,7 +598,6 @@ fun TvPosterCard(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TvLandscapeCard(
     item: MediaItemModel,
@@ -580,32 +613,14 @@ fun TvLandscapeCard(
     isHighlighted: Boolean = false
 ) {
     var cardFocused by remember { mutableStateOf(false) }
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    var cardSize by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current
-    val extraTopPx = with(density) { 10.dp.toPx() }
-    val extraBottomPx = with(density) { 18.dp.toPx() }
-
-    LaunchedEffect(cardFocused) {
-        if (cardFocused) {
-            withFrameNanos { }
-            val rect = if (cardSize.width > 0 && cardSize.height > 0) {
-                Rect(
-                    left = 0f,
-                    top = -extraTopPx,
-                    right = cardSize.width.toFloat(),
-                    bottom = cardSize.height.toFloat() + extraBottomPx
-                )
-            } else null
-            bringIntoViewRequester.bringIntoView(rect)
-        }
-    }
+    val decodeW = with(density) { width.toPx().roundToInt().coerceIn(360, 720) }
+    val decodeH = (decodeW * 9 / 16).coerceIn(202, 405)
 
     Column(
         modifier = Modifier
             .width(width)
-            .onSizeChanged { cardSize = it }
-            .bringIntoViewRequester(bringIntoViewRequester)
+            .bringCardIntoViewOnFocus(cardFocused, extraTopDp = 10.dp, extraBottomDp = 18.dp)
             .padding(vertical = 6.dp)
     ) {
         TvFocusableBox(
@@ -624,21 +639,22 @@ fun TvLandscapeCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
+                .semantics { contentDescription = titleOverride ?: item.title }
         ) { isFocused ->
             Box(modifier = Modifier.fillMaxSize()) {
                 val img = item.thumbUrl ?: item.backdropUrl ?: item.posterUrl
                 if (!img.isNullOrBlank()) {
-                    val context = LocalContext.current
-                    val thumbRequest = remember(img) {
-                        ImageRequest.Builder(context)
+                    val appCtx = LocalContext.current.applicationContext
+                    val thumbRequest = remember(img, decodeW, decodeH) {
+                        ImageRequest.Builder(appCtx)
                             .data(img)
-                            .size(520, 292)
+                            .size(decodeW, decodeH)
                             .allowRgb565(true)
                             .build()
                     }
                     AsyncImage(
                         model = thumbRequest,
-                        contentDescription = item.title,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -650,7 +666,7 @@ fun TvLandscapeCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Movie,
+                            imageVector = AppIcons.Movie,
                             contentDescription = null,
                             tint = OneTvColors.TextMuted,
                             modifier = Modifier.size(30.dp)
@@ -894,11 +910,14 @@ fun TvLibraryCoverCard(
         Box(modifier = Modifier.fillMaxSize()) {
             val cover = library.imageUrl ?: library.backdropUrl
             if (!cover.isNullOrBlank()) {
-                val context = LocalContext.current
-                val req = remember(cover) {
-                    ImageRequest.Builder(context)
+                val appCtx = LocalContext.current.applicationContext
+                val density = LocalDensity.current
+                val decodeW = with(density) { width.toPx().roundToInt().coerceIn(320, 640) }
+                val decodeH = (decodeW * 9 / 16).coerceIn(180, 360)
+                val req = remember(cover, decodeW, decodeH) {
+                    ImageRequest.Builder(appCtx)
                         .data(cover)
-                        .size(480, 270)
+                        .size(decodeW, decodeH)
                         .allowRgb565(true)
                         .build()
                 }
@@ -951,7 +970,7 @@ fun TvLibraryCoverCard(
 
             if (cover.isNullOrBlank()) {
                 Icon(
-                    imageVector = Icons.Default.Folder,
+                    imageVector = AppIcons.Folder,
                     contentDescription = null,
                     tint = Color(0x40FFFFFF),
                     modifier = Modifier
@@ -990,13 +1009,20 @@ fun TvLibraryCoverCard(
     }
 }
 
+private val SHIMMER_COLORS = listOf(
+    Color(0xFF131316),
+    Color(0xFF1F1F24),
+    Color(0xFF131316)
+)
+
 @Composable
 fun TvShimmerBlock(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(12.dp)
 ) {
     val transition = rememberInfiniteTransition(label = "shimmer")
-    val translate by transition.animateFloat(
+    // Read animation state ONLY inside drawBehind -> ZERO Compose recompositions per frame!
+    val translateState = transition.animateFloat(
         initialValue = -400f,
         targetValue = 1200f,
         animationSpec = infiniteRepeatable(
@@ -1006,20 +1032,19 @@ fun TvShimmerBlock(
         label = "shimmerTranslate"
     )
 
-    val brush = Brush.linearGradient(
-        colors = listOf(
-            Color(0xFF131316),
-            Color(0xFF1F1F24),
-            Color(0xFF131316)
-        ),
-        start = Offset(translate, 0f),
-        end = Offset(translate + 360f, 180f)
-    )
-
     Box(
         modifier = modifier
             .clip(shape)
-            .background(brush)
+            .drawBehind {
+                val x = translateState.value
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = SHIMMER_COLORS,
+                        start = Offset(x, 0f),
+                        end = Offset(x + 360f, 180f)
+                    )
+                )
+            }
     )
 }
 

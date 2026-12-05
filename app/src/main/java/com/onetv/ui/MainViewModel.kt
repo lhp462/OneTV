@@ -5,10 +5,12 @@ import android.app.Application
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.onetv.BuildConfig
+import com.onetv.OneTvApp
 import com.onetv.core.player.AdaptivePlayerController
 import com.onetv.core.portal.LanConfigPortalServer
 import com.onetv.core.update.AppUpdateManager
@@ -29,12 +31,17 @@ import com.onetv.model.PerSeriesSkipConfig
 import com.onetv.model.PlayerSettings
 import com.onetv.model.SERVER_SCOPE_ALL
 import com.onetv.model.ServerType
+import com.onetv.ui.common.formatEpisodeCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -51,14 +58,18 @@ sealed interface ScreenRoute {
     data class MainTab(val tab: NavTab) : ScreenRoute
     data class LibraryCatalog(val library: MediaLibraryView) : ScreenRoute
     data class ItemDetail(val item: MediaItemModel) : ScreenRoute
+
+    @Immutable
     data class Player(
         val item: MediaItemModel,
         val selectedSource: MediaSourceVersion,
+        val persistedStreamUrl: String = selectedSource.streamUrl,
         val episodePlaylist: List<MediaItemModel> = emptyList(),
         val currentEpisodeIndex: Int = -1
     ) : ScreenRoute
 }
 
+@Immutable
 data class DetailScreenState(
     val isLoading: Boolean = false,
     val item: MediaItemModel? = null,
@@ -124,10 +135,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var catalogLoadMoreJob: Job? = null
     private var refreshHomeJob: Job? = null
     private var openDetailJob: Job? = null
+    private var seasonLoadJob: Job? = null
+    private var resourceHistoryJob: Job? = null
+    private var libraryHistoryJob: Job? = null
+    private var playlistUpgradeJob: Job? = null
+    private var instantSearchJob: Job? = null
     private var startPlaybackJob: Job? = null
+    private var allowAutoAdvance = true
+    private var lastReportedStoppedItemId: String? = null
 
-    private val _localStoragePermissionRequestId = MutableStateFlow(0)
-    val localStoragePermissionRequestId: StateFlow<Int> = _localStoragePermissionRequestId.asStateFlow()
+    // Cache recent DetailScreenStates so navigating Detail A -> Search(Cast) -> Detail B -> Back -> Back restores Detail A cleanly
+    private val detailStateCache = object : LinkedHashMap<String, DetailScreenState>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DetailScreenState>?): Boolean = size > 6
+    }
+
+    // Remember per-row horizontal scroll state on HomeDashboardScreen across back navigation
+    val savedHomeRowScrolls = HashMap<String, Pair<Int, Int>>()
+
+    private val _localStoragePermissionEvents = Channel<Unit>(Channel.BUFFERED)
+    val localStoragePermissionEvents: Flow<Unit> = _localStoragePermissionEvents.receiveAsFlow()
     private var localPermissionPromptedThisSession = false
 
     private val _libraryWatchHistory = MutableStateFlow<List<MediaItemModel>>(emptyList())
@@ -186,39 +212,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
 
-    private val portalServer = LanConfigPortalServer(
-        settingsStore = settingsStore,
-        embyClient = repository.embyClient,
-        onRemotePlayUrlPushed = { title, url ->
-            viewModelScope.launch {
-                _showQrModal.value = false
-                playDirectUrl(title, url)
+    private var portalServer: LanConfigPortalServer? = null
+    private var pairingJob: Job? = null
+    private fun newPortal(): LanConfigPortalServer {
+        lateinit var server: LanConfigPortalServer
+        fun paired() = portalServer === server && server.isActive()
+        server = LanConfigPortalServer(
+            settingsStore = settingsStore,
+            embyClient = repository.embyClient,
+            onRemotePlayUrlPushed = { title, url ->
+                withContext(Dispatchers.Main.immediate) {
+                    if (!paired()) return@withContext false
+                    setQrModalVisible(false)
+                    playDirectUrl(title, url)
+                    true
+                }
+            },
+            onRemoteSubtitleAirdropped = { bytes, fileName ->
+                withContext(Dispatchers.Main.immediate) {
+                    _currentRoute.value is ScreenRoute.Player &&
+                        playerController.injectAirdroppedSubtitle(bytes, fileName, ::paired).also {
+                            if (it) {
+                                setQrModalVisible(false)
+                                showToast("已收到空投字幕：$fileName")
+                            }
+                        }
+                }
+            },
+            onServersModified = {
+                viewModelScope.launch {
+                    refreshHome()
+                    showToast("媒体服务器已同步")
+                }
             }
-        },
-        onRemoteSubtitleAirdropped = { bytes, fileName ->
-            viewModelScope.launch {
-                playerController.injectAirdroppedSubtitle(bytes, fileName)
-                showToast("已加载空投字幕：$fileName")
-            }
-        },
-        onServersModified = {
-            viewModelScope.launch {
-                _showQrModal.value = false
-                refreshHome()
-                showToast("媒体服务器已同步")
-            }
-        }
-    )
+        )
+        return server
+    }
 
     init {
-        playerController.onAutoAudioFallbackToStereoPcm = { notice ->
-            settingsStore.updateSettings { it.copy(audioOutputMode = com.onetv.model.AudioPassthroughMode.PCM_DECODE) }
-            showToast(notice)
-        }
         playerController.onAutoRecoveryNotice = { notice ->
             showToast(notice)
         }
-        startPortal()
         viewModelScope.launch(Dispatchers.IO) { updateManager.cleanupStaleApks() }
         checkForUpdates(userInitiated = false)
         // Instant <100ms cold-start Home render from local snapshot cache, then silent background sync!
@@ -249,49 +283,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (currentStatus == UpdateStatus.DOWNLOADING || currentStatus == UpdateStatus.CHECKING) return
         updateCheckJob?.cancel()
         updateCheckJob = viewModelScope.launch {
-            _updateState.value = _updateState.value.copy(
-                status = UpdateStatus.CHECKING,
-                errorMessage = null
+            _updateState.update { it.copy(status = UpdateStatus.CHECKING, errorMessage = null) }
+            val result = updateManager.fetchLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                forceRefresh = userInitiated
             )
-            val result = updateManager.fetchLatestRelease(BuildConfig.VERSION_NAME)
             val nowMs = System.currentTimeMillis()
             result.onSuccess { release ->
                 if (release != null && AppUpdateParser.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) {
-                    val alreadyPath = _updateState.value.downloadedApkPath?.takeIf {
-                        _updateState.value.latestRelease?.tagName == release.tagName && java.io.File(it).exists()
+                    val prevPath = _updateState.value.downloadedApkPath
+                    val prevTag = _updateState.value.latestRelease?.tagName
+                    val alreadyPath = if (prevPath != null && prevTag == release.tagName) {
+                        withContext(Dispatchers.IO) { prevPath.takeIf { java.io.File(it).exists() } }
+                    } else null
+                    _updateState.update { cur ->
+                        if (cur.status == UpdateStatus.DOWNLOADING) cur else cur.copy(
+                            status = if (alreadyPath != null) UpdateStatus.READY_TO_INSTALL else UpdateStatus.AVAILABLE,
+                            latestRelease = release,
+                            totalBytes = release.apkSizeBytes,
+                            downloadedApkPath = alreadyPath,
+                            errorMessage = null,
+                            lastCheckedAtMs = nowMs
+                        )
                     }
-                    _updateState.value = _updateState.value.copy(
-                        status = if (alreadyPath != null) UpdateStatus.READY_TO_INSTALL else UpdateStatus.AVAILABLE,
-                        latestRelease = release,
-                        totalBytes = release.apkSizeBytes,
-                        downloadedApkPath = alreadyPath,
-                        errorMessage = null,
-                        lastCheckedAtMs = nowMs
-                    )
                     if (!userInitiated) {
                         showToast("发现新版本 ${release.tagName}，可前往「设置 → 应用更新」升级")
                     } else {
                         showToast("发现新版本 ${release.tagName}")
                     }
                 } else {
-                    _updateState.value = _updateState.value.copy(
-                        status = UpdateStatus.UP_TO_DATE,
-                        latestRelease = release,
-                        downloadedApkPath = null,
-                        errorMessage = null,
-                        lastCheckedAtMs = nowMs
-                    )
+                    _updateState.update { cur ->
+                        if (cur.status == UpdateStatus.DOWNLOADING) cur else cur.copy(
+                            status = UpdateStatus.UP_TO_DATE,
+                            latestRelease = release ?: cur.latestRelease,
+                            downloadedApkPath = null,
+                            errorMessage = null,
+                            lastCheckedAtMs = nowMs
+                        )
+                    }
                     if (userInitiated) {
                         showToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
                     }
                 }
             }.onFailure { err ->
                 val msg = err.localizedMessage?.take(120) ?: "网络连接失败"
-                _updateState.value = _updateState.value.copy(
-                    status = if (userInitiated) UpdateStatus.ERROR else UpdateStatus.IDLE,
-                    errorMessage = if (userInitiated) "检查更新失败：$msg" else null,
-                    lastCheckedAtMs = nowMs
-                )
+                _updateState.update { cur ->
+                    if (cur.status == UpdateStatus.DOWNLOADING) cur else cur.copy(
+                        status = if (userInitiated) UpdateStatus.ERROR else UpdateStatus.IDLE,
+                        errorMessage = if (userInitiated) "检查更新失败：$msg" else null,
+                        lastCheckedAtMs = nowMs
+                    )
+                }
                 if (userInitiated) {
                     showToast("检查更新失败，请检查网络连接")
                 }
@@ -304,54 +346,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val release = state.latestRelease ?: return
         if (state.status == UpdateStatus.DOWNLOADING) return
 
-        val readyFile = state.downloadedApkPath?.let { java.io.File(it) }
-        if (state.status == UpdateStatus.READY_TO_INSTALL && readyFile != null && readyFile.exists()) {
-            triggerInstallFile(readyFile)
-            return
-        }
-
         updateDownloadJob?.cancel()
         updateDownloadJob = viewModelScope.launch {
-            _updateState.value = _updateState.value.copy(
-                status = UpdateStatus.DOWNLOADING,
-                downloadProgress = 0f,
-                downloadedBytes = 0L,
-                totalBytes = release.apkSizeBytes,
-                errorMessage = null
-            )
-            val dlResult = updateManager.downloadReleaseApk(release) { downloaded, total ->
-                val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                _updateState.value = _updateState.value.copy(
-                    status = UpdateStatus.DOWNLOADING,
-                    downloadProgress = frac,
-                    downloadedBytes = downloaded,
-                    totalBytes = total
-                )
+            val readyFile = state.downloadedApkPath?.let { path ->
+                withContext(Dispatchers.IO) { java.io.File(path).takeIf { it.exists() } }
             }
-            dlResult.onSuccess { apkFile ->
-                _updateState.value = _updateState.value.copy(
-                    status = UpdateStatus.READY_TO_INSTALL,
-                    downloadProgress = 1f,
-                    downloadedBytes = apkFile.length(),
-                    totalBytes = apkFile.length(),
-                    downloadedApkPath = apkFile.absolutePath,
+            if (state.status == UpdateStatus.READY_TO_INSTALL && readyFile != null) {
+                triggerInstallFile(readyFile)
+                return@launch
+            }
+            _updateState.update {
+                it.copy(
+                    status = UpdateStatus.DOWNLOADING,
+                    downloadProgress = 0f,
+                    downloadedBytes = 0L,
+                    totalBytes = release.apkSizeBytes,
                     errorMessage = null
                 )
+            }
+            val dlResult = updateManager.downloadReleaseApk(release) { downloaded, total ->
+                val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                _updateState.update { cur ->
+                    if (cur.status != UpdateStatus.DOWNLOADING) cur else cur.copy(
+                        downloadProgress = frac,
+                        downloadedBytes = downloaded,
+                        totalBytes = total
+                    )
+                }
+            }
+            dlResult.onSuccess { apkFile ->
+                val apkLen = withContext(Dispatchers.IO) { apkFile.length() }
+                _updateState.update {
+                    it.copy(
+                        status = UpdateStatus.READY_TO_INSTALL,
+                        downloadProgress = 1f,
+                        downloadedBytes = apkLen,
+                        totalBytes = apkLen,
+                        downloadedApkPath = apkFile.absolutePath,
+                        errorMessage = null
+                    )
+                }
                 triggerInstallFile(apkFile)
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) {
-                    _updateState.value = _updateState.value.copy(
-                        status = UpdateStatus.AVAILABLE,
-                        downloadProgress = 0f,
-                        downloadedBytes = 0L,
-                        errorMessage = null
-                    )
+                    _updateState.update {
+                        it.copy(
+                            status = UpdateStatus.AVAILABLE,
+                            downloadProgress = 0f,
+                            downloadedBytes = 0L,
+                            errorMessage = null
+                        )
+                    }
                 } else {
                     val msg = err.localizedMessage?.take(120) ?: "下载中断"
-                    _updateState.value = _updateState.value.copy(
-                        status = UpdateStatus.ERROR,
-                        errorMessage = "下载失败：$msg"
-                    )
+                    _updateState.update {
+                        it.copy(
+                            status = UpdateStatus.ERROR,
+                            errorMessage = "下载失败：$msg"
+                        )
+                    }
                     showToast("更新包下载失败：$msg")
                 }
             }
@@ -384,20 +437,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppForegrounded() {
-        playerController.refreshDisplayCapabilities()
+        allowAutoAdvance = true
+        playerController.refreshDisplayCapabilitiesAsync()
+        if (_currentRoute.value is ScreenRoute.Player) {
+            repository.isVideoPlaybackActive = true
+            playerController.resumeFromBackgroundIfNeeded()
+        }
     }
 
     fun onAppBackgrounded() {
+        startPlaybackJob?.cancel()
+        playlistUpgradeJob?.cancel()
+        allowAutoAdvance = false
+        repository.isVideoPlaybackActive = false
+        setQrModalVisible(false)
         val current = _currentRoute.value
         if (current is ScreenRoute.Player) {
-            val pos = playerController.pauseAndSnapshotPosition()
             val dur = playerController.timelineState.value.durationMs
+            val pos = playerController.suspendForBackground()
             if (dur > 0L) {
                 viewModelScope.launch {
                     repository.reportProgress(
                         item = current.item,
                         sourceId = current.selectedSource.id,
-                        streamUrl = current.selectedSource.streamUrl,
+                        streamUrl = current.persistedStreamUrl,
                         positionMs = pos,
                         durationMs = dur,
                         isPaused = true
@@ -415,10 +478,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setQrModalVisible(visible: Boolean) {
+        if (visible == _showQrModal.value) return
         _showQrModal.value = visible
-        if (visible) {
-            startPortal()
-        }
+        pairingJob?.cancel()
+        closePortal()
+        if (visible) startPortal()
     }
 
     fun pingAllServers() {
@@ -427,16 +491,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startPortal() {
-        viewModelScope.launch {
-            runCatching {
+    private fun closePortal() {
+        portalServer?.let { server ->
+            server.revoke()
+            viewModelScope.launch(Dispatchers.IO) { runCatching { server.stop() } }
+        }
+        portalServer = null
+        _portalUrl.value = ""
+        _portalQrBitmap.value = null
+    }
+
+    private fun startPortal() {
+        val server = newPortal()
+        portalServer = server
+        pairingJob = viewModelScope.launch {
+            try {
                 val (url, bmp) = withContext(Dispatchers.IO) {
-                    val resolvedUrl = portalServer.startIfNeeded()
+                    val resolvedUrl = server.startIfNeeded()
                     val qr = LanConfigPortalServer.generateQrBitmap(resolvedUrl, 420)
                     resolvedUrl to qr
                 }
-                _portalUrl.value = url
+                _portalUrl.value = url.substringBefore('#') + " · 配对有效期 5 分钟"
                 _portalQrBitmap.value = bmp
+                delay(com.onetv.core.portal.PairingWindow.LIFETIME_MS)
+                setQrModalVisible(false)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                setQrModalVisible(false)
+                showToast("无法开启局域网快配：${e.message}")
             }
         }
     }
@@ -450,7 +533,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         when (tab) {
             NavTab.LIBRARIES -> refreshResourceWatchHistory(_resourceServerFilterId.value)
             NavTab.SOURCES -> {
-                startPortal()
                 pingAllServers()
             }
             else -> Unit
@@ -458,7 +540,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun navigateTo(route: ScreenRoute) {
-        repository.isVideoPlaybackActive = route is ScreenRoute.Player
+        setQrModalVisible(false)
+        val enteringPlayer = route is ScreenRoute.Player
+        repository.isVideoPlaybackActive = enteringPlayer
+        if (enteringPlayer) {
+            OneTvApp.trimImageMemoryCache(getApplication())
+        }
         routeStack.addLast(route)
         _currentRoute.value = route
     }
@@ -469,81 +556,109 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return true
         }
         if (_showQrModal.value) {
-            _showQrModal.value = false
+            setQrModalVisible(false)
             return true
         }
         val current = _currentRoute.value
         val nextRouteAfterPop = if (routeStack.size > 1) routeStack[routeStack.size - 2] else null
         if (current is ScreenRoute.Player) {
+            startPlaybackJob?.cancel()
+            playlistUpgradeJob?.cancel()
             repository.isVideoPlaybackActive = false
-            val pos = playerController.stopAndSnapshotPosition()
             val dur = playerController.timelineState.value.durationMs
-            val nowMs = System.currentTimeMillis()
-            val effDurMs = if (dur > 0L) dur else current.item.durationMs
-            val pct = if (effDurMs > 0L) {
-                (pos.coerceAtLeast(0L).toFloat() * 100f / effDurMs.toFloat()).coerceIn(0f, 100f)
-            } else current.item.playedPercentage
-            val nearFinished = effDurMs > 60_000L && pos >= effDurMs - 15_000L
-            val updatedSeed = current.item.copy(
-                playbackPositionTicks = pos.coerceAtLeast(0L) * 10_000L,
-                runtimeTicks = if (dur > 0L) dur * 10_000L else current.item.runtimeTicks,
-                playedPercentage = pct,
-                isPlayed = current.item.isPlayed || nearFinished,
-                lastPlayedEpochMs = nowMs
-            )
+            val pos = playerController.stopAndSnapshotPosition()
+            val alreadyStoppedDuringSwitch = pos == 0L && dur == 0L && lastReportedStoppedItemId == current.item.id
+            if (!alreadyStoppedDuringSwitch) {
+                lastReportedStoppedItemId = current.item.id
+                val nowMs = System.currentTimeMillis()
+                val effDurMs = if (dur > 0L) dur else current.item.durationMs
+                val pct = if (effDurMs > 0L) {
+                    (pos.coerceAtLeast(0L).toFloat() * 100f / effDurMs.toFloat()).coerceIn(0f, 100f)
+                } else current.item.playedPercentage
+                val nearFinished = effDurMs > 60_000L && pos >= effDurMs - 15_000L
+                val updatedSeed = current.item.copy(
+                    playbackPositionTicks = pos.coerceAtLeast(0L) * 10_000L,
+                    runtimeTicks = if (dur > 0L) dur * 10_000L else current.item.runtimeTicks,
+                    playedPercentage = pct,
+                    isPlayed = current.item.isPlayed || nearFinished,
+                    lastPlayedEpochMs = nowMs
+                )
 
-            // Optimistically sync DetailScreen immediately (0ms lag, zero stale episode flash!)
-            if (nextRouteAfterPop is ScreenRoute.ItemDetail) {
-                val curDetail = _detailState.value
-                val detailItem = curDetail.item
-                if (detailItem != null) {
-                    if (detailItem.id == updatedSeed.id) {
-                        _detailState.value = curDetail.copy(item = updatedSeed)
-                    } else if (detailItem.type == MediaItemType.SERIES && updatedSeed.seriesId == detailItem.id) {
-                        val patchedEps = curDetail.episodes.map { ep ->
-                            if (ep.id == updatedSeed.id) {
-                                ep.copy(
-                                    playbackPositionTicks = updatedSeed.playbackPositionTicks,
-                                    runtimeTicks = updatedSeed.runtimeTicks.takeIf { it > 0L } ?: ep.runtimeTicks,
-                                    playedPercentage = updatedSeed.playedPercentage,
-                                    isPlayed = ep.isPlayed || nearFinished,
-                                    lastPlayedEpochMs = nowMs
-                                )
-                            } else ep
+                // Optimistically sync DetailScreen immediately (0ms lag, zero stale episode flash!)
+                if (nextRouteAfterPop is ScreenRoute.ItemDetail) {
+                    val curDetail = _detailState.value
+                    val detailItem = curDetail.item
+                    if (detailItem != null) {
+                        if (detailItem.id == updatedSeed.id) {
+                            _detailState.value = curDetail.copy(item = updatedSeed)
+                        } else if (detailItem.type == MediaItemType.SERIES && updatedSeed.seriesId == detailItem.id) {
+                            val patchedEps = curDetail.episodes.map { ep ->
+                                if (ep.id == updatedSeed.id) {
+                                    ep.copy(
+                                        playbackPositionTicks = updatedSeed.playbackPositionTicks,
+                                        runtimeTicks = updatedSeed.runtimeTicks.takeIf { it > 0L } ?: ep.runtimeTicks,
+                                        playedPercentage = updatedSeed.playedPercentage,
+                                        isPlayed = ep.isPlayed || nearFinished,
+                                        lastPlayedEpochMs = nowMs
+                                    )
+                                } else ep
+                            }
+                            val epIdx = patchedEps.indexOfFirst { it.id == updatedSeed.id }
+                            val nextTarget = when {
+                                epIdx >= 0 && nearFinished && epIdx + 1 < patchedEps.size -> patchedEps[epIdx + 1]
+                                epIdx >= 0 -> patchedEps[epIdx]
+                                else -> updatedSeed
+                            }
+                            _detailState.value = curDetail.copy(
+                                episodes = patchedEps,
+                                resumeTargetEpisode = nextTarget
+                            )
                         }
-                        val epIdx = patchedEps.indexOfFirst { it.id == updatedSeed.id }
-                        val nextTarget = when {
-                            epIdx >= 0 && nearFinished && epIdx + 1 < patchedEps.size -> patchedEps[epIdx + 1]
-                            epIdx >= 0 -> patchedEps[epIdx]
-                            else -> updatedSeed
-                        }
-                        _detailState.value = curDetail.copy(
-                            episodes = patchedEps,
-                            resumeTargetEpisode = nextTarget
-                        )
                     }
                 }
-            }
 
-            viewModelScope.launch {
-                repository.reportStop(
-                    item = current.item,
-                    sourceId = current.selectedSource.id,
-                    streamUrl = current.selectedSource.streamUrl,
-                    positionMs = pos,
-                    durationMs = dur
-                )
-                if (nextRouteAfterPop is ScreenRoute.ItemDetail) {
-                    loadItemDetailInternal(updatedSeed, showSpinner = false)
+                val stopReportJob = viewModelScope.launch {
+                    repository.reportStop(
+                        item = current.item,
+                        sourceId = current.selectedSource.id,
+                        streamUrl = current.persistedStreamUrl,
+                        positionMs = pos,
+                        durationMs = dur
+                    )
+                    // refreshHome(silent = true) already synchronizes _resourceWatchHistory when scope matches!
+                    refreshHome(silent = true)
                 }
-                refreshResourceWatchHistory(_resourceServerFilterId.value)
-                refreshHome(silent = true)
+                if (nextRouteAfterPop is ScreenRoute.ItemDetail) {
+                    openDetailJob?.cancel()
+                    openDetailJob = viewModelScope.launch {
+                        stopReportJob.join()
+                        if (_currentRoute.value is ScreenRoute.ItemDetail) {
+                            loadItemDetailInternal(updatedSeed, showSpinner = false)
+                        }
+                    }
+                }
             }
         }
         if (routeStack.size > 1) {
             routeStack.removeLast()
             val prev = routeStack.last()
             _currentRoute.value = prev
+            // Restore previous DetailScreen state if returning to a different ItemDetail (e.g. Detail A -> Search -> Detail B -> Back -> Back)
+            if (prev is ScreenRoute.ItemDetail && current !is ScreenRoute.Player) {
+                val targetId = prev.item.seriesId?.takeIf { prev.item.type == MediaItemType.EPISODE } ?: prev.item.id
+                val curId = _detailState.value.item?.id
+                if (curId != targetId && curId != prev.item.id) {
+                    val cached = detailStateCache[targetId] ?: detailStateCache[prev.item.id]
+                    if (cached != null) {
+                        _detailState.value = cached
+                    } else {
+                        openDetailJob?.cancel()
+                        openDetailJob = viewModelScope.launch {
+                            loadItemDetailInternal(prev.item, showSpinner = true)
+                        }
+                    }
+                }
+            }
             return true
         }
         return false
@@ -562,7 +677,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshResourceWatchHistory(filterServerId: String? = _resourceServerFilterId.value) {
-        viewModelScope.launch {
+        resourceHistoryJob?.cancel()
+        resourceHistoryJob = viewModelScope.launch {
             _resourceWatchHistory.value = repository.loadUnifiedWatchHistoryForServers(filterServerId)
         }
     }
@@ -583,7 +699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (hasLocalVideoStoragePermission()) return
         if (!forcePrompt && localPermissionPromptedThisSession) return
         localPermissionPromptedThisSession = true
-        _localStoragePermissionRequestId.value += 1
+        _localStoragePermissionEvents.trySend(Unit)
     }
 
     fun onLocalStoragePermissionResult(granted: Boolean) {
@@ -637,7 +753,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeCatalogLibrary = library
         navigateTo(ScreenRoute.LibraryCatalog(library))
         reloadLibraryCatalog(library, _activeCatalogSort.value, _activeCatalogFilter.value)
-        viewModelScope.launch {
+        libraryHistoryJob?.cancel()
+        libraryHistoryJob = viewModelScope.launch {
             _libraryWatchHistory.value = repository.loadLibraryWatchHistory(library)
         }
     }
@@ -747,19 +864,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return false
     }
 
-    private fun formatEpisodeCode(ep: MediaItemModel, fallbackIndex: Int? = null): String {
-        val epNum = ep.indexNumber ?: fallbackIndex
-        val sNum = ep.parentIndexNumber
-        return when {
-            sNum != null && epNum != null -> "S${sNum}E${epNum}"
-            epNum != null -> "第${epNum}集"
-            else -> ""
+    private fun publishDetailState(state: DetailScreenState) {
+        _detailState.value = state
+        state.item?.id?.takeIf { it.isNotBlank() }?.let { id ->
+            detailStateCache[id] = state
         }
     }
 
     fun openItemDetail(item: MediaItemModel) {
         navigateTo(ScreenRoute.ItemDetail(item))
         openDetailJob?.cancel()
+        seasonLoadJob?.cancel()
         openDetailJob = viewModelScope.launch {
             loadItemDetailInternal(item, showSpinner = true)
         }
@@ -801,21 +916,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> epDetail
                 }
 
-                _detailState.value = DetailScreenState(
-                    isLoading = false,
-                    item = seriesDetail,
-                    seasons = seasons,
-                    selectedSeasonId = matchedSeason?.id,
-                    episodes = episodes,
-                    selectedSourceIndex = 0,
-                    resumeTargetEpisode = targetEp
+                publishDetailState(
+                    DetailScreenState(
+                        isLoading = false,
+                        item = seriesDetail,
+                        seasons = seasons,
+                        selectedSeasonId = matchedSeason?.id,
+                        episodes = episodes,
+                        selectedSourceIndex = 0,
+                        resumeTargetEpisode = targetEp
+                    )
                 )
                 return
             } else {
-                _detailState.value = DetailScreenState(
-                    isLoading = false,
-                    item = epDetail,
-                    selectedSourceIndex = 0
+                publishDetailState(
+                    DetailScreenState(
+                        isLoading = false,
+                        item = epDetail,
+                        selectedSourceIndex = 0
+                    )
                 )
                 return
             }
@@ -866,20 +985,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?: episodes.firstOrNull()
             }
 
-            _detailState.value = DetailScreenState(
-                isLoading = false,
-                item = detailed,
-                seasons = seasons,
-                selectedSeasonId = selectedSeason?.id,
-                episodes = episodes,
-                selectedSourceIndex = 0,
-                resumeTargetEpisode = targetEp
+            publishDetailState(
+                DetailScreenState(
+                    isLoading = false,
+                    item = detailed,
+                    seasons = seasons,
+                    selectedSeasonId = selectedSeason?.id,
+                    episodes = episodes,
+                    selectedSourceIndex = 0,
+                    resumeTargetEpisode = targetEp
+                )
             )
         } else {
-            _detailState.value = DetailScreenState(
-                isLoading = false,
-                item = detailed,
-                selectedSourceIndex = 0
+            publishDetailState(
+                DetailScreenState(
+                    isLoading = false,
+                    item = detailed,
+                    selectedSourceIndex = 0
+                )
             )
         }
     }
@@ -887,25 +1010,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectSeasonInDetail(seasonId: String) {
         val current = _detailState.value
         val series = current.item ?: return
-        _detailState.value = current.copy(selectedSeasonId = seasonId)
-        viewModelScope.launch {
+        publishDetailState(current.copy(selectedSeasonId = seasonId))
+        seasonLoadJob?.cancel()
+        seasonLoadJob = viewModelScope.launch {
             val eps = repository.loadEpisodes(series.id, series.serverId, seasonId)
                 .map { mergeWithLocalProgress(it) }
-            _detailState.value = _detailState.value.copy(episodes = eps)
+            val latest = _detailState.value
+            if (latest.item?.id == series.id && latest.selectedSeasonId == seasonId) {
+                publishDetailState(latest.copy(episodes = eps))
+            }
         }
     }
 
     fun selectMediaSourceInDetail(index: Int) {
-        _detailState.value = _detailState.value.copy(selectedSourceIndex = index)
+        publishDetailState(_detailState.value.copy(selectedSourceIndex = index))
     }
 
     fun toggleDetailFavorite() {
         val item = _detailState.value.item ?: return
         viewModelScope.launch {
             if (repository.toggleFavorite(item)) {
-                _detailState.value = _detailState.value.copy(
-                    item = item.copy(isFavorite = !item.isFavorite)
-                )
+                val cur = _detailState.value
+                if (cur.item?.id == item.id) {
+                    publishDetailState(cur.copy(item = cur.item.copy(isFavorite = !item.isFavorite)))
+                }
             }
         }
     }
@@ -914,9 +1042,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val item = _detailState.value.item ?: return
         viewModelScope.launch {
             if (repository.togglePlayed(item)) {
-                _detailState.value = _detailState.value.copy(
-                    item = item.copy(isPlayed = !item.isPlayed)
-                )
+                val cur = _detailState.value
+                if (cur.item?.id == item.id) {
+                    publishDetailState(cur.copy(item = cur.item.copy(isPlayed = !item.isPlayed)))
+                }
             }
         }
     }
@@ -936,19 +1065,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         item: MediaItemModel,
         sourceIndex: Int = 0,
         episodePlaylist: List<MediaItemModel> = emptyList(),
-        fromBeginning: Boolean = false
+        fromBeginning: Boolean = false,
+        overrideStartPositionMs: Long? = null
     ) {
         startPlaybackJob?.cancel()
+        playlistUpgradeJob?.cancel()
         startPlaybackJob = viewModelScope.launch {
-            startPlaybackInternal(item, sourceIndex, episodePlaylist, fromBeginning)
+            startPlaybackInternal(item, sourceIndex, episodePlaylist, fromBeginning, overrideStartPositionMs)
         }
+    }
+
+    fun switchPlaybackSourceVersion(sourceIndex: Int) {
+        val current = _currentRoute.value as? ScreenRoute.Player ?: return
+        val curPos = playerController.timelineState.value.positionMs.coerceAtLeast(0L)
+        startPlayback(
+            item = current.item,
+            sourceIndex = sourceIndex,
+            episodePlaylist = current.episodePlaylist,
+            fromBeginning = false,
+            overrideStartPositionMs = curPos
+        )
     }
 
     private suspend fun startPlaybackInternal(
         item: MediaItemModel,
         sourceIndex: Int,
         episodePlaylist: List<MediaItemModel>,
-        fromBeginning: Boolean
+        fromBeginning: Boolean,
+        overrideStartPositionMs: Long? = null
     ) {
         val rawLoaded = if (item.mediaSources.isEmpty() ||
             (item.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
@@ -999,14 +1143,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         // Resolve port-independent SMB logical URIs (and legacy cached loopback URLs) onto active SMB proxy
-        val source = withContext(Dispatchers.IO) { repository.resolvePlayableSource(rawSource) }
+        val source = withContext(Dispatchers.IO) { repository.resolvePlayableSource(rawSource, fullItem.serverId) }
         val persistedStreamUrl = rawSource.streamUrl
+        lastReportedStoppedItemId = null
 
         var activePlaylist = episodePlaylist
         var activeEpIdx = activePlaylist.indexOfFirst { it.id == fullItem.id }
         val playerRoute = ScreenRoute.Player(
             item = fullItem,
             selectedSource = source,
+            persistedStreamUrl = persistedStreamUrl,
             episodePlaylist = activePlaylist,
             currentEpisodeIndex = activeEpIdx
         )
@@ -1025,7 +1171,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activePlaylist.mapNotNull { it.parentIndexNumber }.distinct().size > 1)
 
         if (needsFullSeriesUpgrade) {
-            viewModelScope.launch {
+            playlistUpgradeJob?.cancel()
+            playlistUpgradeJob = viewModelScope.launch {
                 val allSeriesEps = repository.loadEpisodes(
                     seriesId = fullItem.seriesId!!,
                     serverId = fullItem.serverId,
@@ -1064,6 +1211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val outroSec = skipCfg?.outroSkipSec ?: settings.defaultOutroSkipSec
         val rawResumeMs = fullItem.resumePositionMs
         val startPos = when {
+            overrideStartPositionMs != null -> overrideStartPositionMs.coerceAtLeast(0L)
             fromBeginning -> 0L
             fullItem.durationMs > 60_000L && rawResumeMs >= fullItem.durationMs - 10_000L -> 0L
             else -> rawResumeMs
@@ -1082,7 +1230,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        playerController.onEpisodeEndedOrOutroReached = {
+        lateinit var endedCallback: () -> Unit
+        endedCallback = {
             viewModelScope.launch {
                 val completedDur = playerController.timelineState.value.durationMs.coerceAtLeast(fullItem.durationMs)
                 if (completedDur > 0L) {
@@ -1094,7 +1243,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         durationMs = completedDur
                     )
                 }
-                if (settingsStore.settings.value.autoPlayNextEpisode &&
+                if (allowAutoAdvance && playerController.onEpisodeEndedOrOutroReached === endedCallback &&
+                    settingsStore.settings.value.autoPlayNextEpisode &&
                     activeEpIdx >= 0 &&
                     activeEpIdx + 1 < activePlaylist.size
                 ) {
@@ -1107,7 +1257,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        repository.reportStart(fullItem, source.id, persistedStreamUrl, startPos)
+        playerController.onEpisodeEndedOrOutroReached = endedCallback
+        viewModelScope.launch { repository.reportStart(fullItem, source.id, persistedStreamUrl, startPos) }
         playerController.playMedia(
             streamUrl = source.streamUrl,
             headers = source.httpHeaders,
@@ -1128,16 +1279,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showToast("当前已是第一集")
             return
         }
-        val pos = playerController.stopAndSnapshotPosition()
         val dur = playerController.timelineState.value.durationMs
-        viewModelScope.launch {
-            repository.reportStop(
-                item = current.item,
-                sourceId = current.selectedSource.id,
-                streamUrl = current.selectedSource.streamUrl,
-                positionMs = pos,
-                durationMs = dur
-            )
+        val pos = playerController.stopAndSnapshotPosition()
+        if (!(pos == 0L && dur == 0L && lastReportedStoppedItemId == current.item.id)) {
+            lastReportedStoppedItemId = current.item.id
+            viewModelScope.launch {
+                repository.reportStop(
+                    item = current.item,
+                    sourceId = current.selectedSource.id,
+                    streamUrl = current.persistedStreamUrl,
+                    positionMs = pos,
+                    durationMs = dur
+                )
+            }
         }
         val prevEp = current.episodePlaylist[idx - 1]
         val epCode = formatEpisodeCode(prevEp, idx)
@@ -1153,16 +1307,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showToast("当前已是最后一集")
             return
         }
-        val pos = playerController.stopAndSnapshotPosition()
         val dur = playerController.timelineState.value.durationMs
-        viewModelScope.launch {
-            repository.reportStop(
-                item = current.item,
-                sourceId = current.selectedSource.id,
-                streamUrl = current.selectedSource.streamUrl,
-                positionMs = pos,
-                durationMs = dur
-            )
+        val pos = playerController.stopAndSnapshotPosition()
+        if (!(pos == 0L && dur == 0L && lastReportedStoppedItemId == current.item.id)) {
+            lastReportedStoppedItemId = current.item.id
+            viewModelScope.launch {
+                repository.reportStop(
+                    item = current.item,
+                    sourceId = current.selectedSource.id,
+                    streamUrl = current.persistedStreamUrl,
+                    positionMs = pos,
+                    durationMs = dur
+                )
+            }
         }
         val nextEp = current.episodePlaylist[idx + 1]
         val epCode = formatEpisodeCode(nextEp, idx + 2)
@@ -1174,16 +1331,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectEpisodeFromPlayer(targetEp: MediaItemModel) {
         val current = _currentRoute.value as? ScreenRoute.Player ?: return
         if (targetEp.id == current.item.id) return
-        val pos = playerController.stopAndSnapshotPosition()
         val dur = playerController.timelineState.value.durationMs
-        viewModelScope.launch {
-            repository.reportStop(
-                item = current.item,
-                sourceId = current.selectedSource.id,
-                streamUrl = current.selectedSource.streamUrl,
-                positionMs = pos,
-                durationMs = dur
-            )
+        val pos = playerController.stopAndSnapshotPosition()
+        if (!(pos == 0L && dur == 0L && lastReportedStoppedItemId == current.item.id)) {
+            lastReportedStoppedItemId = current.item.id
+            viewModelScope.launch {
+                repository.reportStop(
+                    item = current.item,
+                    sourceId = current.selectedSource.id,
+                    streamUrl = current.persistedStreamUrl,
+                    positionMs = pos,
+                    durationMs = dur
+                )
+            }
         }
         val epCode = formatEpisodeCode(targetEp)
         val label = listOf(epCode, targetEp.title).filter { it.isNotBlank() }.joinToString(" ")
@@ -1219,6 +1379,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSearchQuery(q: String, serverFilterId: String? = _searchServerFilterId.value) {
         _searchQuery.value = q
         _searchServerFilterId.value = serverFilterId
+        instantSearchJob?.cancel()
         searchJob?.cancel()
         val trimmed = q.trim()
         if (trimmed.isEmpty()) {
@@ -1226,10 +1387,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _searchResults.value = emptyList()
             return
         }
-        // Instant <3ms local Pinyin & English word acronym search on every keystroke!
-        val instantHits = repository.instantLocalSearch(trimmed, serverFilterId)
-        if (instantHits.isNotEmpty()) {
-            _searchResults.value = instantHits
+        // Run local Pinyin/acronym search off the Main thread so large catalogs never drop a D-Pad keyframe!
+        instantSearchJob = viewModelScope.launch {
+            val instantHits = withContext(Dispatchers.Default) {
+                repository.instantLocalSearch(trimmed, serverFilterId)
+            }
+            if (_searchQuery.value.trim() == trimmed && instantHits.isNotEmpty()) {
+                _searchResults.value = instantHits
+            }
         }
         searchJob = viewModelScope.launch {
             _isSearching.value = true
@@ -1277,8 +1442,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val existing = existingId?.let { id -> settingsStore.servers.value.firstOrNull { it.id == id } }
-            // Keep existing token/password when editing remark or URL without re-typing password
-            if (existing != null && password.isBlank() && existing.accessToken.isNotBlank()) {
+            // Keep existing token when editing remark or URL without changing username or re-typing password
+            val sameUsername = username.isBlank() || username.trim().equals(existing?.username, ignoreCase = true)
+            if (existing != null && password.isBlank() && sameUsername && existing.accessToken.isNotBlank()) {
                 val normalizedUrl = url.trim().trimEnd('/').let { raw ->
                     if (raw.isBlank()) existing.baseUrl
                     else if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) "http://$raw"
@@ -1310,9 +1476,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         type = type,
                         baseUrl = auth.resolvedBaseUrl,
                         username = username.trim(),
-                        password = password,
+                        password = "",
                         accessToken = auth.accessToken,
                         userId = auth.userId,
+                        deviceId = auth.deviceId,
                         isDefaultHome = existing?.isDefaultHome ?: settingsStore.servers.value.isEmpty(),
                         hiddenLibraryIds = existing?.hiddenLibraryIds.orEmpty(),
                         sortOrder = existing?.sortOrder ?: settingsStore.servers.value.size
@@ -1362,6 +1529,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_resourceServerFilterId.value == serverId) {
             _resourceServerFilterId.value = null
         }
+        if (_searchServerFilterId.value == serverId) {
+            _searchServerFilterId.value = null
+        }
         refreshHome()
     }
 
@@ -1376,14 +1546,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         refreshHomeJob?.cancel()
         openDetailJob?.cancel()
+        seasonLoadJob?.cancel()
+        resourceHistoryJob?.cancel()
+        libraryHistoryJob?.cancel()
+        playlistUpgradeJob?.cancel()
+        instantSearchJob?.cancel()
+        searchJob?.cancel()
         startPlaybackJob?.cancel()
         catalogLoadJob?.cancel()
         catalogLoadMoreJob?.cancel()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
-        portalServer.stop()
+        pairingJob?.cancel()
+        portalServer?.let { server ->
+            server.revoke()
+            runCatching { server.stop() }
+        }
+        portalServer = null
         repository.close()
         playerController.release()
+        settingsStore.flush(800L)
         super.onCleared()
     }
 

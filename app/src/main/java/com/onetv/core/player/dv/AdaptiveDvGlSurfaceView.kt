@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import android.view.Surface
+import android.view.SurfaceHolder
 import com.onetv.model.DynamicRangeType
 import com.onetv.model.GpuSamplerMode
 import com.onetv.model.VideoAspectMode
@@ -50,12 +51,20 @@ class AdaptiveDvGlSurfaceView(
     @Volatile
     private var isDetached: Boolean = false
 
+    @Volatile
+    private var selected10BitConfig: Boolean = false
+
+    private val pendingSupersededLock = Any()
+    private val pendingSupersededSurfaces = mutableListOf<Pair<Surface?, SurfaceTexture?>>()
+
     init {
         setEGLContextClientVersion(3)
         preserveEGLContextOnPause = true
 
         val dm = resources.displayMetrics
-        if (dm.widthPixels > 2048 || dm.heightPixels > 1152) {
+        if (sessionBridge.playerSettings.maliPerformanceCap1080p &&
+            (dm.widthPixels > 2048 || dm.heightPixels > 1152)
+        ) {
             holder.setFixedSize(1920, 1080)
         }
 
@@ -71,7 +80,7 @@ class AdaptiveDvGlSurfaceView(
                 nativeWindow: Any
             ): EGLSurface {
                 eglBt2020PqActive = false
-                if (wantHdr10Surface && sessionBridge.hardwareCaps.glOsdSupportsTrueHdr10Output) {
+                if (wantHdr10Surface && selected10BitConfig && sessionBridge.hardwareCaps.glOsdSupportsTrueHdr10Output) {
                     val eglExts = runCatching {
                         EGL14.eglQueryString(
                             EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY),
@@ -108,16 +117,29 @@ class AdaptiveDvGlSurfaceView(
             sessionBridge = sessionBridge,
             surfaceTexHandler = surfaceTexHandler,
             isHdrSurfaceActiveProvider = { eglBt2020PqActive },
+            isDetachedProvider = { isDetached },
             requestGlRender = { requestRender() },
-            onSurfaceCreatedCallback = { newSurface, oldSurface, oldSurfaceTex ->
+            onSurfaceCreatedCallback = { newSurface, newSurfaceTex, oldSurface, oldSurfaceTex ->
+                val oldPair = if (oldSurface != null && oldSurface !== newSurface) {
+                    (oldSurface to oldSurfaceTex).also { pair ->
+                        synchronized(pendingSupersededLock) { pendingSupersededSurfaces.add(pair) }
+                    }
+                } else null
                 mainHandler.post {
-                    if (oldSurface != null && oldSurface !== newSurface) {
-                        onDecoderSurfaceDestroyed(oldSurface)
-                        runCatching { oldSurface.release() }
-                        runCatching { oldSurfaceTex?.release() }
+                    if (oldPair != null) {
+                        val removed = synchronized(pendingSupersededLock) {
+                            pendingSupersededSurfaces.remove(oldPair)
+                        }
+                        if (removed) {
+                            onDecoderSurfaceDestroyed(oldPair.first)
+                            runCatching { oldPair.first?.release() }
+                            runCatching { oldPair.second?.release() }
+                        }
                     }
                     if (isDetached) {
                         runCatching { newSurface.release() }
+                        runCatching { newSurfaceTex.setOnFrameAvailableListener(null) }
+                        runCatching { newSurfaceTex.release() }
                     } else {
                         onDecoderSurfaceReady(newSurface)
                     }
@@ -128,7 +150,15 @@ class AdaptiveDvGlSurfaceView(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    private var lastAppliedFrameRate: Float = 0f
+    private var lastAppliedFrameRate: Float = -1f
+    private var pendingFrameRate: Float = 0f
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        super.surfaceCreated(holder)
+        if (pendingFrameRate > 0f) {
+            applyFrameRateToSurface(pendingFrameRate)
+        }
+    }
 
     fun notifyFramePts(presentationTimeUs: Long, releaseTimeNs: Long) {
         glRenderer.notifyIncomingFramePts(presentationTimeUs, releaseTimeNs)
@@ -141,8 +171,13 @@ class AdaptiveDvGlSurfaceView(
     fun setVideoFrameRate(fps: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         val normalized = if (fps in 15f..120f) fps else 0f
-        if (abs(normalized - lastAppliedFrameRate) < 0.05f) return
-        lastAppliedFrameRate = normalized
+        pendingFrameRate = normalized
+        applyFrameRateToSurface(normalized)
+    }
+
+    private fun applyFrameRateToSurface(normalized: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (lastAppliedFrameRate >= 0f && abs(normalized - lastAppliedFrameRate) < 0.05f) return
         runCatching {
             val surf = holder.surface ?: return
             if (!surf.isValid) return
@@ -156,6 +191,7 @@ class AdaptiveDvGlSurfaceView(
             } else {
                 surf.setFrameRate(normalized, compat)
             }
+            lastAppliedFrameRate = normalized
         }
     }
 
@@ -171,23 +207,38 @@ class AdaptiveDvGlSurfaceView(
         val detachedPair = glRenderer.takeOwnedSurfaceForRelease()
         val oldSurface = detachedPair.first
         val oldSurfaceTex = detachedPair.second
+        val drainedSuperseded = synchronized(pendingSupersededLock) {
+            val copy = pendingSupersededSurfaces.toList()
+            pendingSupersededSurfaces.clear()
+            copy
+        }
         runCatching { oldSurfaceTex?.setOnFrameAvailableListener(null) }
-        runCatching { surfaceTexThread.quitSafely() }
+        // Detach decoder surface before joining GLThread, then release SurfaceTextures only AFTER GLThread stops!
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            for ((supSurf, _) in drainedSuperseded) {
+                onDecoderSurfaceDestroyed(supSurf)
+            }
             onDecoderSurfaceDestroyed(oldSurface)
-            runCatching { oldSurface?.release() }
-            runCatching { oldSurfaceTex?.release() }
         } else {
             mainHandler.post {
+                for ((supSurf, _) in drainedSuperseded) {
+                    onDecoderSurfaceDestroyed(supSurf)
+                }
                 onDecoderSurfaceDestroyed(oldSurface)
-                runCatching { oldSurface?.release() }
-                runCatching { oldSurfaceTex?.release() }
             }
         }
         super.onDetachedFromWindow()
+        runCatching { surfaceTexThread.quitSafely() }
+        for ((supSurf, supTex) in drainedSuperseded) {
+            runCatching { supSurf?.release() }
+            runCatching { supTex?.release() }
+        }
+        runCatching { oldSurface?.release() }
+        runCatching { oldSurfaceTex?.release() }
     }
 
     private fun chooseBestConfig(egl: EGL10, display: EGLDisplay, prefer10Bit: Boolean): EGLConfig {
+        selected10BitConfig = false
         if (prefer10Bit && sessionBridge.hardwareCaps.glOsdSupportsTrueHdr10Output) {
             val attrs10Bit = intArrayOf(
                 EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
@@ -202,6 +253,7 @@ class AdaptiveDvGlSurfaceView(
             if (egl.eglChooseConfig(display, attrs10Bit, configs, 1, numConfig) &&
                 numConfig[0] > 0 && configs[0] != null
             ) {
+                selected10BitConfig = true
                 return configs[0]!!
             }
         }
@@ -239,6 +291,8 @@ class AdaptiveDvGlSurfaceView(
 
 private class BakeShaderHandles(val programId: Int) {
     val uRpuLutTexLoc = GLES30.glGetUniformLocation(programId, "uRpuLutTex")
+    val uMmrTexLoc = GLES30.glGetUniformLocation(programId, "uMmrTex")
+    val uSliceZLoc = GLES30.glGetUniformLocation(programId, "uSliceZ")
     val uPipelineModeLoc = GLES30.glGetUniformLocation(programId, "uPipelineMode")
     val uUseLutLoc = GLES30.glGetUniformLocation(programId, "uUseLut")
     val uMmrFlagsLoc = GLES30.glGetUniformLocation(programId, "uMmrFlags")
@@ -266,19 +320,22 @@ private class VideoFastShaderHandles(
     val uBakedLutTexLoc = GLES30.glGetUniformLocation(programId, "uBakedLutTex")
     val uPipelineModeLoc = GLES30.glGetUniformLocation(programId, "uPipelineMode")
     val uSwapChromaLoc = GLES30.glGetUniformLocation(programId, "uSwapChroma")
+    val uDitherScaleLoc = GLES30.glGetUniformLocation(programId, "uDitherScale")
 }
 
 private class DoviGlShaderRenderer(
     private val sessionBridge: DoviSessionBridge,
     private val surfaceTexHandler: Handler,
     private val isHdrSurfaceActiveProvider: () -> Boolean,
+    private val isDetachedProvider: () -> Boolean,
     private val requestGlRender: () -> Unit,
-    private val onSurfaceCreatedCallback: (newSurface: Surface, oldSurface: Surface?, oldSurfaceTex: SurfaceTexture?) -> Unit
+    private val onSurfaceCreatedCallback: (newSurface: Surface, newSurfaceTex: SurfaceTexture, oldSurface: Surface?, oldSurfaceTex: SurfaceTexture?) -> Unit
 ) : GLSurfaceView.Renderer, SurfaceTexture.OnFrameAvailableListener {
 
     private val surfaceLock = Any()
     private var oesTexId: Int = 0
     private var lutTexId: Int = 0
+    private var mmrTexId: Int = 0
     private var bakedLutTexId: Int = 0
     private var bakeFboId: Int = 0
     private var videoQuadVboId: Int = 0
@@ -301,15 +358,14 @@ private class DoviGlShaderRenderer(
 
     private var hasValidFrame: Boolean = false
     private var lastLatchedBufferTsNs: Long = -1L
-    private var latchedPtsUs: Long = 0L
+    private var latchedPtsUs: Long = -1L
     private var cachedRpuMeta: DoviFrameMetadata? = null
     private var smoothedPeakNits: Float = 0f
 
     // Exact releaseTimeNs / mediaPtsNs -> (presentationTimeUs, releaseTimeNs) mapping table
-    // Supports both standard CLOCK_MONOTONIC SurfaceTexture timestamps and Amlogic OMX PTS-stamped textures!
     private val ptsMapCapacity = 64
     private val releaseNsRing = LongArray(ptsMapCapacity)
-    private val mediaPtsUsRing = LongArray(ptsMapCapacity)
+    private val mediaPtsUsRing = LongArray(ptsMapCapacity) { -1L }
     private var ptsWriteIdx = 0
     private val ptsMapLock = Any()
 
@@ -350,8 +406,8 @@ private class DoviGlShaderRenderer(
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
 
-    private val fullThreeRowInitBuffer: FloatBuffer = ByteBuffer
-        .allocateDirect(DoviColorMatrices.LUT_SIZE * 3 * 4 * 4)
+    private val mmrUploadBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(DoviColorMatrices.MMR_FLOATS * 4)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
 
@@ -423,7 +479,7 @@ private class DoviGlShaderRenderer(
                         }
                     }
                     val pUs = mediaPtsUsRing[i]
-                    if (pUs > 0L) {
+                    if (pUs >= 0L) {
                         val diffPts = abs(pUs * 1000L - bufferTimestampNs)
                         if (diffPts < bestPtsDiff) {
                             bestPtsDiff = diffPts
@@ -431,12 +487,12 @@ private class DoviGlShaderRenderer(
                         }
                     }
                 }
-                if (bestRelIdx >= 0 && bestRelDiff <= 2_500_000L) {
+                if (bestRelIdx >= 0 && bestRelDiff <= 12_000_000L) {
                     out[0] = mediaPtsUsRing[bestRelIdx]
                     out[1] = releaseNsRing[bestRelIdx]
                     return
                 }
-                if (bestPtsIdx >= 0 && bestPtsDiff <= 2_500_000L) {
+                if (bestPtsIdx >= 0 && bestPtsDiff <= 12_000_000L) {
                     out[0] = mediaPtsUsRing[bestPtsIdx]
                     out[1] = releaseNsRing[bestPtsIdx]
                     return
@@ -473,10 +529,17 @@ private class DoviGlShaderRenderer(
         val extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS).orEmpty()
         val extSupported = extensions.contains("GL_EXT_YUV_target")
 
+        // Release prior GL programs if onSurfaceCreated is re-invoked on an existing EGL context
+        bakeProgram?.let { GLES30.glDeleteProgram(it.programId) }
+        fastExtYuvProgram?.let { GLES30.glDeleteProgram(it.programId) }
+        fastOesFallbackProgram?.let { GLES30.glDeleteProgram(it.programId) }
+        bakeProgram = null
+        fastExtYuvProgram = null
+        fastOesFallbackProgram = null
+
         val bakePid = buildProgram(BAKE_VERTEX_SHADER, BAKE_FRAGMENT_SHADER)
         bakeProgram = if (bakePid != 0) BakeShaderHandles(bakePid) else null
 
-        fastExtYuvProgram = null
         if (extSupported) {
             val pid = buildProgram(VIDEO_VERTEX_SHADER, VIDEO_FRAGMENT_SHADER_EXT_YUV)
             if (pid != 0) {
@@ -561,11 +624,14 @@ private class DoviGlShaderRenderer(
                         pendingFrames.set(0)
                     }
                 }
+            }.onFailure {
+                // Prevent endless render spin if updateTexImage() fails after surface teardown
+                pendingFrames.set(0)
             }
         }
 
         val settings = sessionBridge.playerSettings
-        val videoHandles = pickActiveVideoProgram(GpuSamplerMode.AUTO) ?: return
+        val videoHandles = pickActiveVideoProgram(settings.gpuSamplerMode) ?: return
 
         val telemetry = sessionBridge.telemetry.value
         if (telemetry.glExtYuvTargetActive != videoHandles.isExtYuv) {
@@ -576,11 +642,12 @@ private class DoviGlShaderRenderer(
         val pipelineMode = when {
             strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10 ||
                 strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR -> 0
-            telemetry.streamDetectedRange == DynamicRangeType.HLG -> 2
+            telemetry.streamDetectedRange == DynamicRangeType.HLG ||
+                telemetry.detectedDvCompatId == 4 -> 2
             else -> 1
         }
 
-        val ptsUs = if (latchedPtsUs > 0L) latchedPtsUs else latestFallbackPtsUs.get()
+        val ptsUs = if (latchedPtsUs >= 0L) latchedPtsUs else latestFallbackPtsUs.get()
         val rpuMeta = cachedRpuMeta ?: sessionBridge.findMetadataForPts(ptsUs)
             ?: DoviColorMatrices.defaultProfile5Metadata(ptsUs)
 
@@ -590,16 +657,21 @@ private class DoviGlShaderRenderer(
             lutNeedsBake = true
         }
         if (rpuMeta.mmrPackedRow != null && rpuMeta.mmrPackedRow !== lastUploadedMmrRef) {
-            uploadMmrRow2(rpuMeta.mmrPackedRow)
+            uploadMmrTexture(rpuMeta.mmrPackedRow)
             lastUploadedMmrRef = rpuMeta.mmrPackedRow
             lutNeedsBake = true
         }
 
         val desiredPeakNits = rpuMeta.stabilizedTonemapPeakNits
-        smoothedPeakNits = when {
-            smoothedPeakNits <= 0f || rpuMeta.sceneRefreshFlag || abs(desiredPeakNits - smoothedPeakNits) < 5f ->
-                desiredPeakNits
-            else -> smoothedPeakNits + (desiredPeakNits - smoothedPeakNits) * 0.08f
+        if (smoothedPeakNits <= 0f || newFrameLatched) {
+            smoothedPeakNits = when {
+                smoothedPeakNits <= 0f || rpuMeta.sceneRefreshFlag || abs(desiredPeakNits - smoothedPeakNits) < 5f ->
+                    desiredPeakNits
+                else -> smoothedPeakNits + (desiredPeakNits - smoothedPeakNits) * 0.08f
+            }
+            if (newFrameLatched && pipelineMode == 0) {
+                sessionBridge.reportDisplayedSceneLuminance(rpuMeta.effectiveMaxNits, rpuMeta.effectiveAvgNits)
+            }
         }
 
         val outputHdr10 = if (
@@ -608,16 +680,16 @@ private class DoviGlShaderRenderer(
         ) 1 else 0
 
         val targetPeak = if (outputHdr10 == 1) {
-            settings.hdrTargetPeakNits
+            settings.hdrTargetPeakNits.coerceIn(200f, 4000f)
         } else {
-            203f
+            settings.sdrTargetPeakNits.coerceIn(100f, 400f)
         }
 
         val useLutFlag = if (pipelineMode == 0 && !rpuMeta.hasIdentityLut) 1 else 0
         val brightnessBoost = settings.toneExposureGain.coerceIn(0.70f, 1.60f)
 
         // Pass 1 (ONLY when RPU / scene peak / user settings actually changed!):
-        // Bakes the entire DoVi P5 / HDR10 / HLG color & exposure pipeline into an L2-resident 32x32x32 10-bit LUT (128 KB).
+        // Bakes the entire DoVi P5 / HDR10 / HLG color & exposure pipeline into a core GLES 3.0 32x32x32 RGB10_A2 3D LUT!
         bake3dLutIfNeeded(
             pipelineMode = pipelineMode,
             useLut = useLutFlag,
@@ -625,13 +697,13 @@ private class DoviGlShaderRenderer(
             sourcePeakNits = if (pipelineMode == 2) 1000f else smoothedPeakNits,
             targetPeakNits = targetPeak,
             brightnessBoost = brightnessBoost,
-            tonemapCurveOrdinal = 0, // Automated ITU-R BT.2390 EETF reference curve
+            tonemapCurveOrdinal = settings.tonemapCurve.shaderId,
             outputHdr10 = outputHdr10,
             saturation = settings.saturation,
             contrast = settings.contrast
         )
 
-        // Pass 2 (Fast 1080p video frame draw on Mali-G31; glClear avoids tile-buffer loadback on Mali TBDR)
+        // Pass 2 (Fast 1080p video frame draw on Mali-G31; single hardware trilinear GL_TEXTURE_3D lookup!)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewWidth, viewHeight)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -643,14 +715,15 @@ private class DoviGlShaderRenderer(
         GLES30.glUniform1i(videoHandles.uFrameTexLoc, 0)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bakedLutTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexId)
         GLES30.glUniform1i(videoHandles.uBakedLutTexLoc, 2)
 
         GLES30.glUniformMatrix4fv(videoHandles.uTexMatrixLoc, 1, false, texMatrix, 0)
         computeAspectScaleInto(aspectScaleOut)
         GLES30.glUniform2f(videoHandles.uScaleLoc, aspectScaleOut[0], aspectScaleOut[1])
         GLES30.glUniform1i(videoHandles.uPipelineModeLoc, pipelineMode)
-        GLES30.glUniform1i(videoHandles.uSwapChromaLoc, 0)
+        GLES30.glUniform1i(videoHandles.uSwapChromaLoc, if (settings.swapUvChroma) 1 else 0)
+        GLES30.glUniform1f(videoHandles.uDitherScaleLoc, if (outputHdr10 == 1) 1f / 1023f else 1f / 255f)
 
         if (videoQuadVboId != 0) {
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, videoQuadVboId)
@@ -736,12 +809,16 @@ private class DoviGlShaderRenderer(
         if (!changed) return
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bakeFboId)
-        GLES30.glViewport(0, 0, LUT3D_TEX_WIDTH, LUT3D_TEX_HEIGHT)
+        GLES30.glViewport(0, 0, LUT3D_DIM, LUT3D_DIM)
         GLES30.glUseProgram(bakeHandles.programId)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexId)
         GLES30.glUniform1i(bakeHandles.uRpuLutTexLoc, 1)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, mmrTexId)
+        GLES30.glUniform1i(bakeHandles.uMmrTexLoc, 3)
 
         GLES30.glUniform1i(bakeHandles.uPipelineModeLoc, pipelineMode)
         GLES30.glUniform1i(bakeHandles.uUseLutLoc, useLut)
@@ -765,14 +842,25 @@ private class DoviGlShaderRenderer(
             GLES30.glDisableVertexAttribArray(1)
             GLES30.glEnableVertexAttribArray(0)
             GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         } else {
             bakeQuadVertices.position(0)
             GLES30.glDisableVertexAttribArray(1)
             GLES30.glEnableVertexAttribArray(0)
             GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, bakeQuadVertices)
+        }
+        for (zSlice in 0 until LUT3D_DIM) {
+            GLES30.glFramebufferTextureLayer(
+                GLES30.GL_FRAMEBUFFER,
+                GLES30.GL_COLOR_ATTACHMENT0,
+                bakedLutTexId,
+                0,
+                zSlice
+            )
+            GLES30.glUniform1i(bakeHandles.uSliceZLoc, zSlice)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        }
+        if (bakeQuadVboId != 0) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -840,11 +928,12 @@ private class DoviGlShaderRenderer(
             videoQuadVboId = 0
             bakeQuadVboId = 0
         }
-        val oldTexs = intArrayOf(oesTexId, lutTexId, bakedLutTexId).filter { it != 0 }.toIntArray()
+        val oldTexs = intArrayOf(oesTexId, lutTexId, mmrTexId, bakedLutTexId).filter { it != 0 }.toIntArray()
         if (oldTexs.isNotEmpty()) {
             GLES30.glDeleteTextures(oldTexs.size, oldTexs, 0)
             oesTexId = 0
             lutTexId = 0
+            mmrTexId = 0
             bakedLutTexId = 0
         }
         if (bakeFboId != 0) {
@@ -869,11 +958,12 @@ private class DoviGlShaderRenderer(
         }
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
 
-        val texIds = IntArray(3)
-        GLES30.glGenTextures(3, texIds, 0)
+        val texIds = IntArray(4)
+        GLES30.glGenTextures(4, texIds, 0)
         oesTexId = texIds[0]
         lutTexId = texIds[1]
-        bakedLutTexId = texIds[2]
+        mmrTexId = texIds[2]
+        bakedLutTexId = texIds[3]
 
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -881,93 +971,106 @@ private class DoviGlShaderRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
+        // 1024x1 GL_RGBA16F 1D RPU polynomial LUT (removed unused PQ Row 1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
-        fullThreeRowInitBuffer.clear()
+        singleRowUploadBuffer.clear()
         for (i in 0 until DoviColorMatrices.LUT_SIZE) {
             val base = i * 3
-            fullThreeRowInitBuffer.put(DoviColorMatrices.IDENTITY_LUT[base])
-            fullThreeRowInitBuffer.put(DoviColorMatrices.IDENTITY_LUT[base + 1])
-            fullThreeRowInitBuffer.put(DoviColorMatrices.IDENTITY_LUT[base + 2])
-            fullThreeRowInitBuffer.put(1.0f)
+            singleRowUploadBuffer.put(DoviColorMatrices.IDENTITY_LUT[base])
+            singleRowUploadBuffer.put(DoviColorMatrices.IDENTITY_LUT[base + 1])
+            singleRowUploadBuffer.put(DoviColorMatrices.IDENTITY_LUT[base + 2])
+            singleRowUploadBuffer.put(1.0f)
         }
-        for (i in 0 until DoviColorMatrices.LUT_SIZE) {
-            val x = i.toFloat() / (DoviColorMatrices.LUT_SIZE - 1).toFloat()
-            fullThreeRowInitBuffer.put(DoviColorMatrices.pqEotf(x))
-            fullThreeRowInitBuffer.put(DoviColorMatrices.pqOetf(x))
-            fullThreeRowInitBuffer.put(0.0f)
-            fullThreeRowInitBuffer.put(1.0f)
-        }
-        for (i in 0 until DoviColorMatrices.LUT_SIZE * 4) {
-            fullThreeRowInitBuffer.put(0.0f)
-        }
-        fullThreeRowInitBuffer.position(0)
-
+        singleRowUploadBuffer.position(0)
         GLES30.glTexImage2D(
             GLES30.GL_TEXTURE_2D,
             0,
             GLES30.GL_RGBA16F,
             DoviColorMatrices.LUT_SIZE,
-            3,
+            1,
             0,
             GLES30.GL_RGBA,
             GLES30.GL_FLOAT,
-            fullThreeRowInitBuffer
+            singleRowUploadBuffer
         )
 
-        // Allocate 2048x32 (64x32x32) 10-bit RGB10_A2 3D LUT texture + FBO
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bakedLutTexId)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        // Dedicated 256x1 GL_RGBA32F texture (4 KB, full 32-bit IEEE precision via texelFetch) for 8-piece 3D MMR
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, mmrTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        mmrUploadBuffer.clear()
+        for (i in 0 until DoviColorMatrices.MMR_FLOATS) mmrUploadBuffer.put(0.0f)
+        mmrUploadBuffer.position(0)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA32F,
+            DoviColorMatrices.MMR_TEXELS,
+            1,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_FLOAT,
+            mmrUploadBuffer
+        )
+
+        // Core GLES 3.0 native 32x32x32 GL_TEXTURE_3D 10-bit RGB10_A2 LUT (1 hardware trilinear fetch, 0 slice bleed!)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
         val fboIds = IntArray(1)
         GLES30.glGenFramebuffers(1, fboIds, 0)
         bakeFboId = fboIds[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bakeFboId)
 
-        // Prefer core GLES 3.0 10-bit GL_RGB10_A2 (zero 8-bit banding, 1-cycle Mali texture fetch); fallback to GL_RGBA8
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D,
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D,
             0,
             GLES30.GL_RGB10_A2,
-            LUT3D_TEX_WIDTH,
-            LUT3D_TEX_HEIGHT,
+            LUT3D_DIM,
+            LUT3D_DIM,
+            LUT3D_DIM,
             0,
             GLES30.GL_RGBA,
             GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
             null
         )
-        GLES30.glFramebufferTexture2D(
+        GLES30.glFramebufferTextureLayer(
             GLES30.GL_FRAMEBUFFER,
             GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D,
             bakedLutTexId,
+            0,
             0
         )
         var status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
         if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D,
+            GLES30.glTexImage3D(
+                GLES30.GL_TEXTURE_3D,
                 0,
                 GLES30.GL_RGBA8,
-                LUT3D_TEX_WIDTH,
-                LUT3D_TEX_HEIGHT,
+                LUT3D_DIM,
+                LUT3D_DIM,
+                LUT3D_DIM,
                 0,
                 GLES30.GL_RGBA,
                 GLES30.GL_UNSIGNED_BYTE,
                 null
             )
-            GLES30.glFramebufferTexture2D(
+            GLES30.glFramebufferTextureLayer(
                 GLES30.GL_FRAMEBUFFER,
                 GLES30.GL_COLOR_ATTACHMENT0,
-                GLES30.GL_TEXTURE_2D,
                 bakedLutTexId,
+                0,
                 0
             )
             status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
@@ -980,6 +1083,7 @@ private class DoviGlShaderRenderer(
         lutNeedsBake = true
         hasValidFrame = false
         lastLatchedBufferTsNs = -1L
+        latchedPtsUs = -1L
         cachedRpuMeta = null
         smoothedPeakNits = 0f
 
@@ -988,11 +1092,24 @@ private class DoviGlShaderRenderer(
         st.setDefaultBufferSize(videoWidth.coerceAtLeast(1920), videoHeight.coerceAtLeast(1080))
         st.setOnFrameAvailableListener(this, surfaceTexHandler)
         val surf = Surface(st)
+        var detachedNow = false
         synchronized(surfaceLock) {
-            surfaceTexture = st
-            decoderSurface = surf
+            if (isDetachedProvider()) {
+                detachedNow = true
+            } else {
+                surfaceTexture = st
+                decoderSurface = surf
+            }
         }
-        onSurfaceCreatedCallback(surf, prevSurface, prevSurfaceTex)
+        if (detachedNow) {
+            runCatching { st.setOnFrameAvailableListener(null) }
+            runCatching { surf.release() }
+            runCatching { st.release() }
+            runCatching { prevSurface?.release() }
+            runCatching { prevSurfaceTex?.release() }
+            return
+        }
+        onSurfaceCreatedCallback(surf, st, prevSurface, prevSurfaceTex)
     }
 
     private fun uploadRpuLutRow0(rgbInterleaved: FloatArray) {
@@ -1021,23 +1138,23 @@ private class DoviGlShaderRenderer(
         )
     }
 
-    private fun uploadMmrRow2(mmrRowFloats: FloatArray) {
-        singleRowUploadBuffer.clear()
-        singleRowUploadBuffer.put(mmrRowFloats, 0, DoviColorMatrices.LUT_SIZE * 4)
-        singleRowUploadBuffer.position(0)
+    private fun uploadMmrTexture(mmrFloats: FloatArray) {
+        mmrUploadBuffer.clear()
+        mmrUploadBuffer.put(mmrFloats, 0, minOf(mmrFloats.size, DoviColorMatrices.MMR_FLOATS))
+        mmrUploadBuffer.position(0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexId)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, mmrTexId)
         GLES30.glTexSubImage2D(
             GLES30.GL_TEXTURE_2D,
             0,
             0,
-            2,
-            DoviColorMatrices.LUT_SIZE,
+            0,
+            DoviColorMatrices.MMR_TEXELS,
             1,
             GLES30.GL_RGBA,
             GLES30.GL_FLOAT,
-            singleRowUploadBuffer
+            mmrUploadBuffer
         )
     }
 
@@ -1091,10 +1208,7 @@ private class DoviGlShaderRenderer(
     }
 
     companion object {
-        // 32 (I/Y) x 32 (P/Cb) x 32 (T/Cr) 3D LUT packed horizontally as 32 slices of 32x32 -> 1024x32 (128 KB).
-        // Fits Mali-G31 L2 cache (2x smaller texture footprint & 2x faster FBO bake) with cinema-grade 10-bit RGB10_A2 precision!
-        private const val LUT3D_TEX_WIDTH = 1024
-        private const val LUT3D_TEX_HEIGHT = 32
+        private const val LUT3D_DIM = 32
 
         private const val BAKE_VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec2 aPosition;
@@ -1120,7 +1234,9 @@ void main() {
 precision highp float;
 layout(location = 0) out vec4 fragColor;
 
-uniform sampler2D uRpuLutTex;
+uniform highp sampler2D uRpuLutTex;
+uniform highp sampler2D uMmrTex;
+uniform int uSliceZ;
 uniform int uPipelineMode;
 uniform int uUseLut;
 uniform ivec3 uMmrFlags;
@@ -1139,10 +1255,10 @@ uniform float uContrast;
 
 const float LUT_SCALE = 1023.0 / 1024.0;
 const float LUT_BIAS = 0.5 / 1024.0;
-const float ROW0_V = 0.5 / 3.0;
 
 float pqScalarEotf(float e) {
     float ep = clamp(e, 0.0, 1.0);
+    if (ep <= 0.0) return 0.0;
     const float m1 = 2610.0 / 16384.0;
     const float m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0;
@@ -1150,6 +1266,7 @@ float pqScalarEotf(float e) {
     const float c3 = 2392.0 / 128.0;
     float em = pow(ep, 1.0 / m2);
     float num = max(em - c1, 0.0);
+    if (num <= 0.0) return 0.0;
     float den = max(c2 - c3 * em, 1e-6);
     return pow(num / den, 1.0 / m1);
 }
@@ -1160,6 +1277,7 @@ vec3 pqEotfExact(vec3 e) {
 
 float pqScalarOetf(float l) {
     float y = clamp(l, 0.0, 1.0);
+    if (y <= 0.0) return 0.0;
     const float m1 = 2610.0 / 16384.0;
     const float m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0;
@@ -1268,7 +1386,7 @@ vec3 applyDynamicTonemap(vec3 rgbBt2020Linear) {
         } else {
             float a = -j * j * (rMax - 1.0) / (j * j - 2.0 * j + rMax);
             float b = (j * j - 2.0 * j * rMax + rMax) / max(rMax - 1.0, 1e-4);
-            mappedPeakNits = ((b * b + 2.0 * b * j + j * j) / (b - a)) * (1.0 - a / (x + b)) * uTargetPeakNits;
+            mappedPeakNits = ((b * b + 2.0 * b * j + j * j) / max(b - a, 1e-4)) * ((x + a) / (x + b)) * uTargetPeakNits;
         }
     } else {
         float x = peakIn / max(uTargetPeakNits, 100.0);
@@ -1296,9 +1414,15 @@ vec3 applyDynamicTonemap(vec3 rgbBt2020Linear) {
             float factor = y709 / (y709 - minComp);
             sdrLinear709 = vec3(y709) + (sdrLinear709 - vec3(y709)) * factor;
         }
+        float maxComp = max(max(sdrLinear709.r, sdrLinear709.g), sdrLinear709.b);
+        if (maxComp > 1.0 && y709 < 1.0 - 1e-5) {
+            float factor = (1.0 - y709) / max(maxComp - y709, 1e-5);
+            sdrLinear709 = vec3(y709) + (sdrLinear709 - vec3(y709)) * clamp(factor, 0.0, 1.0);
+        }
 
         float gammaExp = clamp(1.0 / (2.22 + 0.12 * clamp(uBrightnessBoost - 1.0, -0.25, 0.80)), 0.39, 0.49);
-        vec3 encoded = pow(clamp(sdrLinear709, 0.0, 1.0), vec3(gammaExp));
+        vec3 safeSdr = max(clamp(sdrLinear709, 0.0, 1.0), vec3(1e-7));
+        vec3 encoded = pow(safeSdr, vec3(gammaExp)) * step(vec3(1e-6), sdrLinear709);
         encoded = clamp((encoded - 0.5) * uContrast + 0.5, 0.0, 1.0);
         float encLuma = dot(encoded, vec3(0.2126, 0.7152, 0.0722));
         encoded = clamp(mix(vec3(encLuma), encoded, uSaturation), 0.0, 1.0);
@@ -1308,8 +1432,9 @@ vec3 applyDynamicTonemap(vec3 rgbBt2020Linear) {
 
 float evalMmrChannel(int cmp, vec3 v) {
     int chBase = cmp * 64;
-    vec4 hdr0 = texelFetch(uRpuLutTex, ivec2(chBase, 2), 0);
-    vec4 hdr1 = texelFetch(uRpuLutTex, ivec2(chBase + 1, 2), 0);
+    vec4 hdr0 = texelFetch(uMmrTex, ivec2(chBase, 0), 0);
+    vec4 hdr1 = texelFetch(uMmrTex, ivec2(chBase + 1, 0), 0);
+    vec4 hdr2 = texelFetch(uMmrTex, ivec2(chBase + 2, 0), 0);
     int numPieces = int(hdr0.x + 0.5);
     float x = (cmp == 0) ? v.r : ((cmp == 1) ? v.g : v.b);
 
@@ -1317,29 +1442,33 @@ float evalMmrChannel(int cmp, vec3 v) {
     if (numPieces > 1 && x > hdr0.z) piece = 1;
     if (numPieces > 2 && x > hdr0.w) piece = 2;
     if (numPieces > 3 && x > hdr1.x) piece = 3;
+    if (numPieces > 4 && x > hdr1.y) piece = 4;
+    if (numPieces > 5 && x > hdr1.z) piece = 5;
+    if (numPieces > 6 && x > hdr1.w) piece = 6;
+    if (numPieces > 7 && x > hdr2.x) piece = 7;
 
-    int pBase = chBase + 2 + piece * 7;
-    vec4 meta = texelFetch(uRpuLutTex, ivec2(pBase, 2), 0);
+    int pBase = chBase + 3 + piece * 7;
+    vec4 meta = texelFetch(uMmrTex, ivec2(pBase, 0), 0);
     int order = int(meta.y + 0.5);
     float res = meta.z;
 
-    vec4 w1a = texelFetch(uRpuLutTex, ivec2(pBase + 1, 2), 0);
-    vec4 w1b = texelFetch(uRpuLutTex, ivec2(pBase + 2, 2), 0);
+    vec4 w1a = texelFetch(uMmrTex, ivec2(pBase + 1, 0), 0);
+    vec4 w1b = texelFetch(uMmrTex, ivec2(pBase + 2, 0), 0);
     res += dot(vec4(v.r, v.g, v.b, v.r * v.g), w1a);
     res += dot(vec3(v.r * v.b, v.g * v.b, v.r * v.g * v.b), w1b.xyz);
 
     if (order >= 2) {
         vec3 v2 = v * v;
-        vec4 w2a = texelFetch(uRpuLutTex, ivec2(pBase + 3, 2), 0);
-        vec4 w2b = texelFetch(uRpuLutTex, ivec2(pBase + 4, 2), 0);
+        vec4 w2a = texelFetch(uMmrTex, ivec2(pBase + 3, 0), 0);
+        vec4 w2b = texelFetch(uMmrTex, ivec2(pBase + 4, 0), 0);
         res += dot(vec4(v2.r, v2.g, v2.b, v2.r * v2.g), w2a);
         res += dot(vec3(v2.r * v2.b, v2.g * v2.b, v2.r * v2.g * v2.b), w2b.xyz);
     }
 
     if (order >= 3) {
         vec3 v3 = v * v * v;
-        vec4 w3a = texelFetch(uRpuLutTex, ivec2(pBase + 5, 2), 0);
-        vec4 w3b = texelFetch(uRpuLutTex, ivec2(pBase + 6, 2), 0);
+        vec4 w3a = texelFetch(uMmrTex, ivec2(pBase + 5, 0), 0);
+        vec4 w3b = texelFetch(uMmrTex, ivec2(pBase + 6, 0), 0);
         res += dot(vec4(v3.r, v3.g, v3.b, v3.r * v3.g), w3a);
         res += dot(vec3(v3.r * v3.b, v3.g * v3.b, v3.r * v3.g * v3.b), w3b.xyz);
     }
@@ -1350,21 +1479,18 @@ float evalMmrChannel(int cmp, vec3 v) {
 vec3 sampleReshapedIpt(vec3 ch) {
     if (uUseLut == 0) return ch;
     vec3 c = clamp(ch, 0.0, 1.0) * LUT_SCALE + LUT_BIAS;
-    float r = (uMmrFlags.x == 1) ? evalMmrChannel(0, ch) : texture(uRpuLutTex, vec2(c.r, ROW0_V)).r;
-    float g = (uMmrFlags.y == 1) ? evalMmrChannel(1, ch) : texture(uRpuLutTex, vec2(c.g, ROW0_V)).g;
-    float b = (uMmrFlags.z == 1) ? evalMmrChannel(2, ch) : texture(uRpuLutTex, vec2(c.b, ROW0_V)).b;
+    float r = (uMmrFlags.x == 1) ? evalMmrChannel(0, ch) : texture(uRpuLutTex, vec2(c.r, 0.5)).r;
+    float g = (uMmrFlags.y == 1) ? evalMmrChannel(1, ch) : texture(uRpuLutTex, vec2(c.g, 0.5)).g;
+    float b = (uMmrFlags.z == 1) ? evalMmrChannel(2, ch) : texture(uRpuLutTex, vec2(c.b, 0.5)).b;
     return vec3(r, g, b);
 }
 
 void main() {
     ivec2 pix = ivec2(gl_FragCoord.xy);
-    int zIdx = pix.x >> 5;
-    int xIdx = pix.x & 31;
-    int yIdx = pix.y;
     vec3 gridIpt = vec3(
-        float(xIdx) * (1.0 / 31.0),
-        float(yIdx) * (1.0 / 31.0),
-        float(zIdx) * (1.0 / 31.0)
+        float(pix.x) * (1.0 / 31.0),
+        float(pix.y) * (1.0 / 31.0),
+        float(uSliceZ) * (1.0 / 31.0)
     );
 
     vec3 outRgb;
@@ -1404,23 +1530,17 @@ void main() {
 """
 
         private const val VIDEO_SAMPLE_3DLUT_GLSL = """
-uniform sampler2D uBakedLutTex;
+uniform mediump sampler3D uBakedLutTex;
 uniform int uPipelineMode;
 uniform int uSwapChroma;
+uniform mediump float uDitherScale;
 
 mediump vec3 sampleBaked3dLut(mediump vec3 rawYuv) {
     mediump vec3 ch = clamp((uSwapChroma == 1) ? vec3(rawYuv.r, rawYuv.b, rawYuv.g) : rawYuv, 0.0, 1.0);
-    highp float xInSlice = ch.r * 31.0 + 0.5;
-    highp float v = (ch.g * 31.0 + 0.5) * (1.0 / 32.0);
-    highp float zScaled = ch.b * 31.0;
-    highp float z0 = floor(zScaled);
-    highp float z1 = min(z0 + 1.0, 31.0);
-    mediump float fz = zScaled - z0;
-    mediump vec3 c0 = texture(uBakedLutTex, vec2((z0 * 32.0 + xInSlice) * (1.0 / 1024.0), v)).rgb;
-    mediump vec3 c1 = texture(uBakedLutTex, vec2((z1 * 32.0 + xInSlice) * (1.0 / 1024.0), v)).rgb;
-    mediump vec3 rgb = mix(c0, c1, fz);
+    mediump vec3 uvw = ch * (31.0 / 32.0) + (0.5 / 32.0);
+    mediump vec3 rgb = texture(uBakedLutTex, uvw).rgb;
     highp float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    mediump float dither = (ign - 0.5) * (1.0 / 255.0);
+    mediump float dither = (ign - 0.5) * uDitherScale;
     return clamp(rgb + dither, 0.0, 1.0);
 }
 """
@@ -1455,9 +1575,10 @@ void main() {
     mediump vec3 oesRgb = texture(uFrameTex, vTexCoord).rgb;
     mediump vec3 rawIpt;
     if (uPipelineMode == 0) {
-        mediump float iChan = 0.256788 * oesRgb.r + 0.504129 * oesRgb.g + 0.097906 * oesRgb.b + (16.0 / 255.0);
-        mediump float pChan = -0.148223 * oesRgb.r - 0.290993 * oesRgb.g + 0.439216 * oesRgb.b + 0.5;
-        mediump float tChan = 0.439216 * oesRgb.r - 0.367788 * oesRgb.g - 0.071427 * oesRgb.b + 0.5;
+        // Profile 5 IPTPQc2 is full-range [0..1] (undo full-range BT.601 without limited +16/255 lift!)
+        mediump float iChan = 0.299000 * oesRgb.r + 0.587000 * oesRgb.g + 0.114000 * oesRgb.b;
+        mediump float pChan = -0.168736 * oesRgb.r - 0.331264 * oesRgb.g + 0.500000 * oesRgb.b + 0.5;
+        mediump float tChan = 0.500000 * oesRgb.r - 0.418688 * oesRgb.g - 0.081312 * oesRgb.b + 0.5;
         rawIpt = vec3(iChan, pChan, tChan);
     } else {
         mediump float yChan = 0.225613 * oesRgb.r + 0.582282 * oesRgb.g + 0.050928 * oesRgb.b + (16.0 / 255.0);

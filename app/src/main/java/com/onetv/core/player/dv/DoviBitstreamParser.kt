@@ -41,26 +41,23 @@ class DoviFrameMetadata(
     val linearColMajor: FloatArray = DoviColorMatrices.toColumnMajor(linearMatrix)
 ) {
     /** Raw Level 1 scene peak luminance (for telemetry & unit test verification). */
-    val effectiveMaxNits: Float
-        get() = DoviColorMatrices.pq12BitToNits(if (sceneMaxPq > 0) sceneMaxPq else sourceMaxPq)
-            .coerceIn(100f, 10000f)
+    val effectiveMaxNits: Float = DoviColorMatrices.pq12BitToNits(if (sceneMaxPq > 0) sceneMaxPq else sourceMaxPq)
+        .coerceIn(100f, 10000f)
 
     /**
      * Stabilized tone-mapping peak luminance: prevents midtone brightness pumping ("突然变亮")
      * when L1 sceneMaxPq drops near SDR target white (203 nits) in dim indoor shots.
+     * Precomputed once per frame via 4096-entry LUT (zero `Math.pow` on GLThread).
      */
-    val stabilizedTonemapPeakNits: Float
-        get() {
-            val masterNits = DoviColorMatrices.pq12BitToNits(if (sourceMaxPq > 0) sourceMaxPq else 3079)
-                .coerceIn(400f, 10000f)
-            val l1Nits = effectiveMaxNits
-            val safeFloor = max(masterNits * 0.62f, 600f)
-            return max(l1Nits, safeFloor).coerceIn(400f, 10000f)
-        }
+    val stabilizedTonemapPeakNits: Float = run {
+        val masterNits = DoviColorMatrices.pq12BitToNits(if (sourceMaxPq > 0) sourceMaxPq else 3079)
+            .coerceIn(400f, 10000f)
+        val safeFloor = max(masterNits * 0.62f, 600f)
+        max(effectiveMaxNits, safeFloor).coerceIn(400f, 10000f)
+    }
 
-    val effectiveAvgNits: Float
-        get() = DoviColorMatrices.pq12BitToNits(if (sceneAvgPq > 0) sceneAvgPq else 2048)
-            .coerceIn(10f, 4000f)
+    val effectiveAvgNits: Float = DoviColorMatrices.pq12BitToNits(if (sceneAvgPq > 0) sceneAvgPq else 2048)
+        .coerceIn(10f, 4000f)
 
     companion object {
         val NO_MMR_FLAGS = intArrayOf(0, 0, 0)
@@ -69,6 +66,8 @@ class DoviFrameMetadata(
 
 object DoviColorMatrices {
     const val LUT_SIZE = 1024
+    const val MMR_TEXELS = 256
+    const val MMR_FLOATS = MMR_TEXELS * 4
 
     val LMS_TO_IPT = floatArrayOf(
         0.4000f, 0.4000f, 0.2000f,
@@ -76,13 +75,11 @@ object DoviColorMatrices {
         0.8056f, 0.3572f, -1.1628f
     )
 
-    val LMS_TO_IPTPQC2 = floatArrayOf(
-        0.4000f, 0.4000f, 0.2000f,
-        2.2275f, -2.4255f, 0.1980f,
-        0.4028f, 0.1786f, -0.5814f
-    )
+    // Official Dolby Vision Profile 5 forward LMS(PQ) -> IPTPQc2 matrix matches LMS_TO_IPT
+    // (inverse matches official dolby_vision profile5.rs: [8192, 799, 1681, 8192, -933, 1091, 8192, 267, -5545] / 8192)
+    val LMS_TO_IPTPQC2: FloatArray = LMS_TO_IPT.copyOf()
 
-    val IPTPQC2_TO_LMS: FloatArray = invert3x3(LMS_TO_IPTPQC2)
+    val IPTPQC2_TO_LMS: FloatArray = invert3x3(LMS_TO_IPT)
 
     val DEFAULT_IPT_OFFSET = floatArrayOf(0.0f, 0.5f, 0.5f)
     val DEFAULT_YCC_LIMITED_OFFSET = floatArrayOf(16f / 255f, 0.5f, 0.5f)
@@ -175,9 +172,12 @@ object DoviColorMatrices {
         return ((c1 + c2 * ym) / (1.0 + c3 * ym)).pow(m2).toFloat()
     }
 
+    private val PQ_12BIT_TO_NITS_LUT: FloatArray = FloatArray(4096) { code ->
+        pqEotf(code / 4095f) * 10000f
+    }
+
     fun pq12BitToNits(pq12: Int): Float {
-        val norm = (pq12.coerceIn(0, 4095)) / 4095f
-        return pqEotf(norm) * 10000f
+        return PQ_12BIT_TO_NITS_LUT[pq12.coerceIn(0, 4095)]
     }
 
     fun multiply3x3(a: FloatArray, b: FloatArray): FloatArray {
@@ -509,12 +509,19 @@ object DoviBitstreamParser {
     }
 
     private fun looksLikeAnnexB(data: ByteArray, len: Int): Boolean {
-        if (len >= 4 && data[0].toInt() == 0 && data[1].toInt() == 0) {
-            if (data[2].toInt() == 0 && data[3].toInt() == 1) return true
-            if (data[2].toInt() == 1) {
-                // Distinguish true 3-byte Annex-B start code [00 00 01] from a 4-byte HVCC length [00 00 01 XX]
-                if (isValidHvccChain4(data, len)) return false
-                return (data[3].toInt() and 0x80) == 0
+        if (len < 4 || data[0].toInt() != 0 || data[1].toInt() != 0) return false
+        if (data[2].toInt() == 1) {
+            if (isValidHvccChain4(data, len)) return false
+            return (data[3].toInt() and 0x80) == 0
+        }
+        if (data[2].toInt() == 0) {
+            if (data[3].toInt() == 1) return true
+            if (data[3].toInt() == 0) {
+                var z = 4
+                while (z < len && data[z].toInt() == 0) z++
+                if (z < len && data[z].toInt() == 1 && z + 1 < len) {
+                    return (data[z + 1].toInt() and 0x80) == 0
+                }
             }
         }
         return false
@@ -531,6 +538,7 @@ object DoviBitstreamParser {
         var pos = 0
         var outPos = 0
         var rpuLen = 0
+        var parsedAnyNal = false
 
         while (pos <= len - nalLenSize) {
             var nalSize = 0
@@ -539,9 +547,10 @@ object DoviBitstreamParser {
             }
             val nalStart = pos + nalLenSize
             if (nalSize <= 0 || nalSize > len - nalStart) {
-                if (outPos == 0) return len.toLong() and 0xFFFF_FFFFL
+                if (!parsedAnyNal) return len.toLong() and 0xFFFF_FFFFL
                 break
             }
+            parsedAnyNal = true
             val nalType = ((data[nalStart].toInt() and 0xFF) ushr 1) and 0x3F
             val layerId = ((data[nalStart].toInt() and 0x01) shl 5) or
                 (((data.getOrElse(nalStart + 1) { 0 }.toInt() and 0xFF) ushr 3) and 0x1F)
@@ -565,7 +574,7 @@ object DoviBitstreamParser {
             pos += nalLenSize + nalSize
         }
 
-        val finalLen = if (outPos > 0) outPos else len
+        val finalLen = if (parsedAnyNal) outPos else len
         return (rpuLen.toLong() shl 32) or (finalLen.toLong() and 0xFFFF_FFFFL)
     }
 
@@ -578,6 +587,7 @@ object DoviBitstreamParser {
     ): Long {
         var outPos = 0
         var rpuLen = 0
+        var parsedAnyNal = false
 
         var scStart = findNextStartCode(data, 0, len)
         if (scStart < 0) return len.toLong() and 0xFFFF_FFFFL
@@ -590,6 +600,7 @@ object DoviBitstreamParser {
             val nalSize = nalEnd - nalStart
 
             if (nalSize > 0) {
+                parsedAnyNal = true
                 val nalType = ((data[nalStart].toInt() and 0xFF) ushr 1) and 0x3F
                 val layerId = ((data[nalStart].toInt() and 0x01) shl 5) or
                     (((data.getOrElse(nalStart + 1) { 0 }.toInt() and 0xFF) ushr 3) and 0x1F)
@@ -614,7 +625,7 @@ object DoviBitstreamParser {
             scStart = nextSc
         }
 
-        val finalLen = if (outPos > 0) outPos else len
+        val finalLen = if (parsedAnyNal) outPos else len
         return (rpuLen.toLong() shl 32) or (finalLen.toLong() and 0xFFFF_FFFFL)
     }
 
@@ -660,17 +671,35 @@ class DoviRpuSessionParser {
     private var seqElBitDepth: Int = 10
     private var seqVdrBitDepth: Int = 12
     private var seqDisableResidualFlag: Boolean = true
+    private var seqCompressedDmData: Boolean = false
 
+    private var nativeSessionHandle: Long = 0L
     private var rbspScratch = ByteArray(8192)
+    private var fallbackRpuScratch = ByteArray(4096)
     private val dmYccToRgbScratch = FloatArray(9)
     private val dmYccOffsetScratch = FloatArray(3)
     private val dmRgbToLmsScratch = FloatArray(9)
     private val nativeLutScratch = FloatArray(DoviColorMatrices.LUT_SIZE * 3)
-    private val nativeMmrScratch = FloatArray(DoviColorMatrices.LUT_SIZE * 4)
+    private val nativeMmrScratch = FloatArray(DoviColorMatrices.MMR_FLOATS)
     private val nativeMetaScratch = FloatArray(28)
-    private val nativeFlagsScratch = IntArray(8)
+    private val nativeFlagsScratch = IntArray(12)
     private var nativeLastLutRef: FloatArray = DoviColorMatrices.IDENTITY_LUT
     private var nativeLastMmrRef: FloatArray? = null
+
+    private fun ensureNativeSession(): Long {
+        if (!NativeDoviBridge.isNativeAvailable) return 0L
+        if (nativeSessionHandle == 0L) {
+            nativeSessionHandle = NativeDoviBridge.nativeCreateRpuSession()
+        }
+        return nativeSessionHandle
+    }
+
+    fun close() {
+        if (nativeSessionHandle != 0L && NativeDoviBridge.isNativeAvailable) {
+            NativeDoviBridge.nativeDestroyRpuSession(nativeSessionHandle)
+            nativeSessionHandle = 0L
+        }
+    }
 
     private fun reuseOrCopySlice(prev: FloatArray, src: FloatArray, srcOffset: Int, len: Int): FloatArray {
         if (prev.size == len) {
@@ -715,17 +744,19 @@ class DoviRpuSessionParser {
         seqElBitDepth = 10
         seqVdrBitDepth = 12
         seqDisableResidualFlag = true
+        seqCompressedDmData = false
         nativeLastLutRef = DoviColorMatrices.IDENTITY_LUT
         nativeLastMmrRef = null
         parsedFrameCount = 0L
-        if (NativeDoviBridge.isNativeAvailable) {
-            NativeDoviBridge.nativeResetRpuSession()
+        if (NativeDoviBridge.isNativeAvailable && nativeSessionHandle != 0L) {
+            NativeDoviBridge.nativeResetRpuSessionHandle(nativeSessionHandle)
         }
     }
 
     /**
-     * Zero-copy native Rust RPU parse path (`dolby_vision 3.4` CM v2.9 + CM v4.0 + 1D Poly + 3D MMR).
-     * Reuses cached LUT/MMR array references whenever curve signature matches previous frame (0 GC allocations).
+     * Zero-copy native Rust RPU parse path (`dolby_vision 3.4` CM v2.9 + CM v4.0 + 1D Poly + 8-piece 3D MMR).
+     * Uses an isolated per-session native handle and syncs sequence header state to Kotlin so
+     * non-IDR frames omitting `vdr_seq_info` fall back seamlessly without split-brain state.
      */
     fun parseRpuDirect(
         rpuDirectBuf: java.nio.ByteBuffer,
@@ -735,7 +766,9 @@ class DoviRpuSessionParser {
         if (payloadLength < 4 || !NativeDoviBridge.isNativeAvailable) {
             return copyWithPts(lastValidMetadata, ptsUs)
         }
-        val status = NativeDoviBridge.nativeParseRpuDirect(
+        val handle = ensureNativeSession()
+        val status = NativeDoviBridge.nativeParseRpuDirectSession(
+            sessionHandle = handle,
             rpuDirectBuf = rpuDirectBuf,
             rpuLength = payloadLength,
             lutRgbOut = nativeLutScratch,
@@ -744,12 +777,13 @@ class DoviRpuSessionParser {
             flagsOutInts = nativeFlagsScratch
         )
         if (status < 0) {
-            // Fallback gracefully to Kotlin parser if stream carries a non-standard/malformed CRC RPU
-            val fallbackBytes = ByteArray(payloadLength)
+            if (fallbackRpuScratch.size < payloadLength) {
+                fallbackRpuScratch = ByteArray(payloadLength * 2)
+            }
             rpuDirectBuf.position(0)
             rpuDirectBuf.limit(payloadLength)
-            rpuDirectBuf.get(fallbackBytes, 0, payloadLength)
-            return parseRpuPayload(fallbackBytes, ptsUs, payloadLength)
+            rpuDirectBuf.get(fallbackRpuScratch, 0, payloadLength)
+            return parseRpuPayload(fallbackRpuScratch, ptsUs, payloadLength)
         }
 
         val lutChanged = nativeFlagsScratch[3] == 1
@@ -759,6 +793,12 @@ class DoviRpuSessionParser {
             nativeLastLutRef = if (isIdentity) DoviColorMatrices.IDENTITY_LUT else nativeLutScratch.copyOf()
             nativeLastMmrRef = if (hasMmr) nativeMmrScratch.copyOf() else null
         }
+
+        seqBlBitDepth = nativeMetaScratch[26].toInt().coerceIn(8, 16)
+        seqCoefDataType = nativeFlagsScratch[8].coerceIn(0, 1)
+        seqCoefLog2Denom = nativeFlagsScratch[9].coerceIn(1, 30)
+        seqCompressedDmData = nativeFlagsScratch[10] == 1
+        val vdrRpuId = nativeFlagsScratch[11]
 
         val prev = lastValidMetadata
         val offset = reuseOrCopySlice(prev.nonlinearOffset, nativeMetaScratch, 0, 3)
@@ -775,6 +815,14 @@ class DoviRpuSessionParser {
             ) prevFlags else intArrayOf(nativeFlagsScratch[4], nativeFlagsScratch[5], nativeFlagsScratch[6])
         } else {
             DoviFrameMetadata.NO_MMR_FLAGS
+        }
+        if (lutChanged || vdrRpuId !in vdrIdCurveCache) {
+            vdrIdCurveCache[vdrRpuId] = BuiltMappingCurve(
+                lut = nativeLastLutRef,
+                isIdentity = isIdentity,
+                mmrFlags = mmrFlags,
+                mmrPackedRow = nativeLastMmrRef
+            )
         }
 
         parsedFrameCount++
@@ -838,7 +886,8 @@ class DoviRpuSessionParser {
                     seqElBitDepth = ((elBitDepthRaw and 0xFF) + 8).coerceIn(8, 16)
                     seqVdrBitDepth = (br.readUe() + 8).coerceIn(8, 16)
                     br.readBit()   // spatial_resampling_filter_flag
-                    br.readBits(3) // reserved_zero_3bits
+                    val reserved3 = br.readBits(3) // reserved_zero_3bits (1 == compressed DM data)
+                    seqCompressedDmData = (reserved3 == 1)
                     br.readBit()   // el_spatial_resampling_filter_flag
                     seqDisableResidualFlag = br.readBit() == 1
                 }
@@ -883,11 +932,7 @@ class DoviRpuSessionParser {
                 }
             }
 
-            var nonlinearOffset = if (seqBlVideoFullRange) {
-                DoviColorMatrices.DEFAULT_IPT_OFFSET
-            } else {
-                DoviColorMatrices.DEFAULT_YCC_LIMITED_OFFSET
-            }
+            var nonlinearOffset = lastValidMetadata.nonlinearOffset
             var nonlinearMatrix = lastValidMetadata.nonlinearMatrix
             var linearMatrix = lastValidMetadata.linearMatrix
             var signalColorSpace = lastValidMetadata.signalColorSpace
@@ -898,8 +943,9 @@ class DoviRpuSessionParser {
             var sceneAvgPq = lastValidMetadata.sceneAvgPq
             var sceneRefresh = false
 
-            if (vdrDmMetadataPresent && br.bitsRemaining() > 200) {
-                val dmParsed = parseDmMetadata(br)
+            val minDmBits = if (seqCompressedDmData) 12 else 200
+            if (vdrDmMetadataPresent && br.bitsRemaining() > minDmBits) {
+                val dmParsed = parseDmMetadata(br, compressed = seqCompressedDmData)
                 if (dmParsed != null) {
                     nonlinearOffset = dmParsed.nonlinearOffset
                     nonlinearMatrix = dmParsed.nonlinearMatrix
@@ -1023,7 +1069,9 @@ class DoviRpuSessionParser {
             val pivots = pivotsPerCmp[cmp]
             val numPieces = (pivots.size - 1).coerceAtLeast(1)
             val polyCoeffs = allPolyCoeffs[cmp]
-            var prevLinEndpoint = 0f
+            val linearEndpoints = FloatArray(numPieces + 1)
+            var hasDeferredLinearPieces = false
+            val isLinearPiece = BooleanArray(numPieces)
 
             for (piece in 0 until numPieces) {
                 val mappingIdc = br.readUe()
@@ -1035,18 +1083,13 @@ class DoviRpuSessionParser {
                     val linearInterpFlag = if (polyOrder == 1) br.readBit() == 1 else false
 
                     if (linearInterpFlag) {
-                        // ETSI GS CCM 001: unsigned ue(v) endpoints; piece 0 reads [0] and [1], piece > 0 reads [piece + 1]
-                        if (piece == 0) {
-                            prevLinEndpoint = readUnsignedFixedOrFloatCoef(br, coefDataType, coefLog2Denom)
+                        // ETSI GS CCM 001: each piece reads endpoint[piece], and ONLY the last piece also reads endpoint[piece + 1]
+                        linearEndpoints[piece] = readUnsignedFixedOrFloatCoef(br, coefDataType, coefLog2Denom)
+                        if (piece == numPieces - 1) {
+                            linearEndpoints[piece + 1] = readUnsignedFixedOrFloatCoef(br, coefDataType, coefLog2Denom)
                         }
-                        val nextEndpoint = readUnsignedFixedOrFloatCoef(br, coefDataType, coefLog2Denom)
-                        val x0 = pivots[piece]
-                        val x1 = pivots[piece + 1]
-                        val dx = (x1 - x0).coerceAtLeast(1e-5f)
-                        val slope = (nextEndpoint - prevLinEndpoint) / dx
-                        val intercept = prevLinEndpoint - slope * x0
-                        prevLinEndpoint = nextEndpoint
-                        polyCoeffs[piece] = floatArrayOf(intercept, slope, 0f)
+                        isLinearPiece[piece] = true
+                        hasDeferredLinearPieces = true
                     } else {
                         val c = FloatArray(polyOrder + 1)
                         for (k in 0..polyOrder) {
@@ -1081,6 +1124,21 @@ class DoviRpuSessionParser {
                     }
                 } else {
                     return null
+                }
+            }
+            if (hasDeferredLinearPieces) {
+                for (piece in 0 until numPieces) {
+                    if (!isLinearPiece[piece]) continue
+                    val y0 = linearEndpoints[piece]
+                    val y1 = linearEndpoints[piece + 1]
+                    val x0 = pivots[piece]
+                    val x1 = pivots[piece + 1]
+                    val dx = (x1 - x0).coerceAtLeast(1e-5f)
+                    val slope = (y1 - y0) / dx
+                    val intercept = y0 - slope * x0
+                    polyCoeffs[piece] = floatArrayOf(intercept, slope, 0f)
+                    curveSig = (curveSig xor java.lang.Float.floatToRawIntBits(intercept).toLong()) * 1099511628211L
+                    curveSig = (curveSig xor java.lang.Float.floatToRawIntBits(slope).toLong()) * 1099511628211L
                 }
             }
         }
@@ -1133,33 +1191,42 @@ class DoviRpuSessionParser {
             }
         }
 
-        // Pack 3D MMR coefficients into Row 2 (1024 RGBA texels = 4096 floats) when MMR is active
+        // Pack full 8-piece 3D MMR coefficients into dedicated 256x1 RGBA32F layout (1024 floats = 4 KB)
         val mmrPacked: FloatArray? = if (anyChannelMmr) {
-            val row = FloatArray(DoviColorMatrices.LUT_SIZE * 4)
+            val row = FloatArray(DoviColorMatrices.MMR_FLOATS)
             for (cmp in 0..2) {
                 if (mmrFlags[cmp] == 0) continue
                 val mmrPieces = mmrPiecesPerCmp[cmp] ?: continue
                 val pivots = pivotsPerCmp[cmp]
-                val cappedPieces = (pivots.size - 1).coerceIn(1, 4)
+                val cappedPieces = (pivots.size - 1).coerceIn(1, 8)
                 val chBaseFloat = cmp * 64 * 4
 
-                // Texel +0: (numPieces, piv0, piv1, piv2)
                 row[chBaseFloat + 0] = cappedPieces.toFloat()
                 row[chBaseFloat + 1] = pivots.getOrElse(0) { 0f }
                 row[chBaseFloat + 2] = pivots.getOrElse(1) { 1f }
                 row[chBaseFloat + 3] = pivots.getOrElse(2) { 1f }
-                // Texel +1: (piv3, piv4, 0, 0)
                 row[chBaseFloat + 4] = pivots.getOrElse(3) { 1f }
                 row[chBaseFloat + 5] = pivots.getOrElse(4) { 1f }
+                row[chBaseFloat + 6] = pivots.getOrElse(5) { 1f }
+                row[chBaseFloat + 7] = pivots.getOrElse(6) { 1f }
+                row[chBaseFloat + 8] = pivots.getOrElse(7) { 1f }
+                row[chBaseFloat + 9] = pivots.getOrElse(8) { 1f }
 
                 for (p in 0 until cappedPieces) {
                     val pSrc = mmrPieces[p]
-                    val pFloat = chBaseFloat + (2 + p * 7) * 4
-                    // Texel piece+0: (1.0, order, c0, 0.0)
+                    val pFloat = chBaseFloat + (3 + p * 7) * 4
+                    if (pSrc[0] < 1f) {
+                        val polyC = allPolyCoeffs[cmp].getOrNull(p)
+                        row[pFloat + 0] = 1f
+                        row[pFloat + 1] = 1f
+                        row[pFloat + 2] = polyC?.getOrElse(0) { 0f } ?: 0f
+                        val dstOrd = pFloat + 4
+                        row[dstOrd + cmp] = polyC?.getOrElse(1) { 1f } ?: 1f
+                        continue
+                    }
                     row[pFloat + 0] = 1f
                     row[pFloat + 1] = pSrc[0]
                     row[pFloat + 2] = pSrc[1]
-                    // Texels piece+1..piece+6: 3 orders * 7 weights
                     for (ord in 0..2) {
                         val srcOrd = 2 + ord * 7
                         val dstOrd = pFloat + (1 + ord * 2) * 4
@@ -1221,44 +1288,82 @@ class DoviRpuSessionParser {
         val sceneAvgPq: Int
     )
 
-    private fun parseDmMetadata(br: RbspBitReader): DmParsedData? {
+    private fun parseDmMetadata(br: RbspBitReader, compressed: Boolean): DmParsedData? {
         br.readUe() // affected_dm_metadata_id
         br.readUe() // current_dm_metadata_id
         val sceneRefresh = br.readUe() > 0
 
-        val yccToRgb = dmYccToRgbScratch
-        for (i in 0 until 9) {
-            yccToRgb[i] = br.readSignedBits(16) / 8192f
+        val prev = lastValidMetadata
+        var finalOffset = prev.nonlinearOffset
+        var finalNonLinear = prev.nonlinearMatrix
+        var finalLinear = prev.linearMatrix
+        var signalColorSpace = prev.signalColorSpace
+        var sourceMinPq = prev.sourceMinPq
+        var sourceMaxPq = prev.sourceMaxPq
+
+        if (!compressed) {
+            val yccToRgb = dmYccToRgbScratch
+            for (i in 0 until 9) {
+                yccToRgb[i] = br.readSignedBits(16) / 8192f
+            }
+
+            // ETSI GS CCM 001: ycc_to_rgb_offset is fixed Q4.28 unsigned (denominator = 1 << 28)
+            val yccOffset = dmYccOffsetScratch
+            val offsetDenom = (1L shl 28).toDouble()
+            for (i in 0 until 3) {
+                val rawOff = br.readBitsLong(32)
+                yccOffset[i] = (rawOff.toDouble() / offsetDenom).toFloat()
+            }
+
+            val rgbToLms = dmRgbToLmsScratch
+            for (i in 0 until 9) {
+                rgbToLms[i] = br.readSignedBits(16) / 16384f
+            }
+
+            br.readBits(16) // signal_eotf
+            br.readBits(16) // signal_eotf_param0
+            br.readBits(16) // signal_eotf_param1
+            br.readBitsLong(32) // signal_eotf_param2
+            br.readBits(5)  // signal_bit_depth
+            signalColorSpace = br.readBits(2) // 0=YCbCr, 1=RGB, 2=IPT
+            br.readBits(2)  // signal_chroma_format
+            br.readBits(2)  // signal_full_range_flag
+            sourceMinPq = br.readBits(12)
+            sourceMaxPq = br.readBits(12)
+            br.readBits(10) // source_diagonal
+
+            val nonLinValid = yccToRgb.all { it in -4.0f..4.0f } &&
+                yccToRgb[0] in 0.4f..1.6f &&
+                yccToRgb[3] in 0.4f..1.6f &&
+                yccToRgb[6] in 0.4f..1.6f
+
+            val offsetValid = yccOffset[0] in 0.0f..0.15f &&
+                yccOffset[1] in 0.40f..0.60f &&
+                yccOffset[2] in 0.40f..0.60f
+
+            val linTrace = rgbToLms[0] + rgbToLms[4] + rgbToLms[8]
+            val linValid = rgbToLms.all { it in -2.5f..2.5f } && linTrace in 1.2f..4.2f
+
+            finalOffset = if (offsetValid) {
+                yccOffset
+            } else if (signalColorSpace == 2) {
+                DoviColorMatrices.DEFAULT_IPT_OFFSET
+            } else {
+                DoviColorMatrices.DEFAULT_YCC_LIMITED_OFFSET
+            }
+            finalNonLinear = if (nonLinValid) yccToRgb else DoviColorMatrices.IPTPQC2_TO_LMS
+            finalLinear = if (linValid) {
+                rgbToLms
+            } else if (signalColorSpace == 2) {
+                DoviColorMatrices.INVERSE_CROSSTALK_C2
+            } else {
+                DoviColorMatrices.BT2020_TO_LMS_HPE
+            }
         }
 
-        // ETSI GS CCM 001: ycc_to_rgb_offset is fixed Q4.28 unsigned (denominator = 1 << 28)
-        val yccOffset = dmYccOffsetScratch
-        val offsetDenom = (1L shl 28).toDouble()
-        for (i in 0 until 3) {
-            val rawOff = br.readBitsLong(32)
-            yccOffset[i] = (rawOff.toDouble() / offsetDenom).toFloat()
-        }
-
-        val rgbToLms = dmRgbToLmsScratch
-        for (i in 0 until 9) {
-            rgbToLms[i] = br.readSignedBits(16) / 16384f
-        }
-
-        br.readBits(16) // signal_eotf
-        br.readBits(16) // signal_eotf_param0
-        br.readBits(16) // signal_eotf_param1
-        br.readBitsLong(32) // signal_eotf_param2
-        br.readBits(5)  // signal_bit_depth
-        val signalColorSpace = br.readBits(2) // 0=YCbCr, 1=RGB, 2=IPT
-        br.readBits(2)  // signal_chroma_format
-        br.readBits(2)  // signal_full_range_flag
-        val sourceMinPq = br.readBits(12)
-        val sourceMaxPq = br.readBits(12)
-        br.readBits(10) // source_diagonal
-
-        var l1Min = sourceMinPq
-        var l1Max = sourceMaxPq
-        var l1Avg = 2048
+        var l1Min = if (compressed) prev.sceneMinPq else sourceMinPq
+        var l1Max = if (compressed) prev.sceneMaxPq else sourceMaxPq
+        var l1Avg = if (compressed) prev.sceneAvgPq else 2048
 
         if (br.bitsRemaining() >= 8) {
             val numExtBlocks = br.readUe().coerceAtMost(32)
@@ -1288,41 +1393,6 @@ class DoviRpuSessionParser {
                     }
                 }
             }
-        }
-
-        // Strict sanity validation against corrupted bitstream packets
-        val nonLinValid = yccToRgb.all { it in -4.0f..4.0f } &&
-            yccToRgb[0] in 0.4f..1.6f &&
-            yccToRgb[3] in 0.4f..1.6f &&
-            yccToRgb[6] in 0.4f..1.6f
-
-        val offsetValid = yccOffset[0] in 0.0f..0.15f &&
-            yccOffset[1] in 0.40f..0.60f &&
-            yccOffset[2] in 0.40f..0.60f
-
-        val linTrace = rgbToLms[0] + rgbToLms[4] + rgbToLms[8]
-        val linValid = rgbToLms.all { it in -2.5f..2.5f } && linTrace in 1.2f..4.2f
-
-        val finalOffset = if (offsetValid) {
-            yccOffset
-        } else if (signalColorSpace == 2) {
-            DoviColorMatrices.DEFAULT_IPT_OFFSET
-        } else {
-            DoviColorMatrices.DEFAULT_YCC_LIMITED_OFFSET
-        }
-
-        val finalNonLinear = if (nonLinValid) {
-            yccToRgb
-        } else {
-            DoviColorMatrices.IPTPQC2_TO_LMS
-        }
-
-        val finalLinear = if (linValid) {
-            rgbToLms
-        } else if (signalColorSpace == 2) {
-            DoviColorMatrices.INVERSE_CROSSTALK_C2
-        } else {
-            DoviColorMatrices.BT2020_TO_LMS_HPE
         }
 
         return DmParsedData(

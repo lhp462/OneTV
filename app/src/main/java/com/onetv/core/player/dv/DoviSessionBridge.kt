@@ -1,5 +1,6 @@
 package com.onetv.core.player.dv
 
+import androidx.compose.runtime.Immutable
 import com.onetv.model.DynamicRangeType
 import com.onetv.model.PlayerSettings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -8,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlin.math.abs
 
+@Immutable
 data class ActiveDvTelemetry(
     val streamDetectedRange: DynamicRangeType = DynamicRangeType.SDR,
     val detectedDvProfile: Int? = null,
@@ -31,7 +33,7 @@ data class ActiveDvTelemetry(
  * the OpenGL Renderer thread (consuming exact PTS-matched RPU LUTs & matrices), and the Compose OSD UI.
  */
 class DoviSessionBridge(
-    var hardwareCaps: HardwareCapabilities,
+    @Volatile var hardwareCaps: HardwareCapabilities,
     @Volatile var playerSettings: PlayerSettings
 ) {
     @Volatile
@@ -75,11 +77,33 @@ class DoviSessionBridge(
     }
 
     fun onExtractorSeek() {
+        clearRingBuffer()
+    }
+
+    fun clearRingBuffer() {
         synchronized(ringLock) {
             ringBuffer.fill(null)
             ringWriteIdx = 0
             ringPopulatedCount = 0
             lastReadCursor = -1
+        }
+    }
+
+    @Volatile
+    private var lastDisplayedLumReportMs: Long = 0L
+
+    fun reportDisplayedSceneLuminance(maxNits: Float, avgNits: Float) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastDisplayedLumReportMs < 500L) return
+        lastDisplayedLumReportMs = now
+        val cur = _telemetry.value
+        if (abs(cur.currentSceneMaxNits - maxNits) >= 1f || abs(cur.currentSceneAvgNits - avgNits) >= 1f) {
+            updateTelemetry {
+                it.copy(
+                    currentSceneMaxNits = maxNits,
+                    currentSceneAvgNits = avgNits
+                )
+            }
         }
     }
 
@@ -94,11 +118,11 @@ class DoviSessionBridge(
             if (ringPopulatedCount < ringCapacity) ringPopulatedCount++
         }
         if (totalParsedCount == 1L || totalParsedCount % 48L == 0L) {
-            updateTelemetry {
-                it.copy(
+            updateTelemetry { cur ->
+                cur.copy(
                     parsedRpuFrames = totalParsedCount,
-                    currentSceneMaxNits = metadata.effectiveMaxNits,
-                    currentSceneAvgNits = metadata.effectiveAvgNits
+                    currentSceneMaxNits = if (cur.currentSceneMaxNits <= 0f) metadata.effectiveMaxNits else cur.currentSceneMaxNits,
+                    currentSceneAvgNits = if (cur.currentSceneAvgNits <= 0f) metadata.effectiveAvgNits else cur.currentSceneAvgNits
                 )
             }
         }

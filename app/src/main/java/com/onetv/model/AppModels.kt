@@ -31,7 +31,9 @@ data class MediaServerConfig(
     val isDefaultHome: Boolean = false,
     val hiddenLibraryIds: List<String> = emptyList(),
     val sortOrder: Int = 0
-)
+) {
+    fun withoutSecrets(): MediaServerConfig = copy(password = "", accessToken = "")
+}
 
 @Immutable
 @Serializable
@@ -108,6 +110,10 @@ data class VideoStreamSpec(
             "vp9" -> "VP9"
             else -> codec.uppercase()
         }
+
+    companion object {
+        val EMPTY = VideoStreamSpec()
+    }
 }
 
 @Immutable
@@ -133,8 +139,8 @@ data class AudioStreamSpec(
             val base = when {
                 lowerCodec == "truehd" && atmos -> "TrueHD Atmos"
                 lowerCodec == "truehd" -> "TrueHD"
-                lowerCodec in listOf("eac3", "ec-3") && atmos -> "Atmos"
-                lowerCodec in listOf("eac3", "ec-3") -> "DD+"
+                (lowerCodec == "eac3" || lowerCodec == "ec-3") && atmos -> "Atmos"
+                lowerCodec == "eac3" || lowerCodec == "ec-3" -> "DD+"
                 lowerCodec == "ac3" -> "AC3"
                 lowerCodec.startsWith("dts") && "ma" in lowerProfile -> "DTS-HD"
                 lowerCodec.startsWith("dts") && "x" in lowerProfile -> "DTS:X"
@@ -150,7 +156,11 @@ data class AudioStreamSpec(
                 1 -> "1.0"
                 else -> if (channels > 0) "${channels}ch" else ""
             }
-            return listOf(base, ch).filter { it.isNotBlank() }.joinToString(" ")
+            return when {
+                base.isNotEmpty() && ch.isNotEmpty() -> "$base $ch"
+                base.isNotEmpty() -> base
+                else -> ch
+            }
         }
 }
 
@@ -177,7 +187,7 @@ data class MediaSourceVersion(
     val sizeBytes: Long = 0L,
     val bitrateBps: Long = 0L,
     val httpHeaders: Map<String, String> = emptyMap(),
-    val videoSpec: VideoStreamSpec = VideoStreamSpec(),
+    val videoSpec: VideoStreamSpec = VideoStreamSpec.EMPTY,
     val audioStreams: List<AudioStreamSpec> = emptyList(),
     val subtitleStreams: List<ExternalSubtitleStream> = emptyList()
 )
@@ -232,7 +242,7 @@ data class MediaItemModel(
     val seasonName: String? = null,
     val parentIndexNumber: Int? = null,
     val indexNumber: Int? = null,
-    val videoSpec: VideoStreamSpec = VideoStreamSpec(),
+    val videoSpec: VideoStreamSpec = VideoStreamSpec.EMPTY,
     val primaryAudioSpec: AudioStreamSpec? = null,
     val mediaSources: List<MediaSourceVersion> = emptyList(),
     val people: List<CastMemberModel> = emptyList(),

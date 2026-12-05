@@ -1,6 +1,7 @@
 package com.onetv.core.search
 
 import android.os.Build
+import com.onetv.core.network.NetworkSecurityUtils
 import com.onetv.core.player.dv.NativeDoviBridge
 import com.onetv.model.MediaItemModel
 import com.onetv.model.MediaItemType
@@ -8,6 +9,7 @@ import com.onetv.model.ServerType
 import java.io.File
 import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 /**
  * High-speed Chinese Pinyin Initials + Full Pinyin + English Word Acronym matcher & indexer.
@@ -22,13 +24,13 @@ object SmartPinyinMatcher {
 
     private val gbkCharset: Charset? = runCatching { Charset.forName("GBK") }.getOrNull()
 
-    // Cached single-CJK-character ASCII pinyin syllable for U+4E00..U+9FFF (20,992 chars)
+    // Thread-safe cached single-CJK-character ASCII pinyin syllable for U+4E00..U+9FFF (20,992 chars)
     private const val CJK_START = 0x4E00
     private const val CJK_END = 0x9FFF
-    private val cjkSyllableCache = arrayOfNulls<String>(CJK_END - CJK_START + 1)
+    private val cjkSyllableCache = AtomicReferenceArray<String>(CJK_END - CJK_START + 1)
 
-    // Lazy ICU Transliterator on Android 10+ (API 29+) covering all 20,992 Simplified & Traditional Hanzi
-    private val icuTransliterator: Any? by lazy {
+    // Per-thread ICU Transliterator on Android 10+ (API 29+); android.icu.text.Transliterator is NOT thread-safe
+    private val icuTransliteratorLocal: ThreadLocal<Any?> = ThreadLocal.withInitial {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
                 android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII")
@@ -37,6 +39,8 @@ object SmartPinyinMatcher {
             null
         }
     }
+
+    private val HYPHEN_SPLIT_REGEX = Regex("[^A-Za-z0-9]+")
 
     // GB 2312-80 Level-1 QuWei (1601..5589) boundary table for API 26-28 & JVM unit tests
     private val GB2312_BOUNDS = intArrayOf(
@@ -288,7 +292,7 @@ object SmartPinyinMatcher {
         // 2) Hyphen-merged English words ("Spider-Man: No Way Home" -> "snwh" in addition to "smnwh")
         if (text.contains('-')) {
             val hyphenMergedWords = text.replace("-", "")
-                .split(Regex("[^A-Za-z0-9]+"))
+                .split(HYPHEN_SPLIT_REGEX)
                 .filter { it.isNotEmpty() }
             if (hyphenMergedWords.size >= 2) {
                 val mergedAcronym = buildString {
@@ -310,7 +314,7 @@ object SmartPinyinMatcher {
     private fun getCjkPinyinSyllable(ch: Char): String {
         val code = ch.code
         if (code in CJK_START..CJK_END) {
-            val cached = cjkSyllableCache[code - CJK_START]
+            val cached = cjkSyllableCache.get(code - CJK_START)
             if (cached != null) return cached
         }
 
@@ -318,7 +322,7 @@ object SmartPinyinMatcher {
 
         // 1. Primary on Android 10+ (SDK 29+): ICU Han-Latin; Latin-ASCII (all 20,992 Simplified & Traditional Hanzi)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val tr = icuTransliterator as? android.icu.text.Transliterator
+            val tr = icuTransliteratorLocal.get() as? android.icu.text.Transliterator
             if (tr != null) {
                 val latin = runCatching { tr.transliterate(ch.toString()) }.getOrDefault("")
                 val lettersOnly = buildString {
@@ -357,7 +361,7 @@ object SmartPinyinMatcher {
         }
 
         if (code in CJK_START..CJK_END) {
-            cjkSyllableCache[code - CJK_START] = resolved
+            cjkSyllableCache.set(code - CJK_START, resolved)
         }
         return resolved
     }
@@ -371,17 +375,64 @@ class MediaSearchIndexManager(context: android.content.Context) {
 
     private val indexDir = File(context.filesDir, "onetv_store/search_index").apply { mkdirs() }
 
+    /**
+     * Compact 10-field catalog entry (~75% smaller heap footprint than full 35-field MediaItemModel).
+     * Materializes MediaItemModel only for the top search hits returned to UI.
+     */
+    private class CatalogEntry(
+        val id: String,
+        val serverId: String,
+        val serverName: String,
+        val serverType: ServerType,
+        val title: String,
+        val originalTitle: String,
+        val type: MediaItemType,
+        val productionYear: Int?,
+        val communityRating: Float?,
+        val posterUrl: String?,
+        val fullItem: MediaItemModel? = null
+    ) {
+        fun toMediaItemModel(): MediaItemModel = fullItem ?: MediaItemModel(
+            id = id,
+            serverId = serverId,
+            serverName = serverName,
+            serverType = serverType,
+            title = title,
+            originalTitle = originalTitle,
+            type = type,
+            productionYear = productionYear,
+            communityRating = communityRating,
+            posterUrl = posterUrl
+        )
+    }
+
     private class IndexedRecord(
-        val item: MediaItemModel,
+        val entry: CatalogEntry,
         val keys: SmartPinyinMatcher.TitleSearchKeys?
     )
 
     // serverId -> Map<itemId, IndexedRecord> (when Rust native core is active, `keys` stays null -> 0 JVM key bloat!)
     private val serverMap = ConcurrentHashMap<String, ConcurrentHashMap<String, IndexedRecord>>()
     private val fullyIndexedServers = ConcurrentHashMap.newKeySet<String>()
+    private val diskCacheLoadedServers = ConcurrentHashMap.newKeySet<String>()
+    private val diskCacheSyncedAtMs = ConcurrentHashMap<String, Long>()
 
     private val _totalIndexedCount = kotlinx.coroutines.flow.MutableStateFlow(0)
     val totalIndexedCount: kotlinx.coroutines.flow.StateFlow<Int> = _totalIndexedCount
+
+    companion object {
+        private const val RUST_INGEST_BATCH_LINES = 2000
+        private const val TS_HEADER_PREFIX = "#ts="
+    }
+
+    private fun indexFileFor(serverId: String): File =
+        File(indexDir, "idx_${NetworkSecurityUtils.sha256Hex(serverId, 16)}.tsv")
+
+    private fun legacyIndexFileFor(serverId: String): File =
+        File(indexDir, "idx_${serverId.hashCode()}.tsv")
+
+    private fun sanitizeTsvField(raw: String): String =
+        raw.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 
     private fun updateTotalCount() {
         var total = 0
@@ -391,39 +442,82 @@ class MediaSearchIndexManager(context: android.content.Context) {
 
     fun isServerIndexed(serverId: String): Boolean = serverId in fullyIndexedServers
 
+    fun isDiskCacheFresh(serverId: String, maxAgeMs: Long = 6L * 3600_000L): Boolean {
+        val ts = diskCacheSyncedAtMs[serverId] ?: return false
+        return (System.currentTimeMillis() - ts) in 0L..maxAgeMs
+    }
+
     fun getIndexedCount(serverId: String): Int = serverMap[serverId]?.size ?: 0
+
+    private fun flushRustBatch(batch: StringBuilder) {
+        if (batch.isNotEmpty()) {
+            NativeDoviBridge.nativeSearchIngestBatch(batch.toString().toByteArray(Charsets.UTF_8))
+            batch.setLength(0)
+        }
+    }
 
     fun ingestItems(items: Collection<MediaItemModel>, markServerCompleteId: String? = null) {
         if (items.isEmpty() && markServerCompleteId == null) return
         val useRust = NativeDoviBridge.isNativeAvailable
-        val rustBatch = if (useRust && items.isNotEmpty()) StringBuilder(items.size * 48) else null
+        val rustBatch = if (useRust && items.isNotEmpty()) StringBuilder(64 * 1024) else null
+        var pendingRustLines = 0
 
         for (item in items) {
             if (item.id.isBlank() || item.serverId.isBlank() || item.serverId == "direct") continue
             val bucket = serverMap.getOrPut(item.serverId) { ConcurrentHashMap(1024) }
             val existing = bucket[item.id]
-            // Preserve richer item metadata if existing already has poster/backdrop and incoming is lightweight
-            val mergedItem = if (existing != null && item.posterUrl == null && existing.item.posterUrl != null) {
-                existing.item
-            } else {
-                item
+            // Preserve non-Emby fullItem (WebDAV/SMB/Local directPath & mediaSources) so playback works directly from search hits
+            val keepFullItem = when {
+                item.serverType == ServerType.WEBDAV || item.serverType == ServerType.SMB || item.serverType == ServerType.LOCAL ->
+                    if (item.mediaSources.isNotEmpty() || !item.directPath.isNullOrBlank()) item else existing?.entry?.fullItem
+                else -> null
             }
+            val mergedPoster = item.posterUrl ?: existing?.entry?.posterUrl
+            val mergedRating = item.communityRating ?: existing?.entry?.communityRating
+            val mergedYear = item.productionYear ?: existing?.entry?.productionYear
+            val mergedOrig = item.originalTitle.ifBlank { existing?.entry?.originalTitle.orEmpty() }
+            val entry = CatalogEntry(
+                id = item.id,
+                serverId = item.serverId,
+                serverName = item.serverName.ifBlank { existing?.entry?.serverName.orEmpty() },
+                serverType = item.serverType,
+                title = item.title,
+                originalTitle = mergedOrig,
+                type = item.type,
+                productionYear = mergedYear,
+                communityRating = mergedRating,
+                posterUrl = mergedPoster,
+                fullItem = keepFullItem
+            )
+            val titleChanged = existing == null ||
+                existing.entry.title != entry.title ||
+                existing.entry.originalTitle != entry.originalTitle
+
             if (useRust) {
-                if (existing == null && rustBatch != null) {
-                    rustBatch.append(mergedItem.serverId).append('\t')
-                        .append(mergedItem.id).append('\t')
-                        .append(mergedItem.title.replace('\t', ' ').replace('\n', ' ')).append('\t')
-                        .append(mergedItem.originalTitle.replace('\t', ' ').replace('\n', ' ')).append('\t')
-                        .append(mergedItem.communityRating ?: 0f).append('\n')
+                if (titleChanged && rustBatch != null) {
+                    rustBatch.append(sanitizeTsvField(entry.serverId)).append('\t')
+                        .append(sanitizeTsvField(entry.id)).append('\t')
+                        .append(sanitizeTsvField(entry.title)).append('\t')
+                        .append(sanitizeTsvField(entry.originalTitle)).append('\t')
+                        .append(entry.communityRating ?: 0f).append('\n')
+                    pendingRustLines++
+                    if (pendingRustLines >= RUST_INGEST_BATCH_LINES) {
+                        flushRustBatch(rustBatch)
+                        pendingRustLines = 0
+                    }
                 }
-                bucket[item.id] = IndexedRecord(mergedItem, null)
+                bucket[item.id] = IndexedRecord(entry, null)
             } else {
-                val keys = existing?.keys ?: SmartPinyinMatcher.buildSearchKeys(mergedItem.title, mergedItem.originalTitle)
-                bucket[item.id] = IndexedRecord(mergedItem, keys)
+                val keys = if (!titleChanged && existing?.keys != null) {
+                    existing.keys
+                } else {
+                    SmartPinyinMatcher.buildSearchKeys(entry.title, entry.originalTitle)
+                }
+                bucket[item.id] = IndexedRecord(entry, keys)
             }
         }
-        if (rustBatch != null && rustBatch.isNotEmpty()) {
-            NativeDoviBridge.nativeSearchIngestBatch(rustBatch.toString().toByteArray(Charsets.UTF_8))
+        if (rustBatch != null && pendingRustLines > 0) {
+            flushRustBatch(rustBatch)
         }
         if (markServerCompleteId != null) {
             fullyIndexedServers.add(markServerCompleteId)
@@ -431,16 +525,8 @@ class MediaSearchIndexManager(context: android.content.Context) {
         updateTotalCount()
     }
 
-    private val apiKeyParamRegex = Regex("""([?&])api_key=[^&]*(&?)""")
-
-    private fun stripApiKeyFromUrl(url: String): String {
-        if (!url.contains("api_key=")) return url
-        return apiKeyParamRegex.replace(url) { m ->
-            val leading = m.groupValues[1]
-            val trailing = m.groupValues[2]
-            if (leading == "?" && trailing == "&") "?" else ""
-        }.trimEnd('?', '&')
-    }
+    private fun stripApiKeyFromUrl(url: String): String =
+        NetworkSecurityUtils.stripApiKeyParam(url)
 
     private fun reattachApiKey(url: String?, accessToken: String): String? {
         if (url.isNullOrBlank()) return null
@@ -453,9 +539,15 @@ class MediaSearchIndexManager(context: android.content.Context) {
     fun removeServer(serverId: String) {
         serverMap.remove(serverId)
         fullyIndexedServers.remove(serverId)
+        diskCacheLoadedServers.remove(serverId)
+        diskCacheSyncedAtMs.remove(serverId)
         runCatching {
-            File(indexDir, "idx_${serverId.hashCode()}.tsv").delete()
-            File(indexDir, "idx_${serverId.hashCode()}.tsv.tmp").delete()
+            val hashed = indexFileFor(serverId)
+            hashed.delete()
+            File(hashed.parentFile, "${hashed.name}.tmp").delete()
+            val legacy = legacyIndexFileFor(serverId)
+            legacy.delete()
+            File(legacy.parentFile, "${legacy.name}.tmp").delete()
         }
         if (NativeDoviBridge.isNativeAvailable) {
             runCatching { NativeDoviBridge.nativeSearchRemoveServer(serverId) }
@@ -469,16 +561,29 @@ class MediaSearchIndexManager(context: android.content.Context) {
         serverType: ServerType,
         accessToken: String = ""
     ): Int {
-        val existingCount = getIndexedCount(serverId)
-        if (existingCount >= 200) return existingCount
-        val file = File(indexDir, "idx_${serverId.hashCode()}.tsv")
-        if (!file.exists()) return existingCount
+        if (!diskCacheLoadedServers.add(serverId)) {
+            return getIndexedCount(serverId)
+        }
+        val hashedFile = indexFileFor(serverId)
+        val legacyFile = legacyIndexFileFor(serverId)
+        val file = when {
+            hashedFile.exists() -> hashedFile
+            legacyFile.exists() -> legacyFile
+            else -> return getIndexedCount(serverId)
+        }
         val useRust = NativeDoviBridge.isNativeAvailable
         val rustBatch = if (useRust) StringBuilder(64 * 1024) else null
+        var pendingRustLines = 0
         runCatching {
             val bucket = serverMap.getOrPut(serverId) { ConcurrentHashMap(2048) }
             file.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 lines.forEach { line ->
+                    if (line.startsWith(TS_HEADER_PREFIX)) {
+                        line.removePrefix(TS_HEADER_PREFIX).trim().toLongOrNull()?.let {
+                            diskCacheSyncedAtMs[serverId] = it
+                        }
+                        return@forEach
+                    }
                     val parts = line.split('\t')
                     if (parts.size >= 6) {
                         val id = parts[0]
@@ -490,7 +595,7 @@ class MediaSearchIndexManager(context: android.content.Context) {
                         val origTitle = parts.getOrNull(6).orEmpty()
                         if (id.isNotBlank() && title.isNotBlank() && !bucket.containsKey(id)) {
                             val type = runCatching { MediaItemType.valueOf(typeName) }.getOrDefault(MediaItemType.MOVIE)
-                            val model = MediaItemModel(
+                            val entry = CatalogEntry(
                                 id = id,
                                 serverId = serverId,
                                 serverName = serverName,
@@ -503,22 +608,30 @@ class MediaSearchIndexManager(context: android.content.Context) {
                                 posterUrl = posterUrl
                             )
                             if (useRust) {
-                                bucket[id] = IndexedRecord(model, null)
-                                rustBatch?.append(serverId)?.append('\t')
-                                    ?.append(id)?.append('\t')
-                                    ?.append(title)?.append('\t')
-                                    ?.append(origTitle)?.append('\t')
+                                bucket[id] = IndexedRecord(entry, null)
+                                rustBatch?.append(sanitizeTsvField(serverId))?.append('\t')
+                                    ?.append(sanitizeTsvField(id))?.append('\t')
+                                    ?.append(sanitizeTsvField(title))?.append('\t')
+                                    ?.append(sanitizeTsvField(origTitle))?.append('\t')
                                     ?.append(rating ?: 0f)?.append('\n')
+                                pendingRustLines++
+                                if (pendingRustLines >= RUST_INGEST_BATCH_LINES && rustBatch != null) {
+                                    flushRustBatch(rustBatch)
+                                    pendingRustLines = 0
+                                }
                             } else {
-                                bucket[id] = IndexedRecord(model, SmartPinyinMatcher.buildSearchKeys(title, origTitle))
+                                bucket[id] = IndexedRecord(entry, SmartPinyinMatcher.buildSearchKeys(title, origTitle))
                             }
                         }
                     }
                 }
             }
+            if (!diskCacheSyncedAtMs.containsKey(serverId) && file.lastModified() > 0L) {
+                diskCacheSyncedAtMs[serverId] = file.lastModified()
+            }
         }
-        if (rustBatch != null && rustBatch.isNotEmpty()) {
-            NativeDoviBridge.nativeSearchIngestBatch(rustBatch.toString().toByteArray(Charsets.UTF_8))
+        if (rustBatch != null && pendingRustLines > 0) {
+            flushRustBatch(rustBatch)
         }
         updateTotalCount()
         return getIndexedCount(serverId)
@@ -542,22 +655,28 @@ class MediaSearchIndexManager(context: android.content.Context) {
     fun saveDiskCache(serverId: String) {
         val bucket = serverMap[serverId] ?: return
         if (bucket.isEmpty()) return
-        val file = File(indexDir, "idx_${serverId.hashCode()}.tsv")
-        val tmp = File(indexDir, "idx_${serverId.hashCode()}.tsv.tmp")
+        val file = indexFileFor(serverId)
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        val now = System.currentTimeMillis()
         runCatching {
             tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write("$TS_HEADER_PREFIX$now\n")
                 for (rec in bucket.values) {
-                    val it = rec.item
-                    val cleanTitle = it.title.replace('\t', ' ').replace('\n', ' ')
-                    val cleanOrig = it.originalTitle.replace('\t', ' ').replace('\n', ' ')
-                    val poster = stripApiKeyFromUrl(it.posterUrl.orEmpty()).replace('\t', ' ')
-                    writer.write("${it.id}\t${it.type.name}\t${it.productionYear ?: ""}\t${it.communityRating ?: ""}\t$poster\t$cleanTitle\t$cleanOrig\n")
+                    val it = rec.entry
+                    val cleanTitle = sanitizeTsvField(it.title)
+                    val cleanOrig = sanitizeTsvField(it.originalTitle)
+                    val poster = sanitizeTsvField(stripApiKeyFromUrl(it.posterUrl.orEmpty()))
+                    writer.write("${sanitizeTsvField(it.id)}\t${it.type.name}\t${it.productionYear ?: ""}\t${it.communityRating ?: ""}\t$poster\t$cleanTitle\t$cleanOrig\n")
                 }
             }
             if (!tmp.renameTo(file)) {
                 tmp.copyTo(file, overwrite = true)
                 tmp.delete()
             }
+            diskCacheSyncedAtMs[serverId] = now
+            // Clean up legacy hashCode-named file once migrated
+            val legacy = legacyIndexFileFor(serverId)
+            if (legacy != file && legacy.exists()) legacy.delete()
         }
     }
 
@@ -580,31 +699,31 @@ class MediaSearchIndexManager(context: android.content.Context) {
                     if (tab <= 0) continue
                     val srv = k.substring(0, tab)
                     val id = k.substring(tab + 1)
-                    serverMap[srv]?.get(id)?.item?.let { resolved.add(it) }
+                    serverMap[srv]?.get(id)?.entry?.toMediaItemModel()?.let { resolved.add(it) }
                 }
                 return resolved
             }
         }
 
-        val scored = ArrayList<Pair<Int, MediaItemModel>>(64)
+        val scored = ArrayList<Pair<Int, CatalogEntry>>(64)
         for ((srvId, bucket) in serverMap) {
             if (filterServerId != null && srvId != filterServerId) continue
             if (allowedServerIds != null && srvId !in allowedServerIds) continue
             for (rec in bucket.values) {
-                val keys = rec.keys ?: SmartPinyinMatcher.buildSearchKeys(rec.item.title, rec.item.originalTitle)
+                val keys = rec.keys ?: SmartPinyinMatcher.buildSearchKeys(rec.entry.title, rec.entry.originalTitle)
                 val score = SmartPinyinMatcher.scoreMatch(keys, q)
                 if (score > 0) {
-                    scored.add(score to rec.item)
+                    scored.add(score to rec.entry)
                 }
             }
         }
 
         scored.sortWith(
-            compareByDescending<Pair<Int, MediaItemModel>> { it.first }
+            compareByDescending<Pair<Int, CatalogEntry>> { it.first }
                 .thenBy { it.second.title.length }
                 .thenByDescending { it.second.communityRating ?: 0f }
         )
 
-        return scored.take(limit).map { it.second }
+        return scored.take(limit).map { it.second.toMediaItemModel() }
     }
 }

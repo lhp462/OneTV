@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
 package com.onetv.core.player.dv
 
 import android.net.Uri
@@ -47,6 +49,7 @@ private class DoviWrappingExtractor(
 ) : Extractor {
 
     private val wrappedTracks = mutableListOf<DoviInterceptorTrackOutput>()
+    private var primaryVideoTrack: DoviInterceptorTrackOutput? = null
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
@@ -55,7 +58,18 @@ private class DoviWrappingExtractor(
             override fun track(id: Int, type: Int): TrackOutput {
                 val rawTrack = output.track(id, type)
                 return if (type == C.TRACK_TYPE_VIDEO) {
-                    DoviInterceptorTrackOutput(rawTrack, sessionBridge).also {
+                    DoviInterceptorTrackOutput(
+                        delegate = rawTrack,
+                        sessionBridge = sessionBridge,
+                        claimPrimaryTrack = { candidate ->
+                            if (primaryVideoTrack == null) {
+                                primaryVideoTrack = candidate
+                                true
+                            } else {
+                                primaryVideoTrack === candidate
+                            }
+                        }
+                    ).also {
                         wrappedTracks.add(it)
                     }
                 } else {
@@ -81,15 +95,42 @@ private class DoviWrappingExtractor(
     }
 
     override fun release() {
+        for (track in wrappedTracks) {
+            track.release()
+        }
+        wrappedTracks.clear()
+        primaryVideoTrack = null
         delegate.release()
     }
 
     override fun getUnderlyingImplementation(): Extractor = delegate.underlyingImplementation
 }
 
+private class DirectByteBufferDataReader : DataReader {
+    private var buf: ByteBuffer? = null
+    private var remaining: Int = 0
+
+    fun reset(buffer: ByteBuffer, length: Int) {
+        buffer.position(0)
+        buffer.limit(length)
+        buf = buffer
+        remaining = length
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val src = buf ?: return C.RESULT_END_OF_INPUT
+        if (remaining <= 0) return C.RESULT_END_OF_INPUT
+        val toRead = minOf(length, remaining)
+        src.get(buffer, offset, toRead)
+        remaining -= toRead
+        return toRead
+    }
+}
+
 private class DoviInterceptorTrackOutput(
     private val delegate: TrackOutput,
-    private val sessionBridge: DoviSessionBridge
+    private val sessionBridge: DoviSessionBridge,
+    private val claimPrimaryTrack: (DoviInterceptorTrackOutput) -> Boolean
 ) : TrackOutput {
 
     private val rpuParser = DoviRpuSessionParser()
@@ -107,14 +148,32 @@ private class DoviInterceptorTrackOutput(
     private var rpuScratchBuffer: ByteArray = ByteArray(0)
     private var stagingLen = 0
     private val reusableParsable = ParsableByteArray()
+    private val directReader = DirectByteBufferDataReader()
 
     fun onSeek() {
         stagingLen = 0
     }
 
+    fun release() {
+        rpuParser.close()
+    }
+
     override fun format(format: Format) {
         val mime = format.sampleMimeType.orEmpty()
         val codecs = format.codecs.orEmpty()
+        // Ignore attached cover-art/thumbnail tracks and secondary tracks so they NEVER clobber primary video telemetry!
+        val isAttachedImage = mime.startsWith("image/", ignoreCase = true) ||
+            mime.equals(MimeTypes.VIDEO_MJPEG, ignoreCase = true) ||
+            mime.equals("video/png", ignoreCase = true)
+        if (isAttachedImage || !claimPrimaryTrack(this)) {
+            interceptSamples = false
+            stripRpuNal = false
+            stripElNal = false
+            parseRpuForGl = false
+            convertP7ToP81 = false
+            delegate.format(format)
+            return
+        }
         val doviRecord = DoviBitstreamParser.findDoviConfigInInitData(format.initializationData)
         nalLengthSize = DoviBitstreamParser.detectHvccNalLengthSize(format.initializationData)
 
@@ -187,9 +246,11 @@ private class DoviInterceptorTrackOutput(
                         DoviBitstreamParser.rewriteConfigRecordToProfile81(block)
                     } else block
                 }
+                val p81Level = (doviRecord?.dvLevel ?: 6).coerceIn(1, 13)
+                val p81Codec = "dvhe.08.%02d".format(java.util.Locale.ROOT, p81Level)
                 format.buildUpon()
                     .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
-                    .setCodecs("dvhe.08.06")
+                    .setCodecs(p81Codec)
                     .setInitializationData(newInit)
                     .build()
             }
@@ -224,7 +285,7 @@ private class DoviInterceptorTrackOutput(
                         .setCodecs(if (codecs.startsWith("avc", true)) codecs else "avc1.640028")
                     else -> builder
                         .setSampleMimeType(MimeTypes.VIDEO_H265)
-                        .setCodecs("hev1.2.4.L153.B0")
+                        .setCodecs(if (codecs.startsWith("hev", true) || codecs.startsWith("hvc", true)) codecs else "hev1.2.4.L153.B0")
                 }
                 builder.build()
             }
@@ -262,7 +323,7 @@ private class DoviInterceptorTrackOutput(
                     }
                     isHevcBase -> {
                         builder.setSampleMimeType(MimeTypes.VIDEO_H265)
-                        builder.setCodecs("hev1.2.4.L153.B0")
+                        builder.setCodecs(if (codecs.startsWith("hev", true) || codecs.startsWith("hvc", true)) codecs else "hev1.2.4.L153.B0")
                         builder.setInitializationData(cleanInit)
                     }
                 }
@@ -337,19 +398,17 @@ private class DoviInterceptorTrackOutput(
         val actualSampleLen = sampleEnd - sampleStart
 
         if (actualSampleLen > 0) {
-            if (sampleStart > 0) {
-                System.arraycopy(stagingBuffer, sampleStart, stagingBuffer, 0, actualSampleLen)
-            }
-
             val filteredLen: Int
             val rpuLen: Int
             val directRpu = if (NativeDoviBridge.isNativeAvailable) {
                 nativeDirectRpuBuf ?: ByteBuffer.allocateDirect(32 * 1024).also { nativeDirectRpuBuf = it }
             } else null
             if (NativeDoviBridge.isNativeAvailable && directRpu != null) {
+                // Copy slice directly from stagingBuffer[sampleStart..sampleEnd) into DirectByteBuffer,
+                // leaving trailing bytes [sampleEnd..stagingLen) for next TS/M2TS frame completely untouched!
                 val directSample = ensureDirectCapacity(actualSampleLen + 512)
                 directSample.clear()
-                directSample.put(stagingBuffer, 0, actualSampleLen)
+                directSample.put(stagingBuffer, sampleStart, actualSampleLen)
                 directRpu.clear()
 
                 val packed = NativeDoviBridge.nativeFilterHevcDirectBufferInPlace(
@@ -364,19 +423,26 @@ private class DoviInterceptorTrackOutput(
                 filteredLen = (packed and 0xFFFF_FFFFL).toInt()
                 rpuLen = (packed ushr 32).toInt()
 
-                // Only copy modified sample bytes back when NALs were stripped or rewritten (0 writeback on untouched frames!)
-                if (filteredLen != actualSampleLen || convertP7ToP81) {
-                    ensureCapacity(filteredLen)
-                    directSample.position(0)
-                    directSample.limit(filteredLen)
-                    directSample.get(stagingBuffer, 0, filteredLen)
-                }
-
                 if (rpuLen > 0 && parseRpuForGl) {
                     val meta = rpuParser.parseRpuDirect(directRpu, rpuLen, timeUs)
                     sessionBridge.pushFrameMetadata(meta, rpuParser.parsedFrameCount)
                 }
+
+                // Stream directly from DirectByteBuffer into Media3 SampleQueue (0 writeback copy, 0 next-frame overwrite!)
+                if (filteredLen > 0) {
+                    directReader.reset(directSample, filteredLen)
+                    var emitted = 0
+                    while (emitted < filteredLen) {
+                        val n = delegate.sampleData(directReader, filteredLen - emitted, false)
+                        if (n <= 0) break
+                        emitted += n
+                    }
+                    delegate.sampleMetadata(timeUs, flags, emitted, 0, null)
+                }
             } else {
+                if (sampleStart > 0) {
+                    System.arraycopy(stagingBuffer, sampleStart, stagingBuffer, 0, actualSampleLen)
+                }
                 if (rpuScratchBuffer.size < 32 * 1024) {
                     rpuScratchBuffer = ByteArray(32 * 1024)
                 }
@@ -396,11 +462,13 @@ private class DoviInterceptorTrackOutput(
                     val meta = rpuParser.parseRpuPayload(rpuScratchBuffer, timeUs, rpuLen)
                     sessionBridge.pushFrameMetadata(meta, rpuParser.parsedFrameCount)
                 }
-            }
 
-            reusableParsable.reset(stagingBuffer, filteredLen)
-            delegate.sampleData(reusableParsable, filteredLen)
-            delegate.sampleMetadata(timeUs, flags, filteredLen, 0, null)
+                if (filteredLen > 0) {
+                    reusableParsable.reset(stagingBuffer, filteredLen)
+                    delegate.sampleData(reusableParsable, filteredLen)
+                    delegate.sampleMetadata(timeUs, flags, filteredLen, 0, null)
+                }
+            }
         } else {
             delegate.sampleMetadata(timeUs, flags, 0, 0, null)
         }
@@ -437,7 +505,10 @@ private class DoviInterceptorTrackOutput(
 
     private fun parseDvProfileFromCodecString(codecs: String): Int? {
         if (codecs.isBlank()) return null
-        val regex = Regex("""(?:dvhe|dvh1|dvav|dva1|dav1)\.?0?(\d{1,2})""", RegexOption.IGNORE_CASE)
-        return regex.find(codecs)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return DV_PROFILE_REGEX.find(codecs)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    companion object {
+        private val DV_PROFILE_REGEX = Regex("""(?:dvhe|dvh1|dvav|dva1|dav1)\.?0?(\d{1,2})""", RegexOption.IGNORE_CASE)
     }
 }

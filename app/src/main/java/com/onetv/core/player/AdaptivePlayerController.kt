@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
 package com.onetv.core.player
 
 import android.app.ActivityManager
@@ -27,6 +29,7 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
@@ -46,6 +49,8 @@ import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.session.MediaSession
+import androidx.compose.runtime.Immutable
+import com.onetv.BuildConfig
 import com.onetv.OneTvApp
 import com.onetv.core.player.dv.DeviceCapabilitiesDetector
 import com.onetv.core.player.dv.DoviAdaptiveExtractorsFactory
@@ -70,11 +75,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ln
 
+@Immutable
 data class TrackChoice(
     val groupIndex: Int,
     val trackIndex: Int,
@@ -85,12 +92,14 @@ data class TrackChoice(
     val isSelected: Boolean
 )
 
+@Immutable
 data class PlaybackTimelineState(
     val positionMs: Long = 0L,
     val bufferedPositionMs: Long = 0L,
     val durationMs: Long = 0L
 )
 
+@Immutable
 data class PlaybackUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
@@ -116,28 +125,63 @@ class AdaptivePlayerController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val capsLock = Any()
+
     @Volatile
-    var hardwareCaps: HardwareCapabilities = runCatching {
-        DeviceCapabilitiesDetector.detect(context)
-    }.getOrDefault(HardwareCapabilities(deviceModelTag = Build.MODEL))
+    private var hardwareCapsInitialized: Boolean = false
+
+    @Volatile
+    var hardwareCaps: HardwareCapabilities = HardwareCapabilities(deviceModelTag = "${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
         private set
+
+    private val _hardwareCapsFlow = MutableStateFlow(hardwareCaps)
+    val hardwareCapsFlow: StateFlow<HardwareCapabilities> = _hardwareCapsFlow.asStateFlow()
+
     val sessionBridge = DoviSessionBridge(hardwareCaps, initialSettings)
 
-    fun refreshDisplayCapabilities() {
-        runCatching {
-            val updated = DeviceCapabilitiesDetector.refreshDisplayAndAudioCaps(context, hardwareCaps)
-            hardwareCaps = updated
-            sessionBridge.hardwareCaps = updated
+    private fun ensureHardwareCapsLoadedSync() {
+        if (hardwareCapsInitialized) return
+        synchronized(capsLock) {
+            if (hardwareCapsInitialized) return
+            runCatching {
+                val detected = DeviceCapabilitiesDetector.detect(context)
+                hardwareCaps = detected
+                sessionBridge.hardwareCaps = detected
+                _hardwareCapsFlow.value = detected
+                hardwareCapsInitialized = true
+            }
         }
     }
 
-    private val httpClient = OneTvApp.applyLanFriendlyTls(
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-    ).build()
+    fun refreshDisplayCapabilitiesAsync() {
+        scope.launch(Dispatchers.IO) {
+            refreshDisplayCapabilities()
+        }
+    }
+
+    fun refreshDisplayCapabilities() {
+        synchronized(capsLock) {
+            runCatching {
+                val updated = if (!hardwareCapsInitialized) {
+                    DeviceCapabilitiesDetector.detect(context)
+                } else {
+                    DeviceCapabilitiesDetector.refreshDisplayAndAudioCaps(context, hardwareCaps)
+                }
+                hardwareCaps = updated
+                sessionBridge.hardwareCaps = updated
+                _hardwareCapsFlow.value = updated
+                hardwareCapsInitialized = true
+            }
+        }
+    }
+
+    // Share OneTvApp's unified OkHttp ConnectionPool (no leaked OkHttpClient thread pools!)
+    private val httpClient: OkHttpClient = OneTvApp.sharedOkHttpClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
 
     private val windowBytesCounter = AtomicLong(0L)
     private val bandwidthTransferListener = object : TransferListener {
@@ -179,8 +223,18 @@ class AdaptivePlayerController(
     @Volatile
     private var activeVideoSurface: Surface? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
-    private var tickerJob: Job? = null
-    private var networkRetryJob: Job? = null
+    private var lastAppliedBoostSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private var lastAppliedBoostPercent: Int = 100
+    private var suspendedForBackground: Boolean = false
+    private var backgroundResumePositionMs: Long = 0L
+    private var precomputedIntroStartMs: Long = -1L
+    private var precomputedIntroEndMs: Long = -1L
+    private val sessionWork = PlaybackSessionWork(scope)
+    private var prepareStartedMs = 0L
+    private val _startupMs = MutableStateFlow<Long?>(null)
+    val startupMs = _startupMs.asStateFlow()
+    private val _rebuffers = MutableStateFlow(0)
+    val rebuffers = _rebuffers.asStateFlow()
     @Volatile
     private var framePtsCallback: ((Long, Long) -> Unit)? = null
 
@@ -209,14 +263,13 @@ class AdaptivePlayerController(
     private var triggeredOutroNextThisSession = false
     var onEpisodeEndedOrOutroReached: (() -> Unit)? = null
     var onPeriodicProgressReport: ((positionMs: Long, durationMs: Long, isPaused: Boolean) -> Unit)? = null
-    var onAutoAudioFallbackToStereoPcm: ((reason: String) -> Unit)? = null
     var onAutoRecoveryNotice: ((notice: String) -> Unit)? = null
     private var autoAudioFallbackTriggeredThisSession = false
 
     private val audioManager: AudioManager? = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-            refreshDisplayCapabilities()
+            refreshDisplayCapabilitiesAsync()
             val btAdded = addedDevices.any { it.isSink && isBluetoothOutputDevice(it) }
             if (btAdded && !sessionForceStereoPcmForBt) {
                 val mode = userSavedSettings.audioOutputMode
@@ -230,14 +283,19 @@ class AdaptivePlayerController(
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-            refreshDisplayCapabilities()
+            refreshDisplayCapabilitiesAsync()
             if (sessionForceStereoPcmForBt && !hasActiveBluetoothAudioSink()) {
                 sessionForceStereoPcmForBt = false
+                if (currentStreamUrl.isNotBlank() && exoPlayer != null) {
+                    restartCurrentMediaForRecovery("已恢复电视音频输出")
+                }
             }
         }
     }
 
     init {
+        // Warm hardware codec & display HDR capabilities off the Main thread so cold start never stalls!
+        refreshDisplayCapabilitiesAsync()
         runCatching {
             audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         }
@@ -272,12 +330,14 @@ class AdaptivePlayerController(
         }
         return base.copy(
             dvColorMode = sessionDvModeOverride ?: base.dvColorMode,
-            preferHardwareDecode = !sessionForceSoftwareVideo,
-            audioOutputMode = btSafeAudio
+            preferHardwareDecode = base.preferHardwareDecode && !sessionForceSoftwareVideo,
+            audioOutputMode = if (autoAudioFallbackTriggeredThisSession) AudioPassthroughMode.PCM_DECODE else btSafeAudio
         )
     }
 
     private var currentStreamUrl: String = ""
+    private var pipelineKey: PlaybackPipelineKey? = null
+    private var subtitleFiles = java.util.concurrent.ConcurrentHashMap<ExternalSubtitleStream, Uri>()
     private var currentStartPositionMs: Long = 0L
     private var currentHintRange: DynamicRangeType = DynamicRangeType.SDR
     private var currentHintDvProfile: Int? = null
@@ -326,25 +386,23 @@ class AdaptivePlayerController(
     }
 
     private fun rebuildExoPlayerOnMain(settings: PlayerSettings) {
+        pipelineKey = settings.pipelineKey()
         val resumePos = exoPlayer?.currentPosition?.takeIf { it > 0L }
             ?: lastKnownPositionMs.takeIf { it > 0L }
             ?: currentStartPositionMs
         runCatching { mediaSession?.release() }
         mediaSession = null
-        exoPlayer?.release()
+        val previous = exoPlayer
+        exoPlayer = null
+        previous?.release()
         loudnessEnhancer?.release()
         loudnessEnhancer = null
+        lastAppliedBoostSessionId = C.AUDIO_SESSION_ID_UNSET
+        lastAppliedBoostPercent = 100
         isAudioPassthroughActive = false
 
         sessionBridge.playerSettings = settings
         audioDelayUs = settings.audioDelayMs.toLong() * 1000L
-
-        val okHttpFactory = OkHttpDataSource.Factory(httpClient)
-            .setUserAgent("OneTV/2.4 (AndroidTV; AdaptiveDoVi)")
-
-        val dataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
-        val extractorsFactory = DoviAdaptiveExtractorsFactory(sessionBridge)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildVideoRenderers(
@@ -477,7 +535,12 @@ class AdaptivePlayerController(
                             .build()
                     }
                     AudioPassthroughMode.AUTO_HDMI -> {
+                        // Protect HDMI ARC receivers from silent 7.1 or >48kHz PCM fallback:
+                        // DefaultAudioSink ONLY invokes AudioProcessors for PCM tracks, never passthrough bitstreams!
+                        val hasMultichannelPcm = AudioFormat.ENCODING_PCM_16BIT in hardwareCaps.hdmiPassthroughEncodings &&
+                            DeviceCapabilitiesDetector.hasDolbyAtmosPassthrough(hardwareCaps)
                         DefaultAudioSink.Builder(context)
+                            .setAudioProcessors(arrayOf(SafeStereoDownmixAudioProcessor(preserveMultichannel = hasMultichannelPcm)))
                             .setEnableFloatOutput(false)
                             .setEnableAudioTrackPlaybackParams(false)
                             .build()
@@ -506,7 +569,9 @@ class AdaptivePlayerController(
                 ) {
                     list = list.filterNot {
                         it.name.contains("dolbyvision", ignoreCase = true) ||
-                            it.name.contains("dolby-vision", ignoreCase = true)
+                            it.name.contains("dolby-vision", ignoreCase = true) ||
+                            it.name.contains("dolby_vision", ignoreCase = true) ||
+                            it.name.contains("dvhe", ignoreCase = true)
                     }
                 }
                 if (!requiresSecureDecoder) {
@@ -540,12 +605,12 @@ class AdaptivePlayerController(
             )
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(5_000, true)
+            // Never retain 5s+ keyframe back-buffer under byte-cap mode (prevents 4K Remux buffer deadlock on 2GB TVs!)
+            .setBackBuffer(0, false)
             .build()
 
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setLooper(Looper.getMainLooper())
-            .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .setHandleAudioBecomingNoisy(true)
@@ -558,10 +623,19 @@ class AdaptivePlayerController(
             )
             .build()
 
+        val currentUi = _uiState.value
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .setPreferredTextLanguages("zh", "chi", "zho", "chs", "zh-CN", "zh-Hans")
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, currentUi.subtitlesDisabled)
             .build()
+        if (currentUi.playbackSpeed != 1.0f) {
+            if (settings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH) {
+                _uiState.update { it.copy(playbackSpeed = 1.0f, isTempBoost2x = false) }
+            } else {
+                player.playbackParameters = PlaybackParameters(currentUi.playbackSpeed)
+            }
+        }
 
         // Runs on ExoPlayer's playback thread — use atomic StateFlow.update, never touch exoPlayer instance here!
         player.setVideoFrameMetadataListener(
@@ -608,8 +682,18 @@ class AdaptivePlayerController(
                 eventTime: AnalyticsListener.EventTime,
                 audioTrackConfig: AudioSink.AudioTrackConfig
             ) {
+                if (exoPlayer !== player) return
                 isAudioPassthroughActive = audioTrackConfig.encoding != AudioFormat.ENCODING_PCM_16BIT &&
                     audioTrackConfig.encoding != AudioFormat.ENCODING_PCM_FLOAT
+                if (isAudioPassthroughActive) {
+                    applyAudioBoost(C.AUDIO_SESSION_ID_UNSET, 100)
+                    if (player.playbackParameters.speed != 1.0f || _uiState.value.playbackSpeed != 1.0f) {
+                        player.playbackParameters = PlaybackParameters.DEFAULT
+                        _uiState.update { it.copy(playbackSpeed = 1.0f, isTempBoost2x = false) }
+                    }
+                } else {
+                    applyAudioBoost(player.audioSessionId, userSavedSettings.audioBoostPercent)
+                }
                 val summary = formatAudioTrackConfigSummary(audioTrackConfig)
                 sessionBridge.updateTelemetry { it.copy(audioOutputSummary = summary) }
             }
@@ -618,6 +702,7 @@ class AdaptivePlayerController(
                 eventTime: AnalyticsListener.EventTime,
                 audioSinkError: Exception
             ) {
+                if (exoPlayer !== player || currentStreamUrl.isBlank()) return
                 val msg = audioSinkError.localizedMessage ?: audioSinkError.javaClass.simpleName
                 sessionBridge.updateTelemetry { it.copy(audioOutputSummary = "输出异常: $msg") }
                 maybeRecoverToSafeStereoPcm("AudioSink 异常")
@@ -627,6 +712,7 @@ class AdaptivePlayerController(
                 eventTime: AnalyticsListener.EventTime,
                 audioCodecError: Exception
             ) {
+                if (exoPlayer !== player || currentStreamUrl.isBlank()) return
                 val msg = audioCodecError.localizedMessage ?: audioCodecError.javaClass.simpleName
                 sessionBridge.updateTelemetry { it.copy(audioOutputSummary = "解码异常: $msg") }
                 maybeRecoverToSafeStereoPcm("音频解码异常")
@@ -644,17 +730,30 @@ class AdaptivePlayerController(
                 eventTime: AnalyticsListener.EventTime,
                 audioSessionId: Int
             ) {
-                applyAudioBoost(audioSessionId, settings.audioBoostPercent)
+                if (exoPlayer === player) applyAudioBoost(audioSessionId, userSavedSettings.audioBoostPercent)
             }
         })
 
         player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (exoPlayer === player && currentStreamUrl.isNotBlank()) {
+                    networkRetryCount = 0
+                    if (_startupMs.value == null) {
+                        _startupMs.value = android.os.SystemClock.elapsedRealtime() - prepareStartedMs
+                    }
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _uiState.update { it.copy(isPlaying = isPlaying) }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (exoPlayer !== player || currentStreamUrl.isBlank()) return
                 _uiState.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
+                if (playbackState == Player.STATE_BUFFERING && _startupMs.value != null && player.playWhenReady) {
+                    _rebuffers.value++
+                }
                 _timelineState.update { it.copy(durationMs = player.duration.coerceAtLeast(0L)) }
                 if (playbackState == Player.STATE_ENDED && !triggeredOutroNextThisSession && !autoNextCancelledForSession) {
                     triggeredOutroNextThisSession = true
@@ -685,6 +784,7 @@ class AdaptivePlayerController(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (exoPlayer !== player || currentStreamUrl.isBlank()) return
                 val isAudioInitOrWriteErr = error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
                 if (isAudioInitOrWriteErr && maybeRecoverToSafeStereoPcm("电视不支持当前音频输出模式")) {
@@ -710,7 +810,6 @@ class AdaptivePlayerController(
                 .build()
         }.getOrNull()
         currentStartPositionMs = resumePos
-        startPositionTicker()
     }
 
     private fun maybeRecoverVideoOrNetworkError(error: PlaybackException): Boolean {
@@ -758,8 +857,7 @@ class AdaptivePlayerController(
             }
             val resumeAt = exoPlayer?.currentPosition?.takeIf { it > 0L } ?: lastKnownPositionMs
             onAutoRecoveryNotice?.invoke("网络波动，正在自动重连 ($attempt/3)...")
-            networkRetryJob?.cancel()
-            networkRetryJob = scope.launch {
+            sessionWork.retry {
                 delay(backoffMs)
                 if (currentStreamUrl.isNotBlank()) {
                     playMediaInternal(
@@ -784,6 +882,8 @@ class AdaptivePlayerController(
 
     private fun restartCurrentMediaForRecovery(notice: String) {
         runOnMain {
+            if (currentStreamUrl.isBlank()) return@runOnMain
+            val resumePlaying = exoPlayer?.playWhenReady == true
             val resumeAt = exoPlayer?.currentPosition?.takeIf { it > 0L } ?: lastKnownPositionMs
             val effective = resolveEffectiveSettings()
             rebuildExoPlayerOnMain(effective)
@@ -797,7 +897,8 @@ class AdaptivePlayerController(
                 chapters = currentChapters,
                 introSkipSec = customIntroSkipSec,
                 outroSkipSec = customOutroSkipSec,
-                preserveSessionFallback = true
+                preserveSessionFallback = true,
+                resumePlaying = resumePlaying
             )
             onAutoRecoveryNotice?.invoke(notice)
         }
@@ -808,11 +909,7 @@ class AdaptivePlayerController(
         val curSettings = resolveEffectiveSettings()
         if (curSettings.audioOutputMode == AudioPassthroughMode.PCM_DECODE) return false
         autoAudioFallbackTriggeredThisSession = true
-        val safeSettings = userSavedSettings.copy(audioOutputMode = AudioPassthroughMode.PCM_DECODE)
-        runOnMain {
-            applyUpdatedSettingsLive(safeSettings, restartPipelineIfNeeded = true)
-            onAutoAudioFallbackToStereoPcm?.invoke("当前电视不支持该音频输出（$reason），已自动切换为立体声 PCM")
-        }
+        restartCurrentMediaForRecovery("$reason，本次播放已切换为立体声 PCM")
         return true
     }
 
@@ -879,12 +976,14 @@ class AdaptivePlayerController(
         chapters: List<ChapterMarker>,
         introSkipSec: Int,
         outroSkipSec: Int,
-        preserveSessionFallback: Boolean
+        preserveSessionFallback: Boolean,
+        resumePlaying: Boolean = if (preserveSessionFallback) exoPlayer?.playWhenReady == true else true
     ) {
         runOnMain {
             prepareMediaJob?.cancel()
             prepareMediaJob = null
-            networkRetryJob?.cancel()
+            // Always re-arm sessionWork (even on preserveSessionFallback/background resume after sessionWork.stop())
+            sessionWork.begin()
             currentStreamUrl = streamUrl
             currentRequestHeaders = headers
             currentStartPositionMs = startPositionMs
@@ -893,9 +992,29 @@ class AdaptivePlayerController(
             currentHintDvProfile = hintDvProfile
             currentExternalSubs = externalSubtitles
             currentChapters = chapters
+            val introStartChapter = chapters.firstOrNull {
+                it.markerType.equals("IntroStart", true) ||
+                    it.name.contains("Intro", true) ||
+                    it.name.contains("片头")
+            }
+            val introEndChapter = chapters.firstOrNull {
+                it.markerType.equals("IntroEnd", true)
+            }
+            if (introStartChapter != null && introEndChapter != null && introEndChapter.startPositionMs > introStartChapter.startPositionMs) {
+                precomputedIntroStartMs = introStartChapter.startPositionMs
+                precomputedIntroEndMs = introEndChapter.startPositionMs
+            } else {
+                precomputedIntroStartMs = -1L
+                precomputedIntroEndMs = -1L
+            }
             customIntroSkipSec = introSkipSec
             customOutroSkipSec = outroSkipSec
+            suspendedForBackground = false
             if (!preserveSessionFallback) {
+                prepareStartedMs = android.os.SystemClock.elapsedRealtime()
+                _startupMs.value = null
+                _rebuffers.value = 0
+                subtitleFiles = java.util.concurrent.ConcurrentHashMap()
                 airdroppedSubUris.clear()
                 autoSkippedIntroThisSession = false
                 triggeredOutroNextThisSession = false
@@ -909,7 +1028,7 @@ class AdaptivePlayerController(
                 sessionForceStereoPcmForBt = hasActiveBluetoothAudioSink() &&
                     (userSavedSettings.audioOutputMode == AudioPassthroughMode.AUTO_HDMI ||
                         userSavedSettings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH)
-                _uiState.update { it.copy(subtitleOffsetMs = 0L) }
+                _uiState.update { it.copy(subtitleOffsetMs = 0L, isTempBoost2x = false) }
             }
             _droppedFrames.value = 0
             _networkSpeedBytesPerSec.value = 0L
@@ -922,13 +1041,23 @@ class AdaptivePlayerController(
                 )
             }
 
-            refreshDisplayCapabilities()
+            ensureHardwareCapsLoadedSync()
+            refreshDisplayCapabilitiesAsync()
             val effectiveSettings = resolveEffectiveSettings()
             sessionBridge.playerSettings = effectiveSettings
             sessionBridge.resetForNewMedia(hintDynamicRange, hintDvProfile)
 
-            if (exoPlayer == null) {
+            if (exoPlayer == null || pipelineKey != effectiveSettings.pipelineKey()) {
                 rebuildExoPlayerOnMain(effectiveSettings)
+            } else if (!preserveSessionFallback) {
+                // Clear per-track overrides from the previous movie/episode when reusing ExoPlayer
+                exoPlayer?.let { p ->
+                    p.trackSelectionParameters = p.trackSelectionParameters
+                        .buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .build()
+                }
             }
 
             val airdroppedSnapshot = airdroppedSubUris.toList()
@@ -936,19 +1065,12 @@ class AdaptivePlayerController(
                 val normalizedSubs = mutableListOf<MediaItem.SubtitleConfiguration>()
                 normalizedSubs.addAll(airdroppedSnapshot)
 
-                for (ext in externalSubtitles) {
-                    if (!isActive) return@launch
-                    val localUtf8Uri = SubtitleCharsetHelper.downloadAndNormalizeToUtf8(
-                        context = context,
-                        httpClient = httpClient,
-                        url = ext.url,
-                        headers = headers,
-                        extHint = ext.codec
-                    ) ?: Uri.parse(ext.url)
-                    if (!isActive) return@launch
-
+                val lazySubs = mutableMapOf<Uri, ExternalSubtitleStream>()
+                for ((index, ext) in externalSubtitles.withIndex()) {
+                    val lazyUri = Uri.parse("onetv-sub://track/$index")
+                    lazySubs[lazyUri] = ext
                     val subMime = SubtitleCharsetHelper.inferSubtitleMimeType(ext.codec)
-                    normalizedSubs += MediaItem.SubtitleConfiguration.Builder(localUtf8Uri)
+                    normalizedSubs += MediaItem.SubtitleConfiguration.Builder(lazyUri)
                         .setMimeType(subMime)
                         .setLanguage(ext.language.ifBlank { "zh" })
                         .setLabel(ext.title.ifBlank { "外挂字幕 (${ext.language})" })
@@ -960,12 +1082,29 @@ class AdaptivePlayerController(
                 val player = exoPlayer ?: return@launch
 
                 val okHttpFactory = OkHttpDataSource.Factory(httpClient)
-                    .setUserAgent("OneTV/1.4 (AndroidTV; AdaptiveDoVi)")
+                    .setUserAgent("OneTV/${BuildConfig.VERSION_NAME} (AndroidTV; AdaptiveDoVi)")
                     .setDefaultRequestProperties(headers)
                     .setTransferListener(bandwidthTransferListener)
                 val dataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
+                // Media3 resolves a sidecar on its loader thread only when that track is selected.
+                val sessionFiles = subtitleFiles
+                val lazyFactory = ResolvingDataSource.Factory(dataSourceFactory) { spec ->
+                    val sub = lazySubs[spec.uri] ?: return@Factory spec
+                    val cached = sessionFiles[sub]?.takeIf { uri ->
+                        uri.scheme != "file" || java.io.File(uri.path.orEmpty()).isFile
+                    }
+                    val local = cached ?: SubtitleCharsetHelper.fetchSubtitleUri(
+                        context, httpClient, sub.url, headers, sub.codec
+                    )?.also { sessionFiles[sub] = it }
+                    if (local == null) runOnMain {
+                        if (currentStreamUrl.isNotBlank() && subtitleFiles === sessionFiles) {
+                            onAutoRecoveryNotice?.invoke("外挂字幕加载失败，可切换其他字幕轨")
+                        }
+                    }
+                    spec.withUri(local ?: Uri.parse("data:text/plain;base64,"))
+                }
                 val mediaSourceFactory = DefaultMediaSourceFactory(
-                    dataSourceFactory,
+                    lazyFactory,
                     DoviAdaptiveExtractorsFactory(sessionBridge)
                 )
 
@@ -982,7 +1121,8 @@ class AdaptivePlayerController(
                     player.seekTo(introSkipSec * 1000L)
                 }
                 player.prepare()
-                player.playWhenReady = true
+                player.playWhenReady = resumePlaying
+                startPositionTicker()
             }
         }
     }
@@ -992,36 +1132,97 @@ class AdaptivePlayerController(
             val p = exoPlayer ?: return _timelineState.value.positionMs
             val pos = p.currentPosition.coerceAtLeast(0L)
             p.pause()
-            return pos
-        }
-        val snap = _timelineState.value.positionMs
-        runOnMain { exoPlayer?.pause() }
-        return snap
-    }
-
-    fun stopAndSnapshotPosition(): Long {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            prepareMediaJob?.cancel()
-            prepareMediaJob = null
-            networkRetryJob?.cancel()
-            networkRetryJob = null
-            val p = exoPlayer ?: return _timelineState.value.positionMs
-            val pos = p.currentPosition.coerceAtLeast(0L)
-            p.stop()
-            p.clearMediaItems()
-            _networkSpeedBytesPerSec.value = 0L
-            _activeCues.value = emptyList()
-            _uiState.update { it.copy(isPlaying = false, isBuffering = false, isTempBoost2x = false) }
+            if (_uiState.value.isTempBoost2x) {
+                setTemporarySpeedBoost(false)
+            }
             return pos
         }
         val snap = _timelineState.value.positionMs
         runOnMain {
+            exoPlayer?.pause()
+            if (_uiState.value.isTempBoost2x) setTemporarySpeedBoost(false)
+        }
+        return snap
+    }
+
+    /**
+     * Releases the 4K hardware MediaCodec & 40-80MB buffers when OneTV moves to the background
+     * so single-decoder TV SoCs (Amlogic/Rockchip/MTK) don't fail or LMK-kill OneTV.
+     */
+    fun suspendForBackground(): Long {
+        var snap = _timelineState.value.positionMs
+        runOnMain {
+            if (currentStreamUrl.isBlank()) return@runOnMain
+            snap = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+            lastKnownPositionMs = snap
+            backgroundResumePositionMs = snap
+            suspendedForBackground = true
+            sessionWork.stop()
             prepareMediaJob?.cancel()
             prepareMediaJob = null
-            networkRetryJob?.cancel()
-            networkRetryJob = null
+            runCatching { mediaSession?.release() }
+            mediaSession = null
+            runCatching { loudnessEnhancer?.release() }
+            loudnessEnhancer = null
+            lastAppliedBoostSessionId = C.AUDIO_SESSION_ID_UNSET
+            lastAppliedBoostPercent = 100
+            exoPlayer?.release()
+            exoPlayer = null
+            sessionBridge.clearRingBuffer()
+            _uiState.update { it.copy(isPlaying = false, isBuffering = false, isTempBoost2x = false) }
+        }
+        return snap
+    }
+
+    fun resumeFromBackgroundIfNeeded() {
+        runOnMain {
+            if (!suspendedForBackground || currentStreamUrl.isBlank()) return@runOnMain
+            suspendedForBackground = false
+            playMediaInternal(
+                streamUrl = currentStreamUrl,
+                headers = currentRequestHeaders,
+                startPositionMs = backgroundResumePositionMs,
+                hintDynamicRange = currentHintRange,
+                hintDvProfile = currentHintDvProfile,
+                externalSubtitles = currentExternalSubs,
+                chapters = currentChapters,
+                introSkipSec = customIntroSkipSec,
+                outroSkipSec = customOutroSkipSec,
+                preserveSessionFallback = true,
+                resumePlaying = false
+            )
+        }
+    }
+
+    fun stopAndSnapshotPosition(): Long {
+        var snap = _timelineState.value.positionMs
+        runOnMain {
+            snap = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs.coerceAtLeast(snap)
+            suspendedForBackground = false
+            currentStreamUrl = ""
+            subtitleFiles = java.util.concurrent.ConcurrentHashMap()
+            currentRequestHeaders = emptyMap()
+            currentExternalSubs = emptyList()
+            currentChapters = emptyList()
+            precomputedIntroStartMs = -1L
+            precomputedIntroEndMs = -1L
+            airdroppedSubUris.clear()
+            onEpisodeEndedOrOutroReached = null
+            onPeriodicProgressReport = null
+            sessionWork.stop()
+            prepareMediaJob?.cancel()
+            prepareMediaJob = null
             exoPlayer?.stop()
+            exoPlayer?.playWhenReady = false
             exoPlayer?.clearMediaItems()
+            runCatching { loudnessEnhancer?.release() }
+            loudnessEnhancer = null
+            lastAppliedBoostSessionId = C.AUDIO_SESSION_ID_UNSET
+            lastAppliedBoostPercent = 100
+            sessionBridge.clearRingBuffer()
+            currentStartPositionMs = 0L
+            lastKnownPositionMs = 0L
+            _timelineState.value = PlaybackTimelineState()
             _networkSpeedBytesPerSec.value = 0L
             _activeCues.value = emptyList()
             _uiState.update { it.copy(isPlaying = false, isBuffering = false, isTempBoost2x = false) }
@@ -1038,6 +1239,9 @@ class AdaptivePlayerController(
                 sessionDvModeOverride = null
                 videoFallbackCount = 0
             }
+            if (oldSettings.preferHardwareDecode != newSettings.preferHardwareDecode && newSettings.preferHardwareDecode) {
+                sessionForceSoftwareVideo = false
+            }
             if (oldSettings.audioOutputMode != newSettings.audioOutputMode) {
                 autoAudioFallbackTriggeredThisSession = false
                 sessionForceStereoPcmForBt = hasActiveBluetoothAudioSink() &&
@@ -1049,11 +1253,11 @@ class AdaptivePlayerController(
             sessionBridge.playerSettings = effective
             exoPlayer?.audioSessionId?.let { applyAudioBoost(it, effective.audioBoostPercent) }
 
-            val pipelineChanged = oldSettings.dvColorMode != newSettings.dvColorMode ||
-                oldSettings.audioOutputMode != newSettings.audioOutputMode
+            val pipelineChanged = pipelineKey != effective.pipelineKey()
 
             if (restartPipelineIfNeeded && pipelineChanged && currentStreamUrl.isNotBlank()) {
                 val pos = exoPlayer?.currentPosition ?: lastKnownPositionMs
+                val resumePlaying = exoPlayer?.playWhenReady == true
                 rebuildExoPlayerOnMain(effective)
                 playMediaInternal(
                     streamUrl = currentStreamUrl,
@@ -1065,16 +1269,20 @@ class AdaptivePlayerController(
                     chapters = currentChapters,
                     introSkipSec = customIntroSkipSec,
                     outroSkipSec = customOutroSkipSec,
-                    preserveSessionFallback = true
+                    preserveSessionFallback = true,
+                    resumePlaying = resumePlaying
                 )
             }
         }
     }
 
-    fun injectAirdroppedSubtitle(rawBytes: ByteArray, fileName: String) {
-        runOnMain {
+    suspend fun injectAirdroppedSubtitle(rawBytes: ByteArray, fileName: String, paired: () -> Boolean): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            if (currentStreamUrl.isBlank() || !paired()) return@withContext false
+            val session = subtitleFiles
             val ext = fileName.substringAfterLast('.', "srt")
-            val uri = SubtitleCharsetHelper.normalizeBytesToTempFile(context, rawBytes, ext)
+            val uri = withContext(Dispatchers.IO) { SubtitleCharsetHelper.normalizeBytesToTempFile(context, rawBytes, ext) }
+            if (session !== subtitleFiles || !paired()) return@withContext false
             val subCfg = MediaItem.SubtitleConfiguration.Builder(uri)
                 .setMimeType(SubtitleCharsetHelper.inferSubtitleMimeType(ext))
                 .setLanguage("zh")
@@ -1083,7 +1291,16 @@ class AdaptivePlayerController(
                 .build()
             airdroppedSubUris.add(0, subCfg)
             if (currentStreamUrl.isNotBlank()) {
-                val pos = exoPlayer?.currentPosition ?: 0L
+                // Re-enable text track and clear prior override so airdropped subtitle renders immediately!
+                exoPlayer?.let { p ->
+                    p.trackSelectionParameters = p.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .build()
+                }
+                _uiState.update { it.copy(subtitlesDisabled = false) }
+                val pos = exoPlayer?.currentPosition ?: lastKnownPositionMs
                 playMediaInternal(
                     streamUrl = currentStreamUrl,
                     headers = currentRequestHeaders,
@@ -1097,8 +1314,8 @@ class AdaptivePlayerController(
                     preserveSessionFallback = true
                 )
             }
+            true
         }
-    }
 
     private fun computeSafeVideoBufferBytes(): Int {
         val totalMemMb = runCatching {
@@ -1110,6 +1327,7 @@ class AdaptivePlayerController(
         // Strict byte cap prevents 4K Remux / 4K60 streams from hoarding 200-500MB in Dalvik LOS
         // and triggering 500ms+ ART GC pauses that drop 60fps frames or cause OOM on 2GB TV boxes.
         return when {
+            totalMemMb <= 1536L -> 24 * 1024 * 1024
             totalMemMb <= 2560L -> 40 * 1024 * 1024
             totalMemMb <= 4608L -> 56 * 1024 * 1024
             else -> 80 * 1024 * 1024
@@ -1150,7 +1368,7 @@ class AdaptivePlayerController(
     fun togglePlayPause() {
         runOnMain {
             val p = exoPlayer ?: return@runOnMain
-            if (p.isPlaying) p.pause() else p.play()
+            if (p.playWhenReady) p.pause() else p.play()
         }
     }
 
@@ -1207,14 +1425,34 @@ class AdaptivePlayerController(
     }
 
     fun adjustSubtitleOffset(deltaMs: Long) {
-        val next = (_uiState.value.subtitleOffsetMs + deltaMs).coerceIn(-15_000L, 15_000L)
+        val prev = _uiState.value.subtitleOffsetMs
+        val next = (prev + deltaMs).coerceIn(-15_000L, 15_000L)
         subtitleOffsetUs = next * 1000L
         _uiState.update { it.copy(subtitleOffsetMs = next) }
+        // Media3 TextRenderer discards past cues monotonically: when delaying subs (next > prev),
+        // adjusted time moves backward, so trigger a micro-reseek at currentPosition to reload cues cleanly!
+        if (next > prev) {
+            runOnMain {
+                val p = exoPlayer ?: return@runOnMain
+                if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
+                    p.seekTo(p.currentPosition.coerceAtLeast(0L))
+                }
+            }
+        }
     }
 
     fun resetSubtitleOffset() {
+        val prev = _uiState.value.subtitleOffsetMs
         subtitleOffsetUs = 0L
         _uiState.update { it.copy(subtitleOffsetMs = 0L) }
+        if (prev < 0L) {
+            runOnMain {
+                val p = exoPlayer ?: return@runOnMain
+                if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
+                    p.seekTo(p.currentPosition.coerceAtLeast(0L))
+                }
+            }
+        }
     }
 
     fun selectAudioTrack(choice: TrackChoice) {
@@ -1316,12 +1554,18 @@ class AdaptivePlayerController(
     }
 
     private fun applyAudioBoost(audioSessionId: Int, boostPercent: Int) {
+        val effectivePercent = if (isAudioPassthroughActive) 100 else boostPercent
+        if (audioSessionId == lastAppliedBoostSessionId && effectivePercent == lastAppliedBoostPercent) {
+            return
+        }
         runCatching {
             loudnessEnhancer?.release()
             loudnessEnhancer = null
-            if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && boostPercent > 100) {
+            lastAppliedBoostSessionId = audioSessionId
+            lastAppliedBoostPercent = effectivePercent
+            if (audioSessionId != C.AUDIO_SESSION_ID_UNSET && effectivePercent > 100) {
                 val enhancer = LoudnessEnhancer(audioSessionId)
-                val gainMb = (2000.0 * (ln(boostPercent / 100.0) / ln(10.0))).toInt().coerceIn(0, 2000)
+                val gainMb = (2000.0 * (ln(effectivePercent / 100.0) / ln(10.0))).toInt().coerceIn(0, 2000)
                 enhancer.setTargetGain(gainMb)
                 enhancer.enabled = true
                 loudnessEnhancer = enhancer
@@ -1330,9 +1574,9 @@ class AdaptivePlayerController(
     }
 
     private fun startPositionTicker() {
-        tickerJob?.cancel()
-        tickerJob = scope.launch {
+        sessionWork.prepared {
             var tickCount = 0
+            var lastBwSampleMs = android.os.SystemClock.elapsedRealtime()
             while (isActive) {
                 val p = exoPlayer
                 if (p != null) {
@@ -1340,17 +1584,9 @@ class AdaptivePlayerController(
                     if (pos > 0L) lastKnownPositionMs = pos
                     val dur = p.duration.coerceAtLeast(0L)
 
-                    val introStart = currentChapters.firstOrNull {
-                        it.markerType.equals("IntroStart", true) ||
-                            it.name.contains("Intro", true) ||
-                            it.name.contains("片头")
-                    }
-                    val introEnd = currentChapters.firstOrNull {
-                        it.markerType.equals("IntroEnd", true)
-                    }
-                    val resolvedIntroEndMs = when {
-                        introStart != null && introEnd != null && introEnd.startPositionMs > introStart.startPositionMs ->
-                            if (pos in introStart.startPositionMs..(introEnd.startPositionMs - 1500L)) introEnd.startPositionMs else null
+                    var resolvedIntroEndMs = when {
+                        precomputedIntroStartMs >= 0L && precomputedIntroEndMs > precomputedIntroStartMs ->
+                            if (pos in precomputedIntroStartMs..(precomputedIntroEndMs - 1500L)) precomputedIntroEndMs else null
                         customIntroSkipSec > 0 && pos < customIntroSkipSec * 1000L ->
                             customIntroSkipSec * 1000L
                         else -> null
@@ -1362,6 +1598,7 @@ class AdaptivePlayerController(
                     ) {
                         autoSkippedIntroThisSession = true
                         p.seekTo(resolvedIntroEndMs)
+                        resolvedIntroEndMs = null
                     }
 
                     if (dur > 60_000L &&
@@ -1385,21 +1622,25 @@ class AdaptivePlayerController(
 
                     tickCount++
                     if (tickCount % 2 == 0) {
+                        val nowMs = android.os.SystemClock.elapsedRealtime()
+                        val elapsedMs = (nowMs - lastBwSampleMs).coerceAtLeast(250L)
+                        lastBwSampleMs = nowMs
                         val deltaBytes = windowBytesCounter.getAndSet(0L)
+                        val bytesPerSec = (deltaBytes * 1000L) / elapsedMs
                         val curSpeed = _networkSpeedBytesPerSec.value
-                        val smoothedSpeed = if (deltaBytes == 0L && curSpeed < 32_768L) {
+                        val smoothedSpeed = if (bytesPerSec == 0L && curSpeed < 32_768L) {
                             0L
                         } else if (curSpeed == 0L) {
-                            deltaBytes
+                            bytesPerSec
                         } else {
-                            ((curSpeed * 4L + deltaBytes * 6L) / 10L)
+                            ((curSpeed * 4L + bytesPerSec * 6L) / 10L)
                         }
                         if (smoothedSpeed != curSpeed) {
                             _networkSpeedBytesPerSec.value = smoothedSpeed
                         }
                     }
                     if (tickCount % 10 == 0 && dur > 0L) {
-                        onPeriodicProgressReport?.invoke(pos, dur, !p.isPlaying)
+                        onPeriodicProgressReport?.invoke(pos, dur, !p.playWhenReady)
                     }
                 }
                 delay(500L)
@@ -1415,8 +1656,7 @@ class AdaptivePlayerController(
             }
             prepareMediaJob?.cancel()
             prepareMediaJob = null
-            tickerJob?.cancel()
-            networkRetryJob?.cancel()
+            sessionWork.stop()
             scope.cancel()
             runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
             runCatching { mediaSession?.release() }

@@ -1,8 +1,8 @@
 [package]
 name = "onetv_dovi"
-version = "2.2.0"
+version = "2.4.2"
 edition = "2021"
-description = "OneTV Unified Rust Native Engine: Zero-Copy Dolby Vision SIMD/RPU, NEON Stereo Downmix+FIR, and 20k-Hanzi Pinyin Search"
+description = "OneTV Unified Rust Native Engine: Zero-Copy Dolby Vision SIMD/RPU, NEON Stereo/Multichannel Downmix+FIR, and 20k-Hanzi Pinyin Search"
 
 [lib]
 name = "onetv_dovi"
@@ -18,5 +18,5 @@ pinyin = "0.10"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = "symbols"

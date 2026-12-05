@@ -129,15 +129,15 @@ flowchart LR
 
 ### 方式一：直接下载正式版 APK（推荐）
 
-前往 [**GitHub Releases**](https://github.com/lhp462/OneTV/releases/latest) 下载最新 `OneTV-v2.4.0-release.apk`（约 12.1 MB）：
+前往 [**GitHub Releases**](https://github.com/lhp462/OneTV/releases/latest) 下载最新 `OneTV-v2.4.1-release.apk`：
 
 - **U 盘安装**：将 APK 拷贝至 U 盘，插入电视或盒子用文件管理器直接安装。
 - **ADB 局域网安装**：
   ```bash
   adb connect <电视盒子局域网IP>:5555
-  adb install -r OneTV-v2.4.0-release.apk
+  adb install -r OneTV-v2.4.1-release.apk
   ```
-- 安装完成后打开 OneTV，点击首页 **「手机扫码添加」** 即可用手机浏览器快速录入 Emby / Jellyfin / WebDAV / SMB 媒体源；后续新版本可直接在 **「设置 → 应用更新」** 一键覆盖升级。
+- 在可信的同一局域网内，打开电视端扫码窗口，可录入 Emby / Jellyfin / WebDAV 或投送直链；SMB 在电视的媒体源页配置。在播放页的字幕菜单扫码可向当前影片添加字幕。二维码有效期 5 分钟，关闭窗口或将应用退至后台会立即撤销配对。配对凭证不替代网络加密，请勿将端口转发到公网。
 
 ### 方式二：从源码编译
 
@@ -147,9 +147,13 @@ flowchart LR
 git clone https://github.com/lhp462/OneTV.git
 cd OneTV
 
-# 运行单元测试并构建 Release APK
-./gradlew :app:testDebugUnitTest :app:assembleRelease
+# 本地开发，不需要发布密钥
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
+
+制作覆盖升级包时配置 `ONETV_KEYSTORE_PATH`、`ONETV_KEYSTORE_PASSWORD`、`ONETV_KEY_ALIAS`、`ONETV_KEY_PASSWORD` 后运行 `:app:assembleRelease`。发布证书必须与仓库的 `release-cert.sha256` 一致；缺少历史密钥时不要使用 debug 密钥替代。CI 从 `ONETV_KEYSTORE_BASE64` Secret 读取密钥并复核最终 APK。
+
+**TV 验收**：仅用遥控器验证窄屏和双栏布局的分类、返回和焦点恢复；连续播放两集并检查第二集的续播点。对同一片源分别测试内置扬声器、蓝牙与 HDMI，暂停时切换输出应保持暂停。在 SDR/HDR 设备上检查画面和诊断面板；记录首帧、播放中缓冲次数和丢帧。首帧从播放器收到片源开始计时，不含详情页请求；缓冲次数包含拖动进度引发的缓冲。测试慢字幕时，分别记录未选轨和选轨后的表现。
 
 如需二次开发并重新编译 Rust 原生加速库（需提前安装 Rustup、`aarch64-linux-android`、`armv7-linux-androideabi` 目标与 Android NDK r27+）：
 

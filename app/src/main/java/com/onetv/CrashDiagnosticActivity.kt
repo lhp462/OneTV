@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.Button
@@ -11,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
+import kotlin.system.exitProcess
 
 /**
  * Pure Android View diagnostic screen running in isolated `:crash_reporter` process.
@@ -19,17 +22,51 @@ import java.io.File
  */
 class CrashDiagnosticActivity : Activity() {
 
+    private var resetConfirmArmed = false
+
+    private fun Int.dp(): Int = (this * resources.displayMetrics.density).toInt()
+
+    private fun createTvButtonBackground(normalColor: Int, focusedColor: Int): StateListDrawable {
+        val focused = GradientDrawable().apply {
+            setColor(focusedColor)
+            cornerRadius = 10.dp().toFloat()
+            setStroke(2.dp(), Color.WHITE)
+        }
+        val normal = GradientDrawable().apply {
+            setColor(normalColor)
+            cornerRadius = 10.dp().toFloat()
+            setStroke(1.dp(), Color.parseColor("#33FFFFFF"))
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(android.R.attr.state_pressed), focused)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun launchMainAndTerminateProcess() {
+        val launch = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        startActivity(launch)
+        finish()
+        exitProcess(0)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val traceText = intent?.getStringExtra(EXTRA_TRACE)
-            ?: runCatching { File(filesDir, "last_crash.txt").readText() }.getOrNull()
+        // Prefer full persisted trace file (main process only puts a 4KB Binder-safe preview in Intent)
+        val traceText = runCatching {
+            File(filesDir, "last_crash.txt").takeIf { it.isFile && it.length() > 0L }?.readText()
+        }.getOrNull()
+            ?: intent?.getStringExtra(EXTRA_TRACE)
             ?: "未知异常"
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0A0F1D"))
-            setPadding(48, 36, 48, 36)
+            setPadding(44.dp(), 32.dp(), 44.dp(), 32.dp())
         }
 
         val header = TextView(this).apply {
@@ -43,33 +80,71 @@ class CrashDiagnosticActivity : Activity() {
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START
-            setPadding(0, 20, 0, 20)
+            setPadding(0, 16.dp(), 0, 16.dp())
         }
 
-        val restartBtn = Button(this).apply {
-            text = "重新启动应用"
-            isFocusable = true
-            isFocusableInTouchMode = true
-            setOnClickListener {
-                val launch = Intent(this@CrashDiagnosticActivity, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        fun makeBtn(label: String, normalBg: Int, focusedBg: Int, marginEndDp: Int): Button {
+            return Button(this).apply {
+                text = label
+                isAllCaps = false
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setTextColor(Color.WHITE)
+                setPadding(18.dp(), 10.dp(), 18.dp(), 10.dp())
+                background = createTvButtonBackground(normalBg, focusedBg)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = marginEndDp.dp()
                 }
-                startActivity(launch)
-                finish()
             }
+        }
+
+        val restartBtn = makeBtn(
+            label = "重新启动应用",
+            normalBg = Color.parseColor("#1D4ED8"),
+            focusedBg = Color.parseColor("#2563EB"),
+            marginEndDp = 12
+        ).apply {
+            setOnClickListener { launchMainAndTerminateProcess() }
         }
         btnRow.addView(restartBtn)
 
-        val resetBtn = Button(this).apply {
-            text = "重置设置并重启"
-            isFocusable = true
+        val clearCacheBtn = makeBtn(
+            label = "清理缓存并重启",
+            normalBg = Color.parseColor("#1E293B"),
+            focusedBg = Color.parseColor("#334155"),
+            marginEndDp = 12
+        ).apply {
             setOnClickListener {
-                runCatching { File(filesDir, "onetv_store").deleteRecursively() }
-                val launch = Intent(this@CrashDiagnosticActivity, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                // Safe recovery: delete caches & search index only, keeping server credentials & watch history intact!
+                runCatching {
+                    val store = File(filesDir, "onetv_store")
+                    File(store, "home_dashboard_cache.json").delete()
+                    File(store, "search_index").deleteRecursively()
+                    File(store, "scraped_shards").deleteRecursively()
+                    cacheDir.deleteRecursively()
                 }
-                startActivity(launch)
-                finish()
+                launchMainAndTerminateProcess()
+            }
+        }
+        btnRow.addView(clearCacheBtn)
+
+        val resetBtn = makeBtn(
+            label = "重置全部设置并重启",
+            normalBg = Color.parseColor("#7F1D1D"),
+            focusedBg = Color.parseColor("#B91C1C"),
+            marginEndDp = 0
+        ).apply {
+            setOnClickListener {
+                if (!resetConfirmArmed) {
+                    resetConfirmArmed = true
+                    text = "再次确认：清空所有服务器与设置"
+                } else {
+                    runCatching { File(filesDir, "onetv_store").deleteRecursively() }
+                    launchMainAndTerminateProcess()
+                }
             }
         }
         btnRow.addView(resetBtn)
@@ -89,7 +164,7 @@ class CrashDiagnosticActivity : Activity() {
             textSize = 12f
             setTextColor(Color.parseColor("#E2E8F0"))
             typeface = Typeface.MONOSPACE
-            setPadding(24, 24, 24, 24)
+            setPadding(20.dp(), 18.dp(), 20.dp(), 18.dp())
             setBackgroundColor(Color.parseColor("#131C31"))
         }
         scroll.addView(body)

@@ -6,7 +6,7 @@
 
 use pinyin::ToPinyinMulti;
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{LazyLock, RwLock};
 
 const MAX_VARIANTS: usize = 8;
 
@@ -26,11 +26,20 @@ struct SearchEntry {
     keys: TitleKeys,
 }
 
+/// Prepared outside the global `RwLock::write()` so background ingestion NEVER blocks UI queries!
+pub struct PreparedSearchEntry {
+    server_id: String,
+    item_id: String,
+    title_char_len: u16,
+    rating_x10: u16,
+    keys: TitleKeys,
+}
+
 pub struct RustSearchIndex {
     server_to_idx: HashMap<String, u16>,
     idx_to_server: Vec<String>,
-    // (server_idx, item_id) -> index in `entries`
-    dedup_map: HashMap<(u16, String), usize>,
+    /// Per-server map: `item_id -> index in entries` (enables zero-alloc `&str` lookup!).
+    server_item_maps: Vec<HashMap<String, usize>>,
     entries: Vec<SearchEntry>,
 }
 
@@ -39,7 +48,7 @@ impl RustSearchIndex {
         Self {
             server_to_idx: HashMap::with_capacity(8),
             idx_to_server: Vec::with_capacity(8),
-            dedup_map: HashMap::with_capacity(4096),
+            server_item_maps: Vec::with_capacity(8),
             entries: Vec::with_capacity(4096),
         }
     }
@@ -52,12 +61,15 @@ impl RustSearchIndex {
         let owned = server_id.to_string();
         self.idx_to_server.push(owned.clone());
         self.server_to_idx.insert(owned, idx);
+        self.server_item_maps.push(HashMap::with_capacity(512));
         idx
     }
 
-    /// Batch ingest TSV lines: `serverId\titemId\ttitle\torigTitle\trating\n`
-    pub fn ingest_tsv_batch(&mut self, tsv: &str) -> usize {
-        for line in tsv.lines() {
+    /// Parses TSV lines and computes Pinyin keys WITHOUT holding any lock.
+    pub fn prepare_tsv_batch(tsv: &str) -> Vec<PreparedSearchEntry> {
+        let mut out = Vec::with_capacity(256);
+        for raw_line in tsv.lines() {
+            let line = raw_line.trim_end_matches('\r');
             if line.is_empty() {
                 continue;
             }
@@ -81,36 +93,65 @@ impl RustSearchIndex {
                 .map(|r| (r.max(0.0) * 10.0).round() as u16)
                 .unwrap_or(0);
 
-            let srv_idx = self.intern_server(server_id);
-            let key = (srv_idx, item_id.to_string());
-            if let Some(&existing_pos) = self.dedup_map.get(&key) {
-                let existing = &mut self.entries[existing_pos];
-                if rating_x10 > existing.rating_x10 {
-                    existing.rating_x10 = rating_x10;
-                }
-                continue;
-            }
-
             let keys = build_title_keys(title, orig_title);
             let char_len = title.chars().count().min(u16::MAX as usize) as u16;
-            let pos = self.entries.len();
-            self.entries.push(SearchEntry {
-                server_idx: srv_idx,
-                item_id: key.1.clone(),
+            out.push(PreparedSearchEntry {
+                server_id: server_id.to_string(),
+                item_id: item_id.to_string(),
                 title_char_len: char_len,
                 rating_x10,
                 keys,
             });
-            self.dedup_map.insert(key, pos);
+        }
+        out
+    }
+
+    /// Commits a precomputed batch under brief write lock, updating titles if renamed on server.
+    pub fn commit_prepared_batch(&mut self, batch: Vec<PreparedSearchEntry>) -> usize {
+        for item in batch {
+            let srv_idx = self.intern_server(&item.server_id);
+            let existing_pos = self.server_item_maps[srv_idx as usize]
+                .get(item.item_id.as_str())
+                .copied();
+            if let Some(pos) = existing_pos {
+                let existing = &mut self.entries[pos];
+                if item.rating_x10 > existing.rating_x10 {
+                    existing.rating_x10 = item.rating_x10;
+                }
+                if existing.keys.lower_title != item.keys.lower_title
+                    || (!item.keys.lower_orig.is_empty()
+                        && existing.keys.lower_orig != item.keys.lower_orig)
+                {
+                    existing.title_char_len = item.title_char_len;
+                    existing.keys = item.keys;
+                }
+                continue;
+            }
+
+            let pos = self.entries.len();
+            self.server_item_maps[srv_idx as usize].insert(item.item_id.clone(), pos);
+            self.entries.push(SearchEntry {
+                server_idx: srv_idx,
+                item_id: item.item_id,
+                title_char_len: item.title_char_len,
+                rating_x10: item.rating_x10,
+                keys: item.keys,
+            });
         }
         self.entries.len()
+    }
+
+    /// Batch ingest TSV lines: `serverId\titemId\ttitle\torigTitle\trating\n`
+    pub fn ingest_tsv_batch(&mut self, tsv: &str) -> usize {
+        let batch = Self::prepare_tsv_batch(tsv);
+        self.commit_prepared_batch(batch)
     }
 
     pub fn total_count(&self) -> usize {
         self.entries.len()
     }
 
-    /// Removes all indexed entries belonging to `server_id` and rebuilds the dedup table.
+    /// Removes all indexed entries belonging to `server_id`, rebuilds maps, and shrinks native heap.
     pub fn remove_server(&mut self, server_id: &str) -> usize {
         let Some(&srv_idx) = self.server_to_idx.get(server_id) else {
             return self.entries.len();
@@ -118,20 +159,38 @@ impl RustSearchIndex {
         let prev_len = self.entries.len();
         self.entries.retain(|e| e.server_idx != srv_idx);
         if self.entries.len() != prev_len {
-            self.dedup_map.clear();
-            for (pos, entry) in self.entries.iter().enumerate() {
-                self.dedup_map.insert((entry.server_idx, entry.item_id.clone()), pos);
+            for map in &mut self.server_item_maps {
+                map.clear();
             }
+            for (pos, entry) in self.entries.iter().enumerate() {
+                self.server_item_maps[entry.server_idx as usize]
+                    .insert(entry.item_id.clone(), pos);
+            }
+            for map in &mut self.server_item_maps {
+                map.shrink_to_fit();
+            }
+            self.entries.shrink_to_fit();
         }
         self.entries.len()
     }
 
-    /// Clears the entire off-heap index.
+    /// Clears the entire off-heap index and releases native memory back to OS.
     pub fn clear(&mut self) {
         self.server_to_idx.clear();
+        self.server_to_idx.shrink_to_fit();
         self.idx_to_server.clear();
-        self.dedup_map.clear();
+        self.idx_to_server.shrink_to_fit();
+        self.server_item_maps.clear();
+        self.server_item_maps.shrink_to_fit();
         self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    /// Zero-allocation cached score lookup (avoids JNI String conversion on cache hit).
+    pub fn score_cached_only(&self, server_id: &str, item_id: &str, query: &str) -> Option<i32> {
+        let &srv_idx = self.server_to_idx.get(server_id)?;
+        let &pos = self.server_item_maps[srv_idx as usize].get(item_id)?;
+        Some(score_match(&self.entries[pos].keys, query))
     }
 
     pub fn score_cached_or_compute(
@@ -142,10 +201,8 @@ impl RustSearchIndex {
         orig_title: &str,
         query: &str,
     ) -> i32 {
-        if let Some(&srv_idx) = self.server_to_idx.get(server_id) {
-            if let Some(&pos) = self.dedup_map.get(&(srv_idx, item_id.to_string())) {
-                return score_match(&self.entries[pos].keys, query);
-            }
+        if let Some(cached) = self.score_cached_only(server_id, item_id, query) {
+            return cached;
         }
         let keys = build_title_keys(title, orig_title);
         score_match(&keys, query)
@@ -176,7 +233,6 @@ impl RustSearchIndex {
             _ => None,
         };
 
-        // Precompute allowed server flags (scales cleanly beyond 64 servers with O(1) lookup).
         let allowed_flags: Option<Vec<bool>> = allowed_servers.map(|allowed| {
             self.idx_to_server
                 .iter()
@@ -206,16 +262,21 @@ impl RustSearchIndex {
             }
         }
 
-        // Higher score first -> shorter title first -> higher community rating first
-        scored.sort_unstable_by(|a, b| {
+        let cmp = |a: &(i32, u16, u16, usize), b: &(i32, u16, u16, usize)| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| b.2.cmp(&a.2))
-        });
+        };
+
+        // Partial O(N) selection + O(K log K) sort for top-K instead of sorting all thousands of matches
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(cmp);
 
         scored
             .into_iter()
-            .take(limit)
             .map(|(_, _, _, entry_idx)| {
                 let e = &self.entries[entry_idx];
                 let srv = &self.idx_to_server[e.server_idx as usize];
@@ -229,13 +290,19 @@ impl RustSearchIndex {
     }
 }
 
-pub static GLOBAL_SEARCH_INDEX: std::sync::LazyLock<RwLock<RustSearchIndex>> =
-    std::sync::LazyLock::new(|| RwLock::new(RustSearchIndex::new()));
+pub static GLOBAL_SEARCH_INDEX: LazyLock<RwLock<RustSearchIndex>> =
+    LazyLock::new(|| RwLock::new(RustSearchIndex::new()));
 
 #[inline]
 fn is_cjk(ch: char) -> bool {
     let code = ch as u32;
     (0x4E00..=0x9FFF).contains(&code) || (0x3400..=0x4DBF).contains(&code)
+}
+
+/// Compact inline token options avoiding `Vec<Vec<String>>` heap churn during 30k-title ingest.
+enum TokenOptions {
+    Chars { buf: [u8; 3], len: u8 },
+    Digits(String),
 }
 
 fn build_title_keys(title: &str, original_title: &str) -> TitleKeys {
@@ -271,16 +338,14 @@ fn extract_initials_and_pinyin(
     out_variants: &mut Vec<String>,
     mut full_pinyin_out: Option<&mut String>,
 ) {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let mut token_options: Vec<Vec<String>> = Vec::with_capacity(n);
+    let mut token_options: Vec<TokenOptions> = Vec::with_capacity(16);
     let mut raw_english_words: Vec<String> = Vec::with_capacity(8);
 
-    let mut i = 0usize;
-    while i < n {
-        let ch = chars[i];
+    let mut iter = text.chars().peekable();
+    while let Some(ch) = iter.next() {
         if is_cjk(ch) {
-            let mut opts: Vec<String> = Vec::with_capacity(3);
+            let mut buf = [0u8; 3];
+            let mut len = 0u8;
             if let Some(multi) = ch.to_pinyin_multi() {
                 let mut first_syllable_written = false;
                 for py in multi {
@@ -292,74 +357,97 @@ fn extract_initials_and_pinyin(
                             }
                             first_syllable_written = true;
                         }
-                        if let Some(first_c) = plain.chars().next() {
-                            let s = first_c.to_ascii_lowercase().to_string();
-                            if !opts.contains(&s) && opts.len() < 3 {
-                                opts.push(s);
+                        if let Some(&first_b) = plain.as_bytes().first() {
+                            let lc = first_b.to_ascii_lowercase();
+                            if (len as usize) < 3 && !buf[..len as usize].contains(&lc) {
+                                buf[len as usize] = lc;
+                                len += 1;
                             }
                         }
                     }
                 }
             }
-            if !opts.is_empty() {
-                token_options.push(opts);
+            if len > 0 {
+                token_options.push(TokenOptions::Chars { buf, len });
             }
-            i += 1;
         } else if ch.is_ascii_alphabetic() {
-            let start = i;
-            while i < n && chars[i].is_ascii_alphabetic() {
-                i += 1;
+            let first_b = (ch as u8).to_ascii_lowercase();
+            let mut word = String::with_capacity(8);
+            word.push(first_b as char);
+            while let Some(&nc) = iter.peek() {
+                if nc.is_ascii_alphabetic() {
+                    word.push(nc.to_ascii_lowercase());
+                    iter.next();
+                } else {
+                    break;
+                }
             }
-            let word: String = chars[start..i]
-                .iter()
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
             if let Some(ref mut fp) = full_pinyin_out {
                 fp.push_str(&word);
             }
-            if let Some(first_c) = word.chars().next() {
-                token_options.push(vec![first_c.to_string()]);
-            }
+            token_options.push(TokenOptions::Chars {
+                buf: [first_b, 0, 0],
+                len: 1,
+            });
             raw_english_words.push(word);
         } else if ch.is_ascii_digit() {
-            let start = i;
-            while i < n && chars[i].is_ascii_digit() {
-                i += 1;
+            let mut digits = String::with_capacity(4);
+            digits.push(ch);
+            while let Some(&nc) = iter.peek() {
+                if nc.is_ascii_digit() {
+                    digits.push(nc);
+                    iter.next();
+                } else {
+                    break;
+                }
             }
-            let digits: String = chars[start..i].iter().collect();
             if let Some(ref mut fp) = full_pinyin_out {
                 fp.push_str(&digits);
             }
-            token_options.push(vec![digits.clone()]);
+            token_options.push(TokenOptions::Digits(digits.clone()));
             raw_english_words.push(digits);
-        } else {
-            i += 1;
         }
     }
 
     if !token_options.is_empty() {
-        let mut prefixes = vec![String::new()];
+        let mut prefixes = vec![String::with_capacity(token_options.len())];
         for opts in &token_options {
-            let mut next = Vec::with_capacity((prefixes.len() * opts.len()).min(MAX_VARIANTS));
-            'outer: for pref in &prefixes {
-                for opt in opts {
-                    if next.len() >= MAX_VARIANTS {
-                        break 'outer;
+            match opts {
+                TokenOptions::Chars { buf, len } if *len == 1 => {
+                    let ch = buf[0] as char;
+                    for pref in &mut prefixes {
+                        pref.push(ch);
                     }
-                    let mut combined = String::with_capacity(pref.len() + opt.len());
-                    combined.push_str(pref);
-                    combined.push_str(opt);
-                    next.push(combined);
+                }
+                TokenOptions::Chars { buf, len } => {
+                    let slice = &buf[..*len as usize];
+                    let mut next =
+                        Vec::with_capacity((prefixes.len() * slice.len()).min(MAX_VARIANTS));
+                    'outer: for pref in &prefixes {
+                        for &b in slice {
+                            if next.len() >= MAX_VARIANTS {
+                                break 'outer;
+                            }
+                            let mut combined = String::with_capacity(pref.len() + 1);
+                            combined.push_str(pref);
+                            combined.push(b as char);
+                            next.push(combined);
+                        }
+                    }
+                    prefixes = next;
+                }
+                TokenOptions::Digits(d) => {
+                    for pref in &mut prefixes {
+                        pref.push_str(d);
+                    }
                 }
             }
-            prefixes = next;
         }
         for p in prefixes {
             push_unique_variant(out_variants, p);
         }
     }
 
-    // English bonus 1: strip leading article ("The Lord of the Rings" -> "lotr" in addition to "tlotr")
     if raw_english_words.len() >= 2
         && matches!(raw_english_words[0].as_str(), "the" | "a" | "an")
     {
@@ -376,7 +464,6 @@ fn extract_initials_and_pinyin(
         push_unique_variant(out_variants, without_article);
     }
 
-    // English bonus 2: hyphen-merged words ("Spider-Man: No Way Home" -> "snwh")
     if text.contains('-') {
         let merged = text.replace('-', "");
         let mut acronym = String::new();
@@ -417,29 +504,24 @@ fn score_match(keys: &TitleKeys, raw_query: &str) -> i32 {
 }
 
 fn score_match_normalized(keys: &TitleKeys, q: &str, q_compact: &str) -> i32 {
-    // 1. Exact full title
     if keys.lower_title == q || (!keys.lower_orig.is_empty() && keys.lower_orig == q) {
         return 100;
     }
-    // 2. Exact Pinyin initials ("wbsys") or exact English acronym ("dh", "lotr")
     for init in &keys.initial_variants {
         if init == q_compact {
             return 96;
         }
     }
-    // 3. Title prefix
     if keys.lower_title.starts_with(q)
         || (!keys.lower_orig.is_empty() && keys.lower_orig.starts_with(q))
     {
         return 92;
     }
-    // 4. Initials/acronym prefix
     for init in &keys.initial_variants {
         if init.starts_with(q_compact) {
             return 88;
         }
     }
-    // 5. Full Pinyin match/prefix
     if q_compact.len() >= 2 && !keys.compact_full_pinyin.is_empty() {
         if keys.compact_full_pinyin == q_compact {
             return 90;
@@ -448,13 +530,11 @@ fn score_match_normalized(keys: &TitleKeys, q: &str, q_compact: &str) -> i32 {
             return 84;
         }
     }
-    // 6. Direct substring
     if keys.lower_title.contains(q)
         || (!keys.lower_orig.is_empty() && keys.lower_orig.contains(q))
     {
         return 80;
     }
-    // 7. Contiguous initials / full pinyin substring (2+ chars)
     if q_compact.len() >= 2 {
         for init in &keys.initial_variants {
             if init.contains(q_compact) {
@@ -486,29 +566,28 @@ srv1\tid7\t蜘蛛侠\tSpider-Man: No Way Home\t8.1
 ";
         assert_eq!(idx.ingest_tsv_batch(tsv), 7);
 
-        // "wbsys" -> 我不是药神
         let hits = idx.query("wbsys", None, None, 10);
         assert_eq!(hits.first().map(|s| s.as_str()), Some("srv1\tid1"));
-
-        // Polyphone "cqsl" AND "zqsl" -> 重庆森林
         assert_eq!(idx.query("cqsl", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid2"));
         assert_eq!(idx.query("zqsl", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid2"));
-
-        // Rare character "zhz" -> 甄嬛传
         assert_eq!(idx.query("zhz", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid3"));
-
-        // English word initials with & without leading "The": "lotr" & "tlotr"
         assert_eq!(idx.query("lotr", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid4"));
         assert_eq!(idx.query("tlotr", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid4"));
-
-        // English "dh" -> Desperate Housewives
         assert_eq!(idx.query("dh", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid5"));
-
-        // Mixed Chinese + sequel digit "lldq2"
         assert_eq!(idx.query("lldq2", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid6"));
-
-        // Hyphen-merged English "snwh" -> Spider-Man: No Way Home
         assert_eq!(idx.query("snwh", None, None, 10).first().map(|s| s.as_str()), Some("srv1\tid7"));
+    }
+
+    #[test]
+    fn test_rename_update_and_crlf_handling() {
+        let mut idx = RustSearchIndex::new();
+        assert_eq!(idx.ingest_tsv_batch("srv1\tid1\t旧片名\tOld Title\t7.5\r\n"), 1);
+        assert_eq!(idx.query("jpm", None, None, 5), vec!["srv1\tid1".to_string()]);
+
+        // Re-ingesting updated title refreshes keys instead of sticking to stale title
+        assert_eq!(idx.ingest_tsv_batch("srv1\tid1\t新片名\tNew Title\t8.5\r\n"), 1);
+        assert!(idx.query("jpm", None, None, 5).is_empty());
+        assert_eq!(idx.query("xpm", None, None, 5), vec!["srv1\tid1".to_string()]);
     }
 
     #[test]
@@ -520,13 +599,11 @@ srv1\tid7\t蜘蛛侠\tSpider-Man: No Way Home\t8.1
         }
         assert_eq!(idx.ingest_tsv_batch(&tsv), 70);
 
-        // Filtering for server #68 (beyond 64-bit mask limit) must only return srv_68!
         let mut allowed = HashSet::new();
         allowed.insert("srv_68");
         let hits = idx.query("csyp", None, Some(&allowed), 10);
         assert_eq!(hits, vec!["srv_68\tid_68".to_string()]);
 
-        // Remove server #68 -> must disappear from native RAM and subsequent queries
         assert_eq!(idx.remove_server("srv_68"), 69);
         assert!(idx.query("csyp", None, Some(&allowed), 10).is_empty());
 

@@ -13,14 +13,13 @@
 
 # ------------------------------------------------------------------------------
 # 1. Media3 + Jellyfin FFmpeg Audio Decoder (CRITICAL: Loaded via reflection!)
+#    Note: Media3 AARs ship their own targeted consumer ProGuard rules; only keep
+#    reflective entry points explicitly so R8 can strip unused audio/extractor code.
 # ------------------------------------------------------------------------------
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -keep class androidx.media3.exoplayer.hls.HlsMediaSource$Factory { *; }
 -keep class androidx.media3.exoplayer.dash.DashMediaSource$Factory { *; }
 -keep class androidx.media3.exoplayer.source.ProgressiveMediaSource$Factory { *; }
--keep class androidx.media3.exoplayer.audio.** { *; }
--keep class androidx.media3.exoplayer.mediacodec.** { *; }
--keep class androidx.media3.extractor.** { *; }
 -dontwarn androidx.media3.**
 
 # ------------------------------------------------------------------------------
@@ -38,6 +37,10 @@
 -keep class com.onetv.data.repo.HomeLibraryRow$** { *; }
 -keep class com.onetv.data.repo.ServerLibraryGroup { *; }
 -keep class com.onetv.data.repo.ServerLibraryGroup$** { *; }
+-keep class com.onetv.data.store.ServerSecretRecord { *; }
+-keep class com.onetv.data.store.ServerSecretRecord$** { *; }
+-keep class com.onetv.data.store.CredentialVaultPayload { *; }
+-keep class com.onetv.data.store.CredentialVaultPayload$** { *; }
 
 # Kotlinx Serialization general keep rules
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault

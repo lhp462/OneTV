@@ -42,6 +42,7 @@ data class HardwareCapabilities(
     val rawCodecSupportsHwDvP5: Boolean = codecSupportsHwDvP5,
     val rawCodecSupportsHwDvP7: Boolean = codecSupportsHwDvP7,
     val rawCodecSupportsHwDvP8: Boolean = codecSupportsHwDvP8,
+    val rawCodecSupportsHwDvAv1: Boolean = codecSupportsHwDvAv1,
     val rawDvHardwareDecoderNames: List<String> = dvHardwareDecoderNames
 ) {
     val summaryText: String
@@ -115,6 +116,8 @@ object DeviceCapabilitiesDetector {
                 if (info.name.contains("amlogic", ignoreCase = true)) {
                     hasAmlogicCodec = true
                 }
+                // Skip DRM-only .secure codecs: clear local/NAS/Emby playback cannot initialize secure MediaCodecs!
+                if (info.name.endsWith(".secure", ignoreCase = true)) continue
 
                 for (type in info.supportedTypes) {
                     when (type.lowercase()) {
@@ -247,6 +250,7 @@ object DeviceCapabilitiesDetector {
             rawCodecSupportsHwDvP5 = rawHwDvP5,
             rawCodecSupportsHwDvP7 = rawHwDvP7,
             rawCodecSupportsHwDvP8 = rawHwDvP8,
+            rawCodecSupportsHwDvAv1 = rawHwDvAv1,
             rawDvHardwareDecoderNames = distinctDvDecoders
         )
     }
@@ -295,6 +299,7 @@ object DeviceCapabilitiesDetector {
             codecSupportsHwDvP5 = if (isUncertifiedAmlogic) false else current.rawCodecSupportsHwDvP5,
             codecSupportsHwDvP7 = if (isUncertifiedAmlogic) false else current.rawCodecSupportsHwDvP7,
             codecSupportsHwDvP8 = if (isUncertifiedAmlogic) false else current.rawCodecSupportsHwDvP8,
+            codecSupportsHwDvAv1 = if (isUncertifiedAmlogic) false else current.rawCodecSupportsHwDvAv1,
             ignoredFakeDvDecoders = if (isUncertifiedAmlogic) current.rawDvHardwareDecoderNames else emptyList(),
             dvHardwareDecoderNames = if (isUncertifiedAmlogic) emptyList() else current.rawDvHardwareDecoderNames,
             hdmiPassthroughEncodings = passthroughEncodings
@@ -502,6 +507,18 @@ object DeviceCapabilitiesDetector {
                 }
             }
 
+            10 -> {
+                // Dolby Vision Profile 10 (AV1): never route into HEVC Profile 5 IPTPQc2 shader!
+                when {
+                    caps.displaySupportsDolbyVision && caps.codecSupportsHwDvAv1 ->
+                        DvPipelineStrategy.NATIVE_DV_PASSTHROUGH
+                    caps.displaySupportsHdr10 || caps.displaySupportsHlg || caps.isAmlogicSoC ->
+                        DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH
+                    else ->
+                        DvPipelineStrategy.HDR10_TO_SDR_SHADER
+                }
+            }
+
             else -> {
                 if (caps.displaySupportsDolbyVision && caps.codecSupportsHwDvP5) {
                     DvPipelineStrategy.NATIVE_DV_PASSTHROUGH
@@ -547,7 +564,13 @@ object DeviceCapabilitiesDetector {
                 DvColorMode.FORCE_BASE_HEVC to "杜比 P8.1 硬解异常，已自动回落为标准 HDR10 基础层硬解"
 
             DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10,
-            DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR,
+            DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR -> {
+                // For Profile 5 (IPTPQc2), dropping the GPU shader to BASE_LAYER_HDR10 outputs raw green/purple!
+                // Return null so AdaptivePlayerController falls back to software HEVC decode while keeping GPU 3D-LUT reshape.
+                if (detectedProfile == 5) null
+                else DvColorMode.FORCE_BASE_HEVC to "GPU 色彩管线异常，已自动切换为标准硬解直通"
+            }
+
             DvPipelineStrategy.HDR10_TO_SDR_SHADER ->
                 DvColorMode.FORCE_BASE_HEVC to "GPU 色彩管线异常，已自动切换为标准硬解直通"
 

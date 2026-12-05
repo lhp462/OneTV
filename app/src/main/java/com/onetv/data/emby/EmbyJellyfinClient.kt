@@ -2,6 +2,8 @@ package com.onetv.data.emby
 
 import com.onetv.OneTvApp
 import com.onetv.BuildConfig
+import com.onetv.core.network.NetworkSecurityUtils
+import com.onetv.core.network.executeCancellable
 import com.onetv.model.AudioStreamSpec
 import com.onetv.model.CastMemberModel
 import com.onetv.model.ChapterMarker
@@ -14,6 +16,7 @@ import com.onetv.model.MediaServerConfig
 import com.onetv.model.MediaSourceVersion
 import com.onetv.model.ServerType
 import com.onetv.model.VideoStreamSpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -50,7 +53,8 @@ internal data class EmbyCatalogItemDto(
     @SerialName("OriginalTitle") val originalTitle: String = "",
     @SerialName("Type") val type: String = "",
     @SerialName("ProductionYear") val productionYear: Int? = null,
-    @SerialName("CommunityRating") val communityRating: Float? = null
+    @SerialName("CommunityRating") val communityRating: Float? = null,
+    @SerialName("ImageTags") val imageTags: Map<String, String>? = null
 )
 
 @Serializable
@@ -70,8 +74,17 @@ class EmbyJellyfinClient {
         val resolvedBaseUrl: String,
         val userId: String,
         val accessToken: String,
-        val serverName: String
+        val serverName: String,
+        val deviceId: String
     )
+
+    fun buildAuthHeaders(config: MediaServerConfig): Map<String, String> {
+        if (config.accessToken.isBlank()) return emptyMap()
+        return mapOf(
+            "X-Emby-Token" to config.accessToken,
+            "X-Emby-Authorization" to buildAuthHeader(config.deviceId, config.accessToken)
+        )
+    }
 
     private fun buildAuthHeader(deviceId: String, token: String = ""): String {
         val base = """MediaBrowser Client="OneTV", Device="AndroidTV", DeviceId="$deviceId", Version="${BuildConfig.VERSION_NAME}""""
@@ -79,18 +92,22 @@ class EmbyJellyfinClient {
     }
 
     suspend fun pingLatencyMs(config: MediaServerConfig): Long? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val t0 = System.nanoTime()
             val req = Request.Builder()
                 .url("${config.baseUrl}/System/Info/Public")
                 .header("X-Emby-Token", config.accessToken)
                 .get()
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 401) return@runCatching null
+            httpClient.executeCancellable(req).use { resp ->
+                if (!resp.isSuccessful && resp.code != 401) return@withContext null
                 ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     suspend fun authenticate(
@@ -99,9 +116,9 @@ class EmbyJellyfinClient {
         password: String,
         serverType: ServerType
     ): Result<AuthResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val cleaned = normalizeUrl(rawUrl)
-            val deviceId = "onetv-${UUID.nameUUIDFromBytes(cleaned.toByteArray())}"
+            val deviceId = "onetv-${UUID.randomUUID()}"
             val bodyStr = buildJsonObject {
                 put("Username", username.trim())
                 put("Pw", password)
@@ -118,7 +135,13 @@ class EmbyJellyfinClient {
                     .post(bodyStr.toRequestBody(jsonMediaType))
                     .build()
 
-                val resp = runCatching { httpClient.newCall(req).execute() }.getOrNull() ?: continue
+                val resp = try {
+                    httpClient.executeCancellable(req)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    continue
+                }
                 resp.use { r ->
                     if (r.isSuccessful) {
                         val root = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
@@ -129,37 +152,53 @@ class EmbyJellyfinClient {
                             ?: userObj?.get("ServerName")?.jsonPrimitive?.content
                             ?: if (serverType == ServerType.EMBY) "Emby" else "Jellyfin"
                         if (token.isNotBlank() && uid.isNotBlank()) {
-                            return@runCatching AuthResult(
-                                resolvedBaseUrl = prefix,
-                                userId = uid,
-                                accessToken = token,
-                                serverName = srvName
+                            return@withContext Result.success(
+                                AuthResult(
+                                    resolvedBaseUrl = prefix,
+                                    userId = uid,
+                                    accessToken = token,
+                                    serverName = srvName,
+                                    deviceId = deviceId
+                                )
                             )
                         }
+                    } else if (r.code == 401 || r.code == 403) {
+                        // Credentials were rejected by the real endpoint — do not retry /emby and trigger lockout/fail2ban.
+                        return@withContext Result.failure(
+                            IllegalStateException("验证未通过 (HTTP ${r.code})：请确认账号密码")
+                        )
                     } else {
-                        lastError = "验证未通过 (HTTP ${r.code})：请确认账号密码"
+                        lastError = "验证未通过 (HTTP ${r.code})：请确认地址或账号密码"
                     }
                 }
             }
-            throw IllegalStateException(lastError)
+            Result.failure(IllegalStateException(lastError))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
-    private fun getPublicServerName(baseUrl: String, token: String): String? = runCatching {
+    private suspend fun getPublicServerName(baseUrl: String, token: String): String? = try {
         val req = Request.Builder()
             .url("$baseUrl/System/Info/Public")
             .header("X-Emby-Token", token)
             .get()
             .build()
-        httpClient.newCall(req).execute().use { r ->
+        httpClient.executeCancellable(req).use { r ->
             if (!r.isSuccessful) return null
             val obj = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
             obj.str("ServerName")?.takeIf { it.isNotBlank() }
         }
-    }.getOrNull()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    }
 
     suspend fun getLibraries(config: MediaServerConfig): List<MediaLibraryView> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val root = getJson(config, "/Users/${config.userId}/Views")?.jsonObject ?: return@withContext emptyList()
             val items = root["Items"]?.jsonArray ?: return@withContext emptyList()
             items.mapNotNull { el ->
@@ -170,11 +209,13 @@ class EmbyJellyfinClient {
                 if (colType.equals("playlists", true) || colType.equals("livetv", true)) return@mapNotNull null
                 val name = obj.str("Name") ?: "媒体库"
                 val imageTags = obj["ImageTags"]?.jsonObject
-                val hasPrimary = imageTags?.containsKey("Primary") == true
-                val hasThumb = imageTags?.containsKey("Thumb") == true
+                val primaryTag = imageTags?.str("Primary")
+                val thumbTag = imageTags?.str("Thumb")
+                val backdropTag = obj["BackdropImageTags"]?.jsonArray
+                    ?.firstOrNull()?.jsonPrimitive?.content
                 val coverUrl = when {
-                    hasPrimary -> imageUrl(config, id, "Primary", maxWidth = 720)
-                    hasThumb -> imageUrl(config, id, "Thumb", maxWidth = 720)
+                    primaryTag != null -> imageUrl(config, id, "Primary", maxWidth = 720, tag = primaryTag)
+                    thumbTag != null -> imageUrl(config, id, "Thumb", maxWidth = 720, tag = thumbTag)
                     else -> null
                 }
                 MediaLibraryView(
@@ -185,16 +226,21 @@ class EmbyJellyfinClient {
                     name = name,
                     collectionType = colType,
                     imageUrl = coverUrl,
-                    backdropUrl = imageUrl(config, id, "Backdrop", maxWidth = 1280),
+                    backdropUrl = backdropTag?.let { imageUrl(config, id, "Backdrop", maxWidth = 1280, tag = it) },
                     itemCount = obj.int("ChildCount") ?: 0
                 )
             }
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     suspend fun getHeroFeaturedItems(config: MediaServerConfig, limit: Int = 6): List<MediaItemModel> =
         withContext(Dispatchers.IO) {
-            val fields = "OriginalTitle,Overview,Taglines,Genres,CommunityRating,OfficialRating,MediaSources,MediaStreams,BackdropImageTags"
+            // Omit heavy MediaSources on Home stage; DetailScreen fetches full sources on demand.
+            val fields = "OriginalTitle,Overview,Taglines,Genres,CommunityRating,OfficialRating,MediaStreams,BackdropImageTags"
             val path = "/Users/${config.userId}/Items?Recursive=true" +
                 "&IncludeItemTypes=Movie,Series&SortBy=DateCreated,CommunityRating" +
                 "&SortOrder=Descending&ImageTypes=Backdrop&Limit=$limit&Fields=$fields"
@@ -238,13 +284,17 @@ class EmbyJellyfinClient {
         libraryId: String,
         limit: Int = 18
     ): List<MediaItemModel> = withContext(Dispatchers.IO) {
-        runCatching {
-            val fields = "Overview,Genres,CommunityRating,OfficialRating,MediaSources,MediaStreams"
+        try {
+            val fields = "Overview,Genres,CommunityRating,OfficialRating,MediaStreams,BackdropImageTags"
             val path = "/Users/${config.userId}/Items/Latest?ParentId=$libraryId&Limit=$limit&Fields=$fields"
             val el = getJson(config, path) ?: return@withContext emptyList()
             val arr = el as? JsonArray ?: el.jsonObject["Items"]?.jsonArray ?: return@withContext emptyList()
             arr.mapNotNull { parseMediaItem(config, it.jsonObject) }
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     suspend fun getLibraryItemsPaged(
@@ -332,8 +382,8 @@ class EmbyJellyfinClient {
         config: MediaServerConfig,
         startIndex: Int,
         limit: Int = 1500
-    ): Pair<List<MediaItemModel>, Int> = withContext(Dispatchers.IO) {
-        runCatching {
+    ): Pair<List<MediaItemModel>, Int>? = withContext(Dispatchers.IO) {
+        try {
             val path = "/Users/${config.userId}/Items?Recursive=true" +
                 "&IncludeItemTypes=Movie,Series" +
                 "&Fields=OriginalTitle,ProductionYear,CommunityRating" +
@@ -346,9 +396,9 @@ class EmbyJellyfinClient {
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext (emptyList<MediaItemModel>() to 0)
-                val stream = resp.body?.byteStream() ?: return@withContext (emptyList<MediaItemModel>() to 0)
+            httpClient.executeCancellable(req).use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val stream = resp.body?.byteStream() ?: return@withContext null
                 // Streaming DTO decode avoids materializing giant Strings or JsonObject DOM trees!
                 val pageDto = json.decodeFromStream<EmbyCatalogPageDto>(stream)
                 val items = pageDto.items.mapNotNull { dto ->
@@ -357,6 +407,12 @@ class EmbyJellyfinClient {
                         "Series" -> MediaItemType.SERIES
                         "Movie" -> MediaItemType.MOVIE
                         else -> MediaItemType.MOVIE
+                    }
+                    val posterUrl = when {
+                        dto.imageTags == null -> imageUrl(config, dto.id, "Primary", maxWidth = 500)
+                        else -> dto.imageTags["Primary"]?.let { tag ->
+                            imageUrl(config, dto.id, "Primary", maxWidth = 500, tag = tag)
+                        }
                     }
                     MediaItemModel(
                         id = dto.id,
@@ -368,12 +424,16 @@ class EmbyJellyfinClient {
                         type = itemType,
                         productionYear = dto.productionYear,
                         communityRating = dto.communityRating,
-                        posterUrl = imageUrl(config, dto.id, "Primary", maxWidth = 500)
+                        posterUrl = posterUrl
                     )
                 }
                 items to pageDto.totalRecordCount
             }
-        }.getOrDefault(emptyList<MediaItemModel>() to 0)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     suspend fun toggleFavorite(config: MediaServerConfig, itemId: String, makeFavorite: Boolean): Boolean =
@@ -454,12 +514,16 @@ class EmbyJellyfinClient {
         }
     }
 
-    private fun fetchItemsList(config: MediaServerConfig, path: String): List<MediaItemModel> {
-        return runCatching {
+    private suspend fun fetchItemsList(config: MediaServerConfig, path: String): List<MediaItemModel> {
+        return try {
             val root = getJson(config, path)?.jsonObject ?: return emptyList()
             val arr = root["Items"]?.jsonArray ?: return emptyList()
             arr.mapNotNull { parseMediaItem(config, it.jsonObject) }
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     private fun parseIsoToEpochMs(iso: String?): Long {
@@ -489,36 +553,45 @@ class EmbyJellyfinClient {
         val lastPlayedMs = parseIsoToEpochMs(userData?.str("LastPlayedDate"))
 
         val imageTags = obj["ImageTags"]?.jsonObject
-        val hasPrimary = imageTags?.containsKey("Primary") == true
-        val hasLogo = imageTags?.containsKey("Logo") == true
-        val hasThumb = imageTags?.containsKey("Thumb") == true
-        val backdropTags = obj["BackdropImageTags"]?.jsonArray
-        val parentBackdropTags = obj["ParentBackdropImageTags"]?.jsonArray
+        val primaryTag = imageTags?.str("Primary")
+        val logoTag = imageTags?.str("Logo")
+        val thumbTag = imageTags?.str("Thumb")
+        val backdropTag = obj["BackdropImageTags"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
+        val parentBackdropTag = obj["ParentBackdropImageTags"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
         val parentBackdropItemId = obj.str("ParentBackdropItemId") ?: obj.str("SeriesId")
+        val seriesIdStr = obj.str("SeriesId")
+        val seriesPrimaryTag = obj.str("SeriesPrimaryImageTag")
+        val parentLogoItemId = obj.str("ParentLogoItemId")
+        val parentLogoTag = obj.str("ParentLogoImageTag")
+        val parentThumbItemId = obj.str("ParentThumbItemId")
+        val parentThumbTag = obj.str("ParentThumbImageTag")
 
-        val posterId = if (!hasPrimary && itemType == MediaItemType.EPISODE) {
-            obj.str("SeriesId") ?: id
-        } else id
-
-        val posterUrl = imageUrl(config, posterId, "Primary", maxWidth = 500)
+        val posterUrl = when {
+            primaryTag != null -> imageUrl(config, id, "Primary", maxWidth = 500, tag = primaryTag)
+            itemType == MediaItemType.EPISODE && seriesIdStr != null ->
+                imageUrl(config, seriesIdStr, "Primary", maxWidth = 500, tag = seriesPrimaryTag)
+            imageTags == null -> imageUrl(config, id, "Primary", maxWidth = 500)
+            else -> null
+        }
         val backdropUrl = when {
-            backdropTags != null && backdropTags.isNotEmpty() ->
-                imageUrl(config, id, "Backdrop", maxWidth = 1920)
-            parentBackdropTags != null && parentBackdropTags.isNotEmpty() && parentBackdropItemId != null ->
-                imageUrl(config, parentBackdropItemId, "Backdrop", maxWidth = 1920)
-            else -> imageUrl(config, id, "Backdrop", maxWidth = 1920)
+            backdropTag != null ->
+                imageUrl(config, id, "Backdrop", maxWidth = 1920, tag = backdropTag)
+            parentBackdropTag != null && parentBackdropItemId != null ->
+                imageUrl(config, parentBackdropItemId, "Backdrop", maxWidth = 1920, tag = parentBackdropTag)
+            else -> null
         }
         val logoUrl = when {
-            hasLogo -> imageUrl(config, id, "Logo", maxWidth = 600)
-            obj.str("ParentLogoItemId") != null ->
-                imageUrl(config, obj.str("ParentLogoItemId")!!, "Logo", maxWidth = 600)
+            logoTag != null -> imageUrl(config, id, "Logo", maxWidth = 600, tag = logoTag)
+            parentLogoItemId != null ->
+                imageUrl(config, parentLogoItemId, "Logo", maxWidth = 600, tag = parentLogoTag)
             else -> null
         }
         val thumbUrl = when {
-            itemType == MediaItemType.EPISODE && hasPrimary -> imageUrl(config, id, "Primary", maxWidth = 640)
-            hasThumb -> imageUrl(config, id, "Thumb", maxWidth = 640)
-            obj.str("ParentThumbItemId") != null ->
-                imageUrl(config, obj.str("ParentThumbItemId")!!, "Thumb", maxWidth = 640)
+            itemType == MediaItemType.EPISODE && primaryTag != null ->
+                imageUrl(config, id, "Primary", maxWidth = 640, tag = primaryTag)
+            thumbTag != null -> imageUrl(config, id, "Thumb", maxWidth = 640, tag = thumbTag)
+            parentThumbItemId != null ->
+                imageUrl(config, parentThumbItemId, "Thumb", maxWidth = 640, tag = parentThumbTag)
             else -> backdropUrl
         }
 
@@ -543,13 +616,13 @@ class EmbyJellyfinClient {
             val pObj = pEl.jsonObject
             val pId = pObj.str("Id").orEmpty()
             val pName = pObj.str("Name") ?: return@mapNotNull null
-            val hasAvatar = pObj.str("PrimaryImageTag") != null
+            val avatarTag = pObj.str("PrimaryImageTag")
             CastMemberModel(
                 id = pId,
                 name = pName,
                 role = pObj.str("Role").orEmpty(),
                 type = pObj.str("Type") ?: "Actor",
-                imageUrl = if (hasAvatar && pId.isNotBlank()) imageUrl(config, pId, "Primary", 260) else null
+                imageUrl = if (avatarTag != null && pId.isNotBlank()) imageUrl(config, pId, "Primary", 260, tag = avatarTag) else null
             )
         } ?: emptyList()
 
@@ -629,6 +702,12 @@ class EmbyJellyfinClient {
                 container = container
             )
 
+            val scopedHeaders = if (NetworkSecurityUtils.sameOrigin(directStreamUrl, config.baseUrl)) {
+                authHeaders
+            } else {
+                emptyMap()
+            }
+
             MediaSourceVersion(
                 id = sourceId,
                 name = name,
@@ -637,7 +716,7 @@ class EmbyJellyfinClient {
                 container = container,
                 sizeBytes = sObj.long("Size") ?: 0L,
                 bitrateBps = sObj.long("Bitrate") ?: vSpec.bitrateBps,
-                httpHeaders = authHeaders,
+                httpHeaders = scopedHeaders,
                 videoSpec = vSpec,
                 audioStreams = aList,
                 subtitleStreams = subList
@@ -665,6 +744,7 @@ class EmbyJellyfinClient {
         if (streams == null) return Triple(VideoStreamSpec(container = container), emptyList(), emptyList())
 
         var videoSpec = VideoStreamSpec(container = container)
+        var hasPrimaryVideo = false
         val audioList = mutableListOf<AudioStreamSpec>()
         val externalSubs = mutableListOf<ExternalSubtitleStream>()
 
@@ -673,6 +753,10 @@ class EmbyJellyfinClient {
             when (st.str("Type")) {
                 "Video" -> {
                     val codec = st.str("Codec").orEmpty()
+                    val codecLower = codec.lowercase()
+                    // Ignore attached cover-art picture streams (mjpeg/png/webp) and secondary video tracks
+                    if (hasPrimaryVideo || codecLower in COVER_ART_CODECS) continue
+                    hasPrimaryVideo = true
                     val codecTag = st.str("CodecTag").orEmpty()
                     val videoRange = st.str("VideoRange").orEmpty()
                     val videoRangeType = st.str("VideoRangeType").orEmpty()
@@ -745,10 +829,20 @@ class EmbyJellyfinClient {
                     if (isExternal) {
                         val subIdx = st.int("Index") ?: 0
                         val subCodec = (st.str("Codec") ?: "srt").lowercase()
-                        val deliveryUrl = st.str("DeliveryUrl")?.let { rel ->
-                            if (rel.startsWith("http")) rel
+                        val rawDeliveryUrl = st.str("DeliveryUrl")?.let { rel ->
+                            if (rel.startsWith("http", ignoreCase = true)) rel
                             else "${config.baseUrl}${if (rel.startsWith("/")) "" else "/"}$rel"
                         } ?: "${config.baseUrl}/Videos/$itemId/$sourceId/Subtitles/$subIdx/0/Stream.$subCodec?api_key=${config.accessToken}"
+                        // Attach api_key to same-origin DeliveryUrl when omitted so cross-origin 302 video streams never 401 subtitles
+                        val deliveryUrl = if (config.accessToken.isNotBlank() &&
+                            !rawDeliveryUrl.contains("api_key=", ignoreCase = true) &&
+                            NetworkSecurityUtils.sameOrigin(rawDeliveryUrl, config.baseUrl)
+                        ) {
+                            val sep = if (rawDeliveryUrl.contains('?')) '&' else '?'
+                            "${rawDeliveryUrl}${sep}api_key=${config.accessToken}"
+                        } else {
+                            rawDeliveryUrl
+                        }
 
                         externalSubs += ExternalSubtitleStream(
                             index = subIdx,
@@ -779,6 +873,7 @@ class EmbyJellyfinClient {
     companion object {
         private val PROFILE_REGEX = Regex("""Profile\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val DV_TAG_REGEX = Regex("""(?:dvhe|dvh1|dvav|dva1)\.0?(\d{1,2})""", RegexOption.IGNORE_CASE)
+        private val COVER_ART_CODECS = setOf("mjpeg", "png", "bmp", "gif", "webp", "jpeg")
     }
 
     private fun inferDvProfileFromRangeType(videoRangeType: String, dvCompatId: Int?): Int? {
@@ -788,7 +883,7 @@ class EmbyJellyfinClient {
             "EL" in upper -> 7
             "HDR10" in upper || "HLG" in upper || "SDR" in upper -> 8
             dvCompatId == 6 -> 7
-            dvCompatId in listOf(1, 2, 4) -> 8
+            dvCompatId == 1 || dvCompatId == 2 || dvCompatId == 4 -> 8
             dvCompatId == 0 -> 5
             upper == "DOVI" -> 5
             else -> null
@@ -799,12 +894,14 @@ class EmbyJellyfinClient {
         config: MediaServerConfig,
         itemId: String,
         imageType: String,
-        maxWidth: Int
+        maxWidth: Int,
+        tag: String? = null
     ): String {
-        return "${config.baseUrl}/Items/$itemId/Images/$imageType?maxWidth=$maxWidth&quality=90&api_key=${config.accessToken}"
+        val tagParam = if (!tag.isNullOrBlank()) "&tag=${URLEncoder.encode(tag, "UTF-8")}" else ""
+        return "${config.baseUrl}/Items/$itemId/Images/$imageType?maxWidth=$maxWidth&quality=90$tagParam&api_key=${config.accessToken}"
     }
 
-    private fun getJson(config: MediaServerConfig, relativePath: String): JsonElement? {
+    private suspend fun getJson(config: MediaServerConfig, relativePath: String): JsonElement? {
         val fullUrl = "${config.baseUrl}$relativePath"
         val req = Request.Builder()
             .url(fullUrl)
@@ -813,24 +910,24 @@ class EmbyJellyfinClient {
             .header("Accept", "application/json")
             .get()
             .build()
-        return httpClient.newCall(req).execute().use { resp ->
+        return httpClient.executeCancellable(req).use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string().orEmpty()
             if (body.isBlank()) null else json.parseToJsonElement(body)
         }
     }
 
-    private fun postJson(config: MediaServerConfig, relativePath: String, payload: String): Boolean {
+    private suspend fun postJson(config: MediaServerConfig, relativePath: String, payload: String): Boolean {
         val req = Request.Builder()
             .url("${config.baseUrl}$relativePath")
             .header("X-Emby-Token", config.accessToken)
             .header("X-Emby-Authorization", buildAuthHeader(config.deviceId, config.accessToken))
             .post(payload.toRequestBody(jsonMediaType))
             .build()
-        return httpClient.newCall(req).execute().use { it.isSuccessful }
+        return httpClient.executeCancellable(req).use { it.isSuccessful }
     }
 
-    private fun sendEmptyMethod(config: MediaServerConfig, path: String, method: String): Boolean {
+    private suspend fun sendEmptyMethod(config: MediaServerConfig, path: String, method: String): Boolean {
         val builder = Request.Builder()
             .url("${config.baseUrl}$path")
             .header("X-Emby-Token", config.accessToken)
@@ -840,9 +937,13 @@ class EmbyJellyfinClient {
         } else {
             builder.delete()
         }
-        return runCatching {
-            httpClient.newCall(builder.build()).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        return try {
+            httpClient.executeCancellable(builder.build()).use { it.isSuccessful }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun normalizeUrl(raw: String): String {

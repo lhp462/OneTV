@@ -4,8 +4,8 @@ import android.content.ContentUris
 import android.content.Context
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
+import com.onetv.core.network.NetworkSecurityUtils
 import com.onetv.core.search.MediaSearchIndexManager
-import com.onetv.core.search.SmartPinyinMatcher
 import com.onetv.data.emby.EmbyJellyfinClient
 import com.onetv.data.remote.SmartFilenameParser
 import com.onetv.data.remote.WebDavAndSmbClient
@@ -19,15 +19,23 @@ import com.onetv.model.MediaSourceVersion
 import com.onetv.model.SERVER_SCOPE_ALL
 import com.onetv.model.ServerType
 import com.onetv.model.VideoStreamSpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -71,38 +79,79 @@ class MediaRepository(
     val embyClient: EmbyJellyfinClient = EmbyJellyfinClient(),
     val remoteClient: WebDavAndSmbClient = WebDavAndSmbClient()
 ) {
-    private val cacheJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val cacheJson = Json { ignoreUnknownKeys = true; encodeDefaults = false }
     val searchIndex = MediaSearchIndexManager(context)
     private val indexScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeIndexingServers = ConcurrentHashMap.newKeySet<String>()
+    private val activeIndexingJobs = ConcurrentHashMap<String, Deferred<Unit>>()
     private val activePlaySessionIds = ConcurrentHashMap<String, String>()
+    private val activeProgressJobs = ConcurrentHashMap<String, Job>()
 
     /**
-     * Resolves logical SMB URLs (and legacy cached loopback proxy URLs) onto the live SMB proxy port
-     * and ensures SMB credentials + local HTTP proxy are ready before playback begins.
+     * Resolves logical SMB URLs (and legacy cached loopback proxy URLs) onto the live SMB proxy port,
+     * attaches per-process SMB proxy auth headers, and dynamically re-injects WebDAV/Emby auth headers
+     * that are intentionally omitted from at-rest disk caches.
      */
-    fun resolvePlayableSource(source: MediaSourceVersion): MediaSourceVersion {
+    fun resolvePlayableSource(source: MediaSourceVersion, serverId: String? = null): MediaSourceVersion {
         val servers = settingsStore.servers.value
+        val isSmbStream = remoteClient.isSmbUrl(source.streamUrl)
         val resolvedStreamUrl = remoteClient.resolveSmbPlaybackUrl(source.streamUrl, servers)
-        val resolvedSubs = if (source.subtitleStreams.any {
-                it.url.startsWith("onetv-smb://") || it.url.contains("/smb/")
-            }
-        ) {
+        val resolvedSubs = if (source.subtitleStreams.any { remoteClient.isSmbUrl(it.url) }) {
             source.subtitleStreams.map { sub ->
                 sub.copy(url = remoteClient.resolveSmbPlaybackUrl(sub.url, servers))
             }
         } else {
             source.subtitleStreams
         }
-        return if (resolvedStreamUrl != source.streamUrl || resolvedSubs !== source.subtitleStreams) {
-            source.copy(streamUrl = resolvedStreamUrl, subtitleStreams = resolvedSubs)
+
+        val dynamicHeaders: Map<String, String> = when {
+            isSmbStream || resolvedStreamUrl.startsWith("http://127.0.0.1:") -> {
+                source.httpHeaders + remoteClient.smbProxyAuthHeaders()
+            }
+            source.httpHeaders.isEmpty() -> {
+                val exactServer = serverId?.let { id -> servers.firstOrNull { it.id == id } }
+                val matchedWebDav = exactServer?.takeIf {
+                    it.type == ServerType.WEBDAV &&
+                        it.username.isNotBlank() &&
+                        NetworkSecurityUtils.sameOrigin(resolvedStreamUrl, it.baseUrl)
+                } ?: servers.firstOrNull { srv ->
+                    srv.type == ServerType.WEBDAV &&
+                        srv.username.isNotBlank() &&
+                        NetworkSecurityUtils.sameOrigin(resolvedStreamUrl, srv.baseUrl)
+                }
+                if (matchedWebDav != null) {
+                    remoteClient.webDavAuthHeaders(matchedWebDav)
+                } else {
+                    val matchedEmby = exactServer?.takeIf {
+                        (it.type == ServerType.EMBY || it.type == ServerType.JELLYFIN) &&
+                            it.accessToken.isNotBlank() &&
+                            NetworkSecurityUtils.sameOrigin(resolvedStreamUrl, it.baseUrl)
+                    } ?: servers.firstOrNull { srv ->
+                        (srv.type == ServerType.EMBY || srv.type == ServerType.JELLYFIN) &&
+                            srv.accessToken.isNotBlank() &&
+                            NetworkSecurityUtils.sameOrigin(resolvedStreamUrl, srv.baseUrl)
+                    }
+                    if (matchedEmby != null) embyClient.buildAuthHeaders(matchedEmby) else emptyMap()
+                }
+            }
+            else -> source.httpHeaders
+        }
+
+        return if (resolvedStreamUrl != source.streamUrl ||
+            resolvedSubs !== source.subtitleStreams ||
+            dynamicHeaders != source.httpHeaders
+        ) {
+            source.copy(
+                streamUrl = resolvedStreamUrl,
+                httpHeaders = dynamicHeaders,
+                subtitleStreams = resolvedSubs
+            )
         } else {
             source
         }
     }
 
     fun removeServerData(serverId: String) {
-        activeIndexingServers.remove(serverId)
+        activeIndexingJobs.remove(serverId)?.cancel()
         searchIndex.removeServer(serverId)
         remoteClient.unregisterSmbServer(serverId)
     }
@@ -121,53 +170,192 @@ class MediaRepository(
         val raw = settingsStore.loadHomeDashboardCacheRaw() ?: return null
         val cached = cacheJson.decodeFromString<HomeDashboardData>(raw)
         if (cached.heroItems.isEmpty() && cached.libraryRows.isEmpty() && cached.resumeItems.isEmpty()) {
-            null
-        } else {
-            cached.copy(resumeItems = deduplicateWatchHistoryBySeries(cached.resumeItems, limit = 30))
+            return null
         }
+        val liveServers = settingsStore.servers.value.associateBy { it.id }
+        val rehydratedActive = cached.activeServer?.let { liveServers[it.id] }
+        val rehydratedGroups = cached.serverGroups.mapNotNull { group ->
+            val liveSrv = liveServers[group.server.id] ?: return@mapNotNull null
+            group.copy(
+                server = liveSrv,
+                libraries = group.libraries.map { reattachLibraryImages(it, liveSrv) }
+            )
+        }
+        val rehydratedViews = cached.libraryViews.mapNotNull { view ->
+            val liveSrv = liveServers[view.serverId] ?: return@mapNotNull null
+            reattachLibraryImages(view, liveSrv)
+        }
+        val rehydratedRows = cached.libraryRows.mapNotNull { row ->
+            val liveSrv = liveServers[row.library.serverId] ?: return@mapNotNull null
+            row.copy(
+                library = reattachLibraryImages(row.library, liveSrv),
+                items = row.items.map { reattachItemImages(it, liveSrv) }
+            )
+        }
+        cached.copy(
+            activeServer = rehydratedActive,
+            heroItems = cached.heroItems.mapNotNull { item ->
+                val srv = liveServers[item.serverId] ?: return@mapNotNull null
+                reattachItemImages(item, srv)
+            },
+            resumeItems = deduplicateWatchHistoryBySeries(
+                cached.resumeItems.mapNotNull { item ->
+                    val srv = liveServers[item.serverId] ?: return@mapNotNull null
+                    reattachItemImages(item, srv)
+                },
+                limit = 30
+            ),
+            nextUpItems = cached.nextUpItems.mapNotNull { item ->
+                val srv = liveServers[item.serverId] ?: return@mapNotNull null
+                reattachItemImages(item, srv)
+            },
+            libraryViews = rehydratedViews,
+            serverGroups = rehydratedGroups,
+            libraryRows = rehydratedRows
+        )
     }.getOrNull()
 
     fun saveCachedHomeDashboard(data: HomeDashboardData) {
         if (data.heroItems.isEmpty() && data.libraryRows.isEmpty() && data.resumeItems.isEmpty()) return
         indexScope.launch {
-            runCatching { settingsStore.saveHomeDashboardCacheRaw(cacheJson.encodeToString(data)) }
+            runCatching {
+                val sanitized = sanitizeDashboardForCache(data)
+                settingsStore.saveHomeDashboardCacheRaw(cacheJson.encodeToString(sanitized))
+            }
         }
     }
+
+    private fun stripApiKeyFromUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return url
+        return NetworkSecurityUtils.stripApiKeyParam(url)
+    }
+
+    private fun reattachApiKeyToImageUrl(url: String?, token: String): String? {
+        if (url.isNullOrBlank()) return null
+        if (token.isBlank() || url.contains("api_key=")) return url
+        if (!url.contains("/Items/") || !url.contains("/Images/")) return url
+        val sep = if (url.contains('?')) '&' else '?'
+        return "${url}${sep}api_key=$token"
+    }
+
+    private fun sanitizeLibraryForCache(view: MediaLibraryView): MediaLibraryView = view.copy(
+        imageUrl = stripApiKeyFromUrl(view.imageUrl),
+        backdropUrl = stripApiKeyFromUrl(view.backdropUrl)
+    )
+
+    private fun reattachLibraryImages(view: MediaLibraryView, srv: MediaServerConfig): MediaLibraryView {
+        if (srv.type != ServerType.EMBY && srv.type != ServerType.JELLYFIN) return view
+        return view.copy(
+            imageUrl = reattachApiKeyToImageUrl(view.imageUrl, srv.accessToken),
+            backdropUrl = reattachApiKeyToImageUrl(view.backdropUrl, srv.accessToken)
+        )
+    }
+
+    private fun sanitizeItemForCache(item: MediaItemModel): MediaItemModel = item.copy(
+        posterUrl = stripApiKeyFromUrl(item.posterUrl),
+        backdropUrl = stripApiKeyFromUrl(item.backdropUrl),
+        logoUrl = stripApiKeyFromUrl(item.logoUrl),
+        thumbUrl = stripApiKeyFromUrl(item.thumbUrl),
+        directPath = stripApiKeyFromUrl(item.directPath),
+        mediaSources = item.mediaSources.map { src ->
+            src.copy(
+                streamUrl = stripApiKeyFromUrl(src.streamUrl).orEmpty(),
+                httpHeaders = emptyMap(),
+                subtitleStreams = src.subtitleStreams.map { sub ->
+                    sub.copy(url = stripApiKeyFromUrl(sub.url).orEmpty())
+                }
+            )
+        }
+    )
+
+    private fun reattachItemImages(item: MediaItemModel, srv: MediaServerConfig): MediaItemModel {
+        if (srv.type != ServerType.EMBY && srv.type != ServerType.JELLYFIN) return item
+        val tok = srv.accessToken
+        return item.copy(
+            posterUrl = reattachApiKeyToImageUrl(item.posterUrl, tok),
+            backdropUrl = reattachApiKeyToImageUrl(item.backdropUrl, tok),
+            logoUrl = reattachApiKeyToImageUrl(item.logoUrl, tok),
+            thumbUrl = reattachApiKeyToImageUrl(item.thumbUrl, tok)
+        )
+    }
+
+    private fun sanitizeDashboardForCache(data: HomeDashboardData): HomeDashboardData = data.copy(
+        activeServer = data.activeServer?.withoutSecrets(),
+        heroItems = data.heroItems.map(::sanitizeItemForCache),
+        resumeItems = data.resumeItems.map(::sanitizeItemForCache),
+        nextUpItems = data.nextUpItems.map(::sanitizeItemForCache),
+        libraryViews = data.libraryViews.map(::sanitizeLibraryForCache),
+        serverGroups = data.serverGroups.map { grp ->
+            grp.copy(
+                server = grp.server.withoutSecrets(),
+                libraries = grp.libraries.map(::sanitizeLibraryForCache)
+            )
+        },
+        libraryRows = data.libraryRows.map { row ->
+            row.copy(
+                library = sanitizeLibraryForCache(row.library),
+                items = row.items.map(::sanitizeItemForCache)
+            )
+        }
+    )
 
     private fun triggerBackgroundIndexWarmup(servers: List<MediaServerConfig>) {
         for (srv in servers) {
             when (srv.type) {
                 ServerType.EMBY, ServerType.JELLYFIN -> {
-                    if (searchIndex.isServerIndexed(srv.id) || !activeIndexingServers.add(srv.id)) continue
-                    indexScope.launch {
+                    if (searchIndex.isServerIndexed(srv.id) || activeIndexingJobs.containsKey(srv.id)) continue
+                    lateinit var deferred: Deferred<Unit>
+                    deferred = indexScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                         try {
-                            searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type, srv.accessToken)
+                            val cachedCount = searchIndex.loadDiskCacheIfPresent(
+                                srv.id, srv.name, srv.type, srv.accessToken
+                            )
+                            // Warm-launch fast path: if disk TSV index is fresh (<6h) and populated, skip full 36k re-crawl
+                            if (cachedCount > 0 && searchIndex.isDiskCacheFresh(srv.id)) {
+                                searchIndex.ingestItems(emptyList(), markServerCompleteId = srv.id)
+                                return@async
+                            }
                             var offset = 0
                             val pageSize = 1500
                             val maxCatalogItems = 36_000
+                            var completedCleanly = true
                             while (offset < maxCatalogItems) {
                                 while (isVideoPlaybackActive) {
                                     delay(1_500L)
                                 }
-                                val (page, total) = embyClient.fetchLightweightSearchCatalogPage(
+                                val fetched = embyClient.fetchLightweightSearchCatalogPage(
                                     config = srv,
                                     startIndex = offset,
                                     limit = pageSize
                                 )
+                                if (fetched == null) {
+                                    // Network error — do NOT mark complete so next reload retries
+                                    completedCleanly = false
+                                    break
+                                }
+                                val (page, total) = fetched
                                 if (page.isEmpty()) break
                                 searchIndex.ingestItems(page)
                                 offset += page.size
                                 if (total in 1..offset || page.size < pageSize) break
                                 delay(120L)
                             }
-                            searchIndex.ingestItems(emptyList(), markServerCompleteId = srv.id)
-                            searchIndex.saveDiskCache(srv.id)
+                            if (completedCleanly) {
+                                searchIndex.ingestItems(emptyList(), markServerCompleteId = srv.id)
+                                searchIndex.saveDiskCache(srv.id)
+                            }
                         } finally {
-                            activeIndexingServers.remove(srv.id)
+                            activeIndexingJobs.remove(srv.id, deferred)
                         }
+                    }
+                    if (activeIndexingJobs.putIfAbsent(srv.id, deferred) == null) {
+                        deferred.start()
+                    } else {
+                        deferred.cancel()
                     }
                 }
                 ServerType.WEBDAV, ServerType.SMB -> {
+                    if (searchIndex.isServerIndexed(srv.id)) continue
                     val cached = settingsStore.scrapedItems.value.filter { it.serverId == srv.id }
                     if (cached.isNotEmpty()) {
                         searchIndex.ingestItems(cached, markServerCompleteId = srv.id)
@@ -209,10 +397,11 @@ class MediaRepository(
         }
         val isMultiServerView = allServers.size > 1 && resolvedScope == SERVER_SCOPE_ALL
 
-        // Load all servers' data in parallel with per-server timeout protection so 1 slow Emby never blocks others!
+        // Load all servers' data in parallel with per-request isolation (and generous budget for cold WebDAV/SMB scans)
         val perServerSlices = targetServers.map { srv ->
             async {
-                withTimeoutOrNull(14_000L) {
+                val sliceTimeoutMs = if (srv.type == ServerType.WEBDAV || srv.type == ServerType.SMB) 45_000L else 22_000L
+                withTimeoutOrNull(sliceTimeoutMs) {
                     loadSingleServerSlice(srv, isMultiServerView)
                 } ?: SingleServerSlice(server = srv)
             }
@@ -355,8 +544,10 @@ class MediaRepository(
     }
 
     companion object {
+        private val API_KEY_REGEX = Regex("""([?&])api_key=[^&]*(&?)""")
+
         /**
-         * Collapses multiple episodes (or Series + Episode records) belonging to the SAME TV series
+         * O(N) collapsing of multiple episodes (or Series + Episode records) belonging to the SAME TV series
          * on a server into a SINGLE entry — keeping the most recently watched (or currently active) episode.
          */
         fun deduplicateWatchHistoryBySeries(
@@ -365,53 +556,91 @@ class MediaRepository(
         ): List<MediaItemModel> {
             if (items.size <= 1) return items.take(limit)
 
-            val winners = ArrayList<MediaItemModel>(items.size)
-            for (candidate in items) {
-                val existingIdx = winners.indexOfFirst { isSameSeriesOrItem(it, candidate) }
-                if (existingIdx < 0) {
-                    winners.add(candidate)
+            val slots = ArrayList<MediaItemModel?>(items.size)
+            val byItemKey = HashMap<String, Int>(items.size * 2)
+            val bySeriesId = HashMap<String, Int>(items.size)
+            val bySeriesName = HashMap<String, Int>(items.size)
+
+            fun itemKeyOf(m: MediaItemModel): String = "${m.serverId}::${m.id}"
+            fun seriesIdKeyOf(m: MediaItemModel): String? {
+                val sid = m.seriesId?.takeIf { it.isNotBlank() }
+                    ?: if (m.type == MediaItemType.SERIES) m.id else null
+                return sid?.let { "${m.serverId}::$it" }
+            }
+            fun seriesNameKeyOf(m: MediaItemModel): String? {
+                val sname = (m.seriesName?.takeIf { it.isNotBlank() }
+                    ?: if (m.type == MediaItemType.SERIES) m.title else null)
+                    ?.trim()?.lowercase()
+                return sname?.let { "${m.serverId}::$it" }
+            }
+            fun registerKeys(m: MediaItemModel, slotIdx: Int) {
+                byItemKey[itemKeyOf(m)] = slotIdx
+                seriesIdKeyOf(m)?.let { bySeriesId[it] = slotIdx }
+                seriesNameKeyOf(m)?.let { bySeriesName[it] = slotIdx }
+            }
+            fun pickWinner(cur: MediaItemModel, cand: MediaItemModel): MediaItemModel {
+                return if (shouldPreferCandidate(cur, cand)) {
+                    if (cand.id == cur.id && cand.thumbUrl.isNullOrBlank() && !cur.thumbUrl.isNullOrBlank()) {
+                        cand.copy(
+                            posterUrl = cand.posterUrl ?: cur.posterUrl,
+                            backdropUrl = cand.backdropUrl ?: cur.backdropUrl,
+                            thumbUrl = cur.thumbUrl
+                        )
+                    } else cand
                 } else {
-                    val cur = winners[existingIdx]
-                    if (shouldPreferCandidate(cur, candidate)) {
-                        // Preserve rich artwork if winning local snapshot lacked backdrop/thumb
-                        val enriched = if (candidate.id == cur.id && candidate.thumbUrl.isNullOrBlank() && !cur.thumbUrl.isNullOrBlank()) {
-                            candidate.copy(
-                                posterUrl = candidate.posterUrl ?: cur.posterUrl,
-                                backdropUrl = candidate.backdropUrl ?: cur.backdropUrl,
-                                thumbUrl = cur.thumbUrl
-                            )
-                        } else candidate
-                        winners[existingIdx] = enriched
-                    }
+                    if (cur.id == cand.id && cur.thumbUrl.isNullOrBlank() && !cand.thumbUrl.isNullOrBlank()) {
+                        cur.copy(
+                            posterUrl = cur.posterUrl ?: cand.posterUrl,
+                            backdropUrl = cur.backdropUrl ?: cand.backdropUrl,
+                            thumbUrl = cand.thumbUrl
+                        )
+                    } else cur
                 }
             }
 
-            return winners
+            for (candidate in items) {
+                val iKey = itemKeyOf(candidate)
+                val sidKey = seriesIdKeyOf(candidate)
+                val snameKey = seriesNameKeyOf(candidate)
+
+                val matchedSlot1 = byItemKey[iKey]
+                val matchedSlot2 = sidKey?.let { bySeriesId[it] }
+                val matchedSlot3 = snameKey?.let { bySeriesName[it] }
+
+                val primarySlot = matchedSlot1 ?: matchedSlot2 ?: matchedSlot3
+                if (primarySlot == null) {
+                    val newIdx = slots.size
+                    slots.add(candidate)
+                    registerKeys(candidate, newIdx)
+                } else {
+                    var winner = pickWinner(slots[primarySlot]!!, candidate)
+                    // Handle rare transitive merge across two previously separate slots
+                    val extraSlots = intArrayOf(matchedSlot2 ?: -1, matchedSlot3 ?: -1)
+                    for (other in extraSlots) {
+                        if (other >= 0 && other != primarySlot) {
+                            val otherItem = slots[other]
+                            if (otherItem != null) {
+                                winner = pickWinner(winner, otherItem)
+                                slots[other] = null
+                                registerKeys(otherItem, primarySlot)
+                            }
+                        }
+                    }
+                    val prev = slots[primarySlot]!!
+                    slots[primarySlot] = winner
+                    registerKeys(prev, primarySlot)
+                    registerKeys(candidate, primarySlot)
+                    registerKeys(winner, primarySlot)
+                }
+            }
+
+            return slots.asSequence()
+                .filterNotNull()
                 .sortedByDescending {
                     if (it.lastPlayedEpochMs > 0L) it.lastPlayedEpochMs else 1L
                 }
                 .take(limit)
-        }
-
-        private fun isSameSeriesOrItem(a: MediaItemModel, b: MediaItemModel): Boolean {
-            if (a.serverId != b.serverId) return false
-            if (a.id == b.id) return true
-
-            val aSid = a.seriesId?.takeIf { it.isNotBlank() }
-                ?: if (a.type == MediaItemType.SERIES) a.id else null
-            val bSid = b.seriesId?.takeIf { it.isNotBlank() }
-                ?: if (b.type == MediaItemType.SERIES) b.id else null
-            if (aSid != null && bSid != null && aSid == bSid) return true
-
-            val aSname = (a.seriesName?.takeIf { it.isNotBlank() }
-                ?: if (a.type == MediaItemType.SERIES) a.title else null)
-                ?.trim()?.lowercase()
-            val bSname = (b.seriesName?.takeIf { it.isNotBlank() }
-                ?: if (b.type == MediaItemType.SERIES) b.title else null)
-                ?.trim()?.lowercase()
-            if (aSname != null && bSname != null && aSname == bSname) return true
-
-            return false
+                .toList()
         }
 
         private fun shouldPreferCandidate(existing: MediaItemModel, candidate: MediaItemModel): Boolean {
@@ -445,9 +674,14 @@ class MediaRepository(
     }
 
     private fun LocalWatchHistoryEntry.toMediaItemModel(): MediaItemModel {
-        val srvName = serverName.ifBlank {
-            settingsStore.servers.value.firstOrNull { it.id == serverId }?.name.orEmpty()
-        }
+        val matchedServer = settingsStore.servers.value.firstOrNull { it.id == serverId }
+        val srvName = serverName.ifBlank { matchedServer?.name.orEmpty() }
+        val tok = if (matchedServer != null && (matchedServer.type == ServerType.EMBY || matchedServer.type == ServerType.JELLYFIN)) {
+            matchedServer.accessToken
+        } else ""
+        val resolvedPoster = reattachApiKeyToImageUrl(posterUrl, tok)
+        val resolvedBackdrop = reattachApiKeyToImageUrl(backdropUrl, tok)
+        val resolvedThumb = reattachApiKeyToImageUrl(thumbUrl, tok) ?: resolvedBackdrop ?: resolvedPoster
         val pct = if (durationMs > 0L) {
             (positionMs.toFloat() * 100f / durationMs.toFloat()).coerceIn(0f, 100f)
         } else 0f
@@ -471,9 +705,9 @@ class MediaRepository(
             title = title,
             type = itemType,
             overview = subtitle,
-            posterUrl = posterUrl,
-            backdropUrl = backdropUrl,
-            thumbUrl = thumbUrl ?: backdropUrl ?: posterUrl,
+            posterUrl = resolvedPoster,
+            backdropUrl = resolvedBackdrop,
+            thumbUrl = resolvedThumb,
             runtimeTicks = durationMs * 10_000L,
             playbackPositionTicks = positionMs * 10_000L,
             playedPercentage = pct,
@@ -534,18 +768,24 @@ class MediaRepository(
     ): SingleServerSlice = coroutineScope {
         when (active.type) {
             ServerType.EMBY, ServerType.JELLYFIN -> {
-                val pingDeferred = async { embyClient.pingLatencyMs(active) }
-                val heroDeferred = async { embyClient.getHeroFeaturedItems(active, limit = 6) }
-                val resumeDeferred = async { embyClient.getResumeItems(active, limit = 16) }
-                val recentDeferred = async { embyClient.getRecentlyPlayedItems(active, limit = 8) }
-                val nextUpDeferred = async { embyClient.getNextUpEpisodes(active, limit = 12) }
-                val viewsDeferred = async { embyClient.getLibraries(active) }
+                // Per-request timeouts ensure 1 slow endpoint or library never blanks the entire server!
+                val pingDeferred = async { withTimeoutOrNull(4_000L) { embyClient.pingLatencyMs(active) } }
+                val heroDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getHeroFeaturedItems(active, limit = 6) }.orEmpty() }
+                val resumeDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getResumeItems(active, limit = 16) }.orEmpty() }
+                val recentDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getRecentlyPlayedItems(active, limit = 8) }.orEmpty() }
+                val nextUpDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getNextUpEpisodes(active, limit = 12) }.orEmpty() }
+                val viewsDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getLibraries(active) }.orEmpty() }
 
                 val views = viewsDeferred.await()
+                val libSemaphore = Semaphore(4)
                 val rows = views.map { view ->
                     async {
-                        val latest = embyClient.getLatestInLibrary(active, view.id, limit = 16)
-                        HomeLibraryRow(view, latest, showServerBadge = showServerBadgeInRow)
+                        libSemaphore.withPermit {
+                            val latest = withTimeoutOrNull(7_000L) {
+                                embyClient.getLatestInLibrary(active, view.id, limit = 16)
+                            }.orEmpty()
+                            HomeLibraryRow(view, latest, showServerBadge = showServerBadgeInRow)
+                        }
                     }
                 }.awaitAll().filter { it.items.isNotEmpty() }
 
@@ -583,6 +823,9 @@ class MediaRepository(
                         remoteClient.scanSmbVideos(active, tmdbKey)
                     }.map { it.copy(serverName = active.name) }
                     settingsStore.saveScrapedItems(active.id, scanned)
+                    if (scanned.isNotEmpty()) {
+                        searchIndex.ingestItems(scanned, markServerCompleteId = active.id)
+                    }
                     scanned
                 }
                 val libView = MediaLibraryView(
@@ -607,7 +850,10 @@ class MediaRepository(
             }
 
             ServerType.LOCAL -> {
-                val localItems = scanLocalDeviceVideos().map { it.copy(serverName = active.name) }
+                val localItems = scanLocalDeviceVideos(
+                    serverId = active.id,
+                    serverName = active.name.ifBlank { "本地存储" }
+                )
                 val libView = MediaLibraryView(
                     id = "local_usb",
                     serverId = active.id,
@@ -658,7 +904,41 @@ class MediaRepository(
             else -> emptyList()
         }.map { it.copy(serverName = config.name) }
         settingsStore.saveScrapedItems(config.id, items)
+        searchIndex.removeServer(config.id)
+        if (items.isNotEmpty()) {
+            searchIndex.ingestItems(items, markServerCompleteId = config.id)
+        }
         return items
+    }
+
+    private fun filterAndSortLocalCatalog(
+        raw: List<MediaItemModel>,
+        sortBy: String,
+        sortOrder: String,
+        filterKey: String,
+        startIndex: Int,
+        limit: Int
+    ): Pair<List<MediaItemModel>, Int> {
+        val filtered = when (filterKey) {
+            "4K" -> raw.filter { it.videoSpec.width >= 3800 || it.videoSpec.height >= 2000 }
+            "UNPLAYED" -> raw.filter { !it.isPlayed }
+            "FAVORITE" -> raw.filter { it.isFavorite }
+            else -> raw
+        }
+        val asc = sortOrder.equals("Ascending", ignoreCase = true)
+        val sorted = when {
+            sortBy.contains("SortName", ignoreCase = true) && !sortBy.startsWith("DateCreated", true) ->
+                if (asc) filtered.sortedBy { it.title.lowercase() } else filtered.sortedByDescending { it.title.lowercase() }
+            sortBy.contains("CommunityRating", ignoreCase = true) ->
+                if (asc) filtered.sortedBy { it.communityRating ?: 0f } else filtered.sortedByDescending { it.communityRating ?: 0f }
+            sortBy.contains("PremiereDate", ignoreCase = true) || sortBy.contains("ProductionYear", ignoreCase = true) ->
+                if (asc) filtered.sortedBy { it.productionYear ?: 0 } else filtered.sortedByDescending { it.productionYear ?: 0 }
+            else -> if (asc) filtered.reversed() else filtered
+        }
+        val total = sorted.size
+        if (startIndex >= total) return emptyList<MediaItemModel>() to total
+        val end = (startIndex + limit).coerceAtMost(total)
+        return sorted.subList(startIndex, end) to total
     }
 
     suspend fun loadLibraryCatalogPaged(
@@ -693,11 +973,11 @@ class MediaRepository(
                 val all = settingsStore.scrapedItems.value
                     .filter { it.serverId == server.id }
                     .map { it.copy(serverName = server.name) }
-                if (startIndex == 0) (all to all.size) else (emptyList<MediaItemModel>() to all.size)
+                filterAndSortLocalCatalog(all, sortBy, sortOrder, filterKey, startIndex, limit)
             }
             ServerType.LOCAL -> {
-                val all = scanLocalDeviceVideos().map { it.copy(serverName = server.name) }
-                if (startIndex == 0) (all to all.size) else (emptyList<MediaItemModel>() to all.size)
+                val all = scanLocalDeviceVideos(serverId = server.id, serverName = server.name.ifBlank { "本地存储" })
+                filterAndSortLocalCatalog(all, sortBy, sortOrder, filterKey, startIndex, limit)
             }
         }
     }
@@ -790,15 +1070,20 @@ class MediaRepository(
                 (it.type == ServerType.EMBY || it.type == ServerType.JELLYFIN)
         }
 
-        // Ensure disk cache or initial catalog page is loaded if user searches immediately on cold start
+        // Ensure disk cache or initial catalog page is ready without duplicating in-flight background warmup
         val ensureIndexJobs = embyServers.map { srv ->
             async(Dispatchers.IO) {
                 val cachedCount = searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type, srv.accessToken)
                 if (cachedCount < 40) {
-                    withTimeoutOrNull(6_000L) {
-                        val (firstPage, _) = embyClient.fetchLightweightSearchCatalogPage(srv, startIndex = 0, limit = 1500)
-                        if (firstPage.isNotEmpty()) {
-                            searchIndex.ingestItems(firstPage)
+                    val existingWarmup = activeIndexingJobs[srv.id]
+                    if (existingWarmup != null) {
+                        withTimeoutOrNull(4_000L) { existingWarmup.await() }
+                    } else {
+                        withTimeoutOrNull(6_000L) {
+                            val fetched = embyClient.fetchLightweightSearchCatalogPage(srv, startIndex = 0, limit = 1500)
+                            if (fetched != null && fetched.first.isNotEmpty()) {
+                                searchIndex.ingestItems(fetched.first)
+                            }
                         }
                     }
                 }
@@ -818,6 +1103,7 @@ class MediaRepository(
         ensureIndexJobs.awaitAll()
 
         // 1. Pinyin Initials ("wbsys") + Full Pinyin + English Word Acronym ("dh", "lotr") local index hits
+        //    (covers Emby, Jellyfin, WebDAV, and SMB items without redundant O(N) re-keying!)
         val indexHits = searchIndex.searchLocalIndex(
             query = cleanQuery,
             filterServerId = filterServerId,
@@ -825,18 +1111,7 @@ class MediaRepository(
             limit = 48
         )
 
-        // 2. Scraped WebDAV / SMB items matched with the exact same Pinyin + English acronym scorer
-        val scrapedHits = settingsStore.scrapedItems.value
-            .filter { filterServerId == null || it.serverId == filterServerId }
-            .mapNotNull { item ->
-                val keys = SmartPinyinMatcher.buildSearchKeys(item.title, item.originalTitle)
-                val sc = SmartPinyinMatcher.scoreMatch(keys, cleanQuery)
-                if (sc > 0) sc to item else null
-            }
-            .sortedByDescending { it.first }
-            .map { it.second }
-
-        // 3. Server-side Emby search hits (covers actor names, plot keywords, episode titles, or unindexed pages)
+        // 2. Server-side Emby search hits (covers actor names, plot keywords, episode titles, or unindexed pages)
         val remoteHits = interleaveLists(embyJobs.awaitAll())
 
         // Merge & deduplicate preserving Pinyin/Acronym exact ranking first, enriched by remote metadata
@@ -849,18 +1124,16 @@ class MediaRepository(
             // Prefer remote item when same key so Overview / MediaStreams are already populated
             merged[k] = item
         }
-        for (item in scrapedHits) {
-            val k = "${item.serverId}::${item.id}"
-            if (!merged.containsKey(k)) merged[k] = item
-        }
 
-        // Re-sort final merged set reusing cached search keys (zero redundant key building!)
+        // Precompute scores ONCE (O(N) JNI calls instead of O(N log N) inside comparator!)
         merged.values
-            .sortedByDescending { item ->
+            .map { item ->
                 val sc = searchIndex.scoreItemCachedOrCompute(item, cleanQuery)
-                if (sc > 0) sc else 50
+                item to (if (sc > 0) sc else 50)
             }
+            .sortedByDescending { it.second }
             .take(60)
+            .map { it.first }
     }
 
     suspend fun toggleFavorite(item: MediaItemModel): Boolean {
@@ -877,14 +1150,21 @@ class MediaRepository(
         } else false
     }
 
+    private val reporting = kotlinx.coroutines.sync.Mutex()
+
     suspend fun reportStart(item: MediaItemModel, sourceId: String, streamUrl: String, positionMs: Long) {
+        // Persist local watch history IMMEDIATELY outside network lock so slow servers never delay or drop progress!
         recordLocalHistorySnapshot(item, streamUrl, positionMs, item.durationMs)
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
-            val sessionKey = "${item.serverId}::${item.id}"
-            val sessionId = "onetv_${UUID.randomUUID().toString().replace("-", "")}"
-            activePlaySessionIds[sessionKey] = sessionId
-            embyClient.reportPlaybackStart(server, item.id, sourceId, positionMs, sessionId)
+            reporting.withLock {
+                val sessionKey = "${item.serverId}::${item.id}"
+                val sessionId = "onetv_${UUID.randomUUID().toString().replace("-", "")}"
+                activePlaySessionIds[sessionKey] = sessionId
+                withTimeoutOrNull(5_000L) {
+                    embyClient.reportPlaybackStart(server, item.id, sourceId, positionMs, sessionId)
+                }
+            }
         }
     }
 
@@ -900,10 +1180,26 @@ class MediaRepository(
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
             val sessionKey = "${item.serverId}::${item.id}"
-            val sessionId = activePlaySessionIds.computeIfAbsent(sessionKey) {
-                "onetv_${UUID.randomUUID().toString().replace("-", "")}"
+            // Supersede any stale/hung in-flight progress report for this item before acquiring reporting lock
+            val myJob = SupervisorJob(currentCoroutineContext()[Job])
+            activeProgressJobs.put(sessionKey, myJob)?.cancel()
+            try {
+                withContext(myJob) {
+                    reporting.withLock {
+                        val sessionId = activePlaySessionIds.computeIfAbsent(sessionKey) {
+                            "onetv_${UUID.randomUUID().toString().replace("-", "")}"
+                        }
+                        withTimeoutOrNull(5_000L) {
+                            embyClient.reportPlaybackProgress(server, item.id, sourceId, positionMs, isPaused, sessionId)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw ce
+            } finally {
+                activeProgressJobs.remove(sessionKey, myJob)
+                myJob.complete()
             }
-            embyClient.reportPlaybackProgress(server, item.id, sourceId, positionMs, isPaused, sessionId)
         }
     }
 
@@ -912,8 +1208,14 @@ class MediaRepository(
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
             val sessionKey = "${item.serverId}::${item.id}"
-            val sessionId = activePlaySessionIds.remove(sessionKey)
-            embyClient.reportPlaybackStopped(server, item.id, sourceId, positionMs, sessionId)
+            // Immediately cancel any hung in-flight progress POST so Stopped reports without head-of-line blocking!
+            activeProgressJobs.remove(sessionKey)?.cancel()
+            reporting.withLock {
+                val sessionId = activePlaySessionIds.remove(sessionKey)
+                withTimeoutOrNull(5_000L) {
+                    embyClient.reportPlaybackStopped(server, item.id, sourceId, positionMs, sessionId)
+                }
+            }
         }
     }
 
@@ -952,7 +1254,10 @@ class MediaRepository(
         )
     }
 
-    suspend fun scanLocalDeviceVideos(): List<MediaItemModel> = withContext(Dispatchers.IO) {
+    suspend fun scanLocalDeviceVideos(
+        serverId: String = "local",
+        serverName: String = "本地存储"
+    ): List<MediaItemModel> = withContext(Dispatchers.IO) {
         val list = mutableListOf<MediaItemModel>()
         runCatching {
             val projection = arrayOf(
@@ -993,8 +1298,8 @@ class MediaRepository(
 
                     list += MediaItemModel(
                         id = "local_$id",
-                        serverId = "local",
-                        serverName = "本地存储",
+                        serverId = serverId,
+                        serverName = serverName,
                         serverType = ServerType.LOCAL,
                         title = parsed.cleanTitle,
                         originalTitle = name,

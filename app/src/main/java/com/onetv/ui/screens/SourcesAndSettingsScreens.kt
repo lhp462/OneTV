@@ -1,7 +1,6 @@
 package com.onetv.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -27,14 +26,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -45,14 +39,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -62,17 +57,22 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import com.onetv.core.update.UpdateStatus
 import com.onetv.model.AudioPassthroughMode
-import com.onetv.model.DvColorMode
 import com.onetv.model.MediaServerConfig
+import com.onetv.model.PlayerSettings
 import com.onetv.model.ServerType
+import com.onetv.model.TonemapCurve
 import com.onetv.ui.MainViewModel
 import com.onetv.ui.NavTab
+import com.onetv.ui.common.AppIcons
+import com.onetv.ui.common.UiPresets
 import com.onetv.ui.components.SpecBadgePill
 import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.TvFocusableBox
@@ -93,11 +93,9 @@ fun SourcesManagementScreen(
     val focusManager = LocalFocusManager.current
     val servers by viewModel.settingsStore.servers.collectAsState()
     val latencies by viewModel.serverLatenciesMs.collectAsState()
-    val portalUrl by viewModel.portalUrl.collectAsState()
-    val qrBitmap by viewModel.portalQrBitmap.collectAsState()
     val localEntryFocus = remember { FocusRequester() }
     val entryFocus = contentEntryFocusRequester ?: localEntryFocus
-    val firstRightEditorFocus = remember { FocusRequester() }
+    val localEditorFocus = remember { FocusRequester() }
     val addBtnFocus = remember { FocusRequester() }
 
     // null = Adding new server; non-null = Editing existing server
@@ -112,8 +110,29 @@ fun SourcesManagementScreen(
     var statusText by remember { mutableStateOf<String?>(null) }
 
     var directPlayUrl by remember { mutableStateOf("") }
+    val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 900
+    var editorOpen by remember { mutableStateOf(false) }
+    val firstRightEditorFocus = if (narrow && editorOpen) entryFocus else localEditorFocus
+    val sourceListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val restoreServer = remember { FocusRequester() }
+    var restoreLeft by remember { mutableStateOf(false) }
+    BackHandler(enabled = narrow && editorOpen) { editorOpen = false; restoreLeft = true }
+    LaunchedEffect(narrow, editorOpen) {
+        if (narrow && editorOpen) requestFocusSafely(firstRightEditorFocus)
+        else if (narrow && restoreLeft) {
+            val index = servers.indexOfFirst { it.id == editingServerId }
+            if (index >= 0) {
+                sourceListState.scrollToItem(index)
+                withFrameNanos { }
+            }
+            val target = when { index > 0 -> restoreServer; index == 0 || servers.isEmpty() -> entryFocus; else -> addBtnFocus }
+            if (!requestFocusSafely(target)) requestFocusSafely(entryFocus)
+            restoreLeft = false
+        }
+    }
 
     fun loadFormForServer(srv: MediaServerConfig?) {
+        if (narrow) editorOpen = true
         statusText = null
         if (srv == null) {
             editingServerId = null
@@ -143,9 +162,9 @@ fun SourcesManagementScreen(
         horizontalArrangement = Arrangement.spacedBy(28.dp)
     ) {
         // Left Column: Mounted Servers List + Phone QR Card
-        Column(
+        if (!narrow || !editorOpen) Column(
             modifier = Modifier
-                .width(340.dp)
+                .then(if (narrow) Modifier.fillMaxWidth() else Modifier.width(340.dp))
                 .fillMaxHeight()
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) {
@@ -172,7 +191,7 @@ fun SourcesManagementScreen(
                     if (servers.isNotEmpty()) {
                         TvActionButton(
                             text = "测速",
-                            icon = Icons.Default.Speed,
+                            icon = AppIcons.Speed,
                             compact = true,
                             onClick = { viewModel.pingAllServers() }
                         )
@@ -189,6 +208,7 @@ fun SourcesManagementScreen(
             }
 
             LazyColumn(
+                state = sourceListState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -215,7 +235,7 @@ fun SourcesManagementScreen(
                         val ping = latencies[srv.id]
                         TvFocusableBox(
                             onClick = { loadFormForServer(srv) },
-                            focusRequester = if (idx == 0) entryFocus else null,
+                            focusRequester = if (idx == 0) entryFocus else if (isEditingThis) restoreServer else null,
                             shape = RoundedCornerShape(12.dp),
                             focusScale = 1.02f,
                             backgroundColor = if (isEditingThis) Color(0x26FFFFFF) else Color(0x12FFFFFF),
@@ -284,52 +304,39 @@ fun SourcesManagementScreen(
                 }
             }
 
-            // Compact Phone Scan Card at bottom-left
+            // Compact Phone Scan Quick-Connect Entry at bottom-left
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color(0xFF121216))
                     .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (qrBitmap != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(66.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.White)
-                            .padding(4.dp)
-                    ) {
-                        Image(
-                            bitmap = qrBitmap!!.asImageBitmap(),
-                            contentDescription = "扫码快配",
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("手机扫码录入多服", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = portalUrl.ifBlank { "局域网快配就绪" },
-                        color = OneTvColors.AccentGold,
+                        text = "临时 5 分钟安全配对，用手机快速输入账号与地址",
+                        color = OneTvColors.TextMuted,
                         fontSize = 11.sp,
-                        maxLines = 1
-                    )
-                    TvActionButton(
-                        text = "放大二维码",
-                        icon = Icons.Default.QrCode2,
-                        compact = true,
-                        onClick = { viewModel.setQrModalVisible(true) }
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(Modifier.width(10.dp))
+                TvActionButton(
+                    text = "扫码快配",
+                    icon = AppIcons.QrCode2,
+                    compact = true,
+                    onClick = { viewModel.setQrModalVisible(true) }
+                )
             }
         }
 
         // Right Column: Server Editor / Creator + Direct Stream Launcher
-        LazyColumn(
+        if (!narrow || editorOpen) LazyColumn(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
@@ -346,6 +353,15 @@ fun SourcesManagementScreen(
             contentPadding = PaddingValues(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
+            if (narrow) {
+                item(key = "narrow_back") {
+                    TvActionButton(
+                        text = "← 返回服务器列表",
+                        compact = true,
+                        onClick = { editorOpen = false; restoreLeft = true }
+                    )
+                }
+            }
             item {
                 val editingSrv = editingServerId?.let { id -> servers.firstOrNull { it.id == id } }
                 Column(
@@ -366,7 +382,12 @@ fun SourcesManagementScreen(
                             text = if (editingSrv != null) "编辑服务器 · ${editingSrv.name}" else "添加新媒体服务器",
                             color = Color.White,
                             fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
                         )
 
                         if (editingSrv != null) {
@@ -381,13 +402,13 @@ fun SourcesManagementScreen(
                                 )
                                 TvActionButton(
                                     text = "上移",
-                                    icon = Icons.Default.ArrowUpward,
+                                    icon = AppIcons.ArrowUpward,
                                     compact = true,
                                     onClick = { viewModel.moveServerOrder(editingSrv.id, -1) }
                                 )
                                 TvActionButton(
                                     text = "下移",
-                                    icon = Icons.Default.ArrowDownward,
+                                    icon = AppIcons.ArrowDownward,
                                     compact = true,
                                     onClick = { viewModel.moveServerOrder(editingSrv.id, 1) }
                                 )
@@ -398,6 +419,7 @@ fun SourcesManagementScreen(
                                     onClick = {
                                         viewModel.removeServer(editingSrv.id)
                                         loadFormForServer(null)
+                                        requestFocusSafely(firstRightEditorFocus)
                                     }
                                 )
                             }
@@ -469,6 +491,7 @@ fun SourcesManagementScreen(
                                 value = password,
                                 onValueChange = { password = it },
                                 label = "密码 (无密码可留空)",
+                                isPassword = true,
                                 modifier = Modifier.weight(1f)
                             )
                             if (selectedType == ServerType.WEBDAV || selectedType == ServerType.SMB) {
@@ -610,16 +633,27 @@ fun DecoderSettingsScreen(
     val focusManager = LocalFocusManager.current
     val settings by viewModel.settingsStore.settings.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
-    val hwCaps = viewModel.playerController.hardwareCaps
+    val hwCaps by viewModel.playerController.hardwareCapsFlow.collectAsState()
+    val lastTelemetry by viewModel.playerController.sessionBridge.telemetry.collectAsState()
     var selectedSection by remember {
         mutableStateOf(
-            if (viewModel.updateState.value.hasUpdate) SettingsSection.APP_UPDATE else SettingsSection.PLAYBACK_AV
+            if (updateState.hasUpdate) SettingsSection.APP_UPDATE else SettingsSection.PLAYBACK_AV
         )
     }
     var tmdbKeyDraft by remember(settings.tmdbApiKey) { mutableStateOf(settings.tmdbApiKey) }
     val localActiveCatFocus = remember { FocusRequester() }
     val activeCategoryFocus = contentEntryFocusRequester ?: localActiveCatFocus
     val firstRightSettingFocus = remember { FocusRequester() }
+    val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 900
+    var panelOpen by remember { mutableStateOf(false) }
+    var restoreCategory by remember { mutableStateOf(false) }
+    var advanced by remember { mutableStateOf(false) }
+    val panelBack = activeCategoryFocus
+    BackHandler(enabled = narrow && panelOpen) { panelOpen = false; restoreCategory = true }
+    LaunchedEffect(narrow, panelOpen) {
+        if (narrow && panelOpen) requestFocusSafely(panelBack)
+        else if (narrow && restoreCategory) { requestFocusSafely(activeCategoryFocus); restoreCategory = false }
+    }
 
     Row(
         modifier = Modifier
@@ -630,9 +664,9 @@ fun DecoderSettingsScreen(
         horizontalArrangement = Arrangement.spacedBy(28.dp)
     ) {
         // Left Category Rail
-        Column(
+        if (!narrow || !panelOpen) Column(
             modifier = Modifier
-                .width(248.dp)
+                .then(if (narrow) Modifier.fillMaxWidth() else Modifier.width(248.dp))
                 .fillMaxHeight()
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) {
@@ -654,7 +688,7 @@ fun DecoderSettingsScreen(
             SettingsSection.entries.forEach { sec ->
                 val active = selectedSection == sec
                 TvFocusableBox(
-                    onClick = { selectedSection = sec },
+                    onClick = { selectedSection = sec; if (narrow) panelOpen = true },
                     focusRequester = if (active) activeCategoryFocus else null,
                     shape = RoundedCornerShape(12.dp),
                     focusScale = 1.02f,
@@ -695,7 +729,7 @@ fun DecoderSettingsScreen(
         }
 
         // Right Structured Settings List
-        LazyColumn(
+        if (!narrow || panelOpen) LazyColumn(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
@@ -713,22 +747,30 @@ fun DecoderSettingsScreen(
                 },
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
+            if (narrow) item { TvActionButton("返回分类", focusRequester = panelBack, onClick = { panelOpen = false; restoreCategory = true }) }
             when (selectedSection) {
                 SettingsSection.PLAYBACK_AV -> {
                     item {
-                        val coreDvModes = listOf(
-                            DvColorMode.AUTO_ADAPTIVE to "自动适配（推荐）",
-                            DvColorMode.FORCE_SDR_TONEMAP to "SDR 柔和映射",
-                            DvColorMode.FORCE_BASE_HEVC to "仅解基础层 HDR10"
+                        val output = listOfNotNull(
+                            lastTelemetry.activeStrategy.title.takeIf { lastTelemetry.decoderName.isNotBlank() },
+                            lastTelemetry.decoderName.takeIf { it.isNotBlank() },
+                            lastTelemetry.audioOutputSummary.takeIf { it.isNotBlank() }
                         )
+                        Text(
+                            "设备能力：${hwCaps.summaryText}" + (if (output.isEmpty()) "" else "\n最近播放：${output.joinToString(" · ")}"),
+                            color = OneTvColors.TextSecondary,
+                            fontSize = 14.sp
+                        )
+                    }
+                    item {
+                        val visibleModes = if (advanced) UiPresets.CORE_DV_MODES else UiPresets.CORE_DV_MODES.take(1)
                         SettingGroupBlock(
                             title = "杜比视界与 HDR 模式",
-                            description = "推荐「自动适配」：按芯片与电视能力自动选择原生杜比、P7→P8.1、HDR10 直通或 GPU 3D-LUT 重塑，解码异常时自动逐级兜底"
+                            description = "当前：${settings.dvColorMode.label}"
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                coreDvModes.forEachIndexed { idx, (mode, label) ->
-                                    val isSelected = settings.dvColorMode == mode ||
-                                        (mode == DvColorMode.AUTO_ADAPTIVE && settings.dvColorMode !in listOf(DvColorMode.FORCE_SDR_TONEMAP, DvColorMode.FORCE_BASE_HEVC))
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(visibleModes, key = { _, (mode, _) -> mode.name }) { idx, (mode, label) ->
+                                    val isSelected = settings.dvColorMode == mode
                                     TvActionButton(
                                         text = label,
                                         focusRequester = if (idx == 0) firstRightSettingFocus else null,
@@ -746,16 +788,56 @@ fun DecoderSettingsScreen(
                     }
 
                     item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TvActionButton(if (advanced) "收起高级画质" else "高级画质", compact = true, onClick = { advanced = !advanced })
+                            TvActionButton("恢复画质默认", compact = true, onClick = {
+                                val defaults = PlayerSettings()
+                                viewModel.updatePlayerSettings(restartIfNeeded = true) {
+                                    it.copy(
+                                        dvColorMode = defaults.dvColorMode,
+                                        tonemapCurve = defaults.tonemapCurve,
+                                        toneExposureGain = defaults.toneExposureGain,
+                                        sdrTargetPeakNits = defaults.sdrTargetPeakNits
+                                    )
+                                }
+                            })
+                        }
+                    }
+                    if (advanced) item {
+                        SettingGroupBlock("色调映射曲线", "GPU 映射") {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(TonemapCurve.entries, key = { it.name }) { curve ->
+                                    TvActionButton(
+                                        curve.label,
+                                        compact = true,
+                                        isSelected = settings.tonemapCurve == curve,
+                                        onClick = { viewModel.updatePlayerSettings { it.copy(tonemapCurve = curve) } }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (advanced) item {
+                        SettingGroupBlock("SDR 目标峰值亮度", "当前 ${settings.sdrTargetPeakNits.toInt()} nits") {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(UiPresets.SDR_TARGET_NITS_PRESETS, key = { it.toInt() }) { nits ->
+                                    TvActionButton(
+                                        "${nits.toInt()} nits",
+                                        compact = true,
+                                        isSelected = settings.sdrTargetPeakNits == nits,
+                                        onClick = { viewModel.updatePlayerSettings { it.copy(sdrTargetPeakNits = nits) } }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (advanced) item {
                         SettingGroupBlock(
                             title = "GPU 映射画面曝光",
                             description = "仅在使用 SDR 映射或无杜比授权盒子播放 P5 时生效；原生直通画质由电视原厂校准"
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf(
-                                    0.88f to "柔和暗房 (88%)",
-                                    1.00f to "标准自然 (100%)",
-                                    1.15f to "客厅提亮 (115%)"
-                                ).forEach { (gain, label) ->
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(UiPresets.EXPOSURE_PRESETS_DETAILED, key = { it.second }) { (gain, label) ->
                                     TvActionButton(
                                         text = label,
                                         compact = true,
@@ -770,17 +852,12 @@ fun DecoderSettingsScreen(
                     }
 
                     item {
-                        val coreAudioModes = listOf(
-                            AudioPassthroughMode.PCM_DECODE,
-                            AudioPassthroughMode.AUTO_HDMI,
-                            AudioPassthroughMode.PCM_MULTICHANNEL
-                        )
                         SettingGroupBlock(
                             title = "音频输出",
                             description = "默认「电视扬声器」全电视通用防静音；连回音壁/功放选源码直通，连接蓝牙耳机或异常时自动安全回落立体声"
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                coreAudioModes.forEach { mode ->
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(UiPresets.CORE_AUDIO_MODES, key = { it.name }) { mode ->
                                     val selected = settings.audioOutputMode == mode ||
                                         (mode == AudioPassthroughMode.AUTO_HDMI && settings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH)
                                     TvActionButton(
@@ -803,8 +880,8 @@ fun DecoderSettingsScreen(
                             title = "画面边缘安全区（防电视过扫描裁切）",
                             description = "若电视右上角时间或边缘文字被屏幕边框裁切，调至 2%–4% 即可完整收入可视区（不影响视频全屏）"
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf(0 to "0% 关闭", 2 to "2% 轻微", 4 to "4% 标准", 6 to "6% 宽边距").forEach { (pct, label) ->
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(UiPresets.OVERSCAN_OPTIONS, key = { it.first }) { (pct, label) ->
                                     TvActionButton(
                                         text = label,
                                         compact = true,
@@ -969,7 +1046,7 @@ fun DecoderSettingsScreen(
                                     UpdateStatus.AVAILABLE -> {
                                         TvActionButton(
                                             text = "立即下载并更新 (${rel?.tagName.orEmpty()})",
-                                            icon = Icons.Default.SystemUpdate,
+                                            icon = AppIcons.SystemUpdate,
                                             isPrimary = true,
                                             focusRequester = firstRightSettingFocus,
                                             onClick = { viewModel.startDownloadOrInstallUpdate() }
@@ -983,7 +1060,7 @@ fun DecoderSettingsScreen(
                                     UpdateStatus.READY_TO_INSTALL -> {
                                         TvActionButton(
                                             text = "立即安装 (${rel?.tagName.orEmpty()})",
-                                            icon = Icons.Default.SystemUpdate,
+                                            icon = AppIcons.SystemUpdate,
                                             isPrimary = true,
                                             focusRequester = firstRightSettingFocus,
                                             onClick = { viewModel.startDownloadOrInstallUpdate() }
@@ -1012,7 +1089,7 @@ fun DecoderSettingsScreen(
                                         if (rel != null && updateState.status == UpdateStatus.ERROR) {
                                             TvActionButton(
                                                 text = "重试下载",
-                                                icon = Icons.Default.SystemUpdate,
+                                                icon = AppIcons.SystemUpdate,
                                                 onClick = { viewModel.startDownloadOrInstallUpdate() }
                                             )
                                         }
@@ -1173,15 +1250,18 @@ private fun TvField(
     value: String,
     onValueChange: (String) -> Unit,
     label: String,
+    isPassword: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var isEditing by remember { mutableStateOf(false) }
-    var hadEdited by remember { mutableStateOf(false) }
+    var restoreBoxFocus by remember { mutableStateOf(false) }
+    var editFieldFocusedOnce by remember { mutableStateOf(false) }
     val boxFocusRequester = remember { FocusRequester() }
     val editFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
     BackHandler(enabled = isEditing) {
+        restoreBoxFocus = true
         isEditing = false
         keyboardController?.hide()
     }
@@ -1189,10 +1269,11 @@ private fun TvField(
     LaunchedEffect(isEditing) {
         delay(50L)
         if (isEditing) {
-            hadEdited = true
+            editFieldFocusedOnce = false
             requestFocusSafely(editFocusRequester)
             keyboardController?.show()
-        } else if (hadEdited) {
+        } else if (restoreBoxFocus) {
+            restoreBoxFocus = false
             requestFocusSafely(boxFocusRequester)
         }
     }
@@ -1203,9 +1284,11 @@ private fun TvField(
             onValueChange = onValueChange,
             label = { Text(label, fontSize = 12.sp) },
             singleLine = true,
+            visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(
                 onDone = {
+                    restoreBoxFocus = true
                     isEditing = false
                     keyboardController?.hide()
                 }
@@ -1218,7 +1301,19 @@ private fun TvField(
                 focusedLabelColor = Color.White,
                 unfocusedLabelColor = OneTvColors.TextMuted
             ),
-            modifier = modifier.focusRequester(editFocusRequester)
+            modifier = modifier
+                .focusRequester(editFocusRequester)
+                .onFocusChanged { st ->
+                    if (st.isFocused) {
+                        editFieldFocusedOnce = true
+                    } else if (editFieldFocusedOnce && isEditing) {
+                        // Exit editing mode cleanly when user navigates away via D-Pad or touch
+                        // without yanking focus back onto the exited field!
+                        restoreBoxFocus = false
+                        isEditing = false
+                        keyboardController?.hide()
+                    }
+                }
         )
     } else {
         TvFocusableBox(
@@ -1257,8 +1352,13 @@ private fun TvField(
                         )
                     }
                 }
+                val displayText = when {
+                    value.isBlank() -> "未填写"
+                    isPassword -> "•".repeat(value.length.coerceIn(6, 12))
+                    else -> value
+                }
                 Text(
-                    text = value.ifBlank { "未填写" },
+                    text = displayText,
                     color = if (value.isBlank()) OneTvColors.TextMuted else Color.White,
                     fontSize = 13.sp,
                     maxLines = 1,

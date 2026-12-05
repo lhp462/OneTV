@@ -1,13 +1,31 @@
 <#
-  One-click script to cross-compile OneTV's unified Rust Native Core (`libonetv_dovi.so`)
+  Cross-compile OneTV's unified Rust Native Core (`libonetv_dovi.so`)
   for both 32-bit `armeabi-v7a` and 64-bit `arm64-v8a` Android TV boxes
-  directly into `d:\one_tv\app\src\main\jniLibs` using Android NDK Clang (no cargo-ndk needed!).
+  directly into `app/src/main/jniLibs` using Android NDK Clang (no cargo-ndk needed).
 #>
 
 $ErrorActionPreference = "Stop"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-$sdkDir = "D:\Android\Sdk"
+function Resolve-AndroidSdkDir {
+    if ($env:ANDROID_HOME -and (Test-Path $env:ANDROID_HOME)) { return $env:ANDROID_HOME }
+    if ($env:ANDROID_SDK_ROOT -and (Test-Path $env:ANDROID_SDK_ROOT)) { return $env:ANDROID_SDK_ROOT }
+    $localProps = Join-Path $PSScriptRoot "..\local.properties"
+    if (Test-Path $localProps) {
+        $line = Get-Content $localProps | Where-Object { $_ -match '^\s*sdk\.dir\s*=' } | Select-Object -First 1
+        if ($line) {
+            $raw = ($line -replace '^\s*sdk\.dir\s*=\s*', '').Trim()
+            $unescaped = $raw -replace '\\\\', '\' -replace '\\:', ':'
+            if (Test-Path $unescaped) { return $unescaped }
+        }
+    }
+    foreach ($fallback in @("$env:LOCALAPPDATA\Android\Sdk", "D:\Android\Sdk")) {
+        if ($fallback -and (Test-Path $fallback)) { return $fallback }
+    }
+    throw "Android SDK not found. Set ANDROID_HOME / ANDROID_SDK_ROOT or configure local.properties."
+}
+
+$sdkDir = Resolve-AndroidSdkDir
 $ndkRoot = Get-ChildItem "$sdkDir\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
 if (-not $ndkRoot) {
     Write-Error "Android NDK not found under $sdkDir\ndk."
@@ -21,7 +39,7 @@ $llvmAr = Join-Path $llvmBin "llvm-ar.exe"
 if (-not (Test-Path $arm64Linker)) { Write-Error "Missing linker: $arm64Linker" }
 if (-not (Test-Path $armv7Linker)) { Write-Error "Missing linker: $armv7Linker" }
 
-Write-Host "Using NDK: $($ndkRoot.FullName)" -ForegroundColor Cyan
+Write-Host "Using SDK: $sdkDir | NDK: $($ndkRoot.FullName)" -ForegroundColor Cyan
 
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $arm64Linker
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_AR = $llvmAr
@@ -32,6 +50,10 @@ $env:CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR = $llvmAr
 
 Push-Location "$PSScriptRoot\..\rust_core"
 try {
+    Write-Host "Running Rust unit tests..." -ForegroundColor Cyan
+    & cargo test
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     Write-Host "Building arm64-v8a (aarch64-linux-android)..." -ForegroundColor Yellow
     & cargo build --release --target aarch64-linux-android
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

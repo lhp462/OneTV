@@ -1,5 +1,6 @@
 package com.onetv.ui.screens
 
+import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
@@ -11,10 +12,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -30,27 +33,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.ClosedCaption
-import androidx.compose.material.icons.filled.ColorLens
-import androidx.compose.material.icons.filled.FastForward
-import androidx.compose.material.icons.filled.FastRewind
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -67,9 +59,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -82,16 +77,19 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.text.Cue
 import com.onetv.core.player.AdaptivePlayerController
 import com.onetv.core.player.PlaybackUiState
@@ -104,6 +102,10 @@ import com.onetv.model.MediaItemModel
 import com.onetv.model.VideoAspectMode
 import com.onetv.ui.MainViewModel
 import com.onetv.ui.ScreenRoute
+import com.onetv.ui.common.AppIcons
+import com.onetv.ui.common.UiPresets
+import com.onetv.ui.common.calculateOverscanPadding
+import com.onetv.ui.common.formatEpisodeCode
 import com.onetv.ui.components.LiveWallClockText
 import com.onetv.ui.components.SpecBadgePill
 import com.onetv.ui.components.TvActionButton
@@ -147,15 +149,22 @@ fun AdaptiveVideoPlayerScreen(
     val uiState by controller.uiState.collectAsState()
     val activeStrategy by remember(controller) {
         controller.sessionBridge.telemetry.map { it.activeStrategy }.distinctUntilChanged()
-    }.collectAsState(initial = controller.sessionBridge.telemetry.value.activeStrategy)
+    }.collectAsState(initial = DvPipelineStrategy.STANDARD_PASSTHROUGH)
     val streamDetectedRange by remember(controller) {
         controller.sessionBridge.telemetry.map { it.streamDetectedRange }.distinctUntilChanged()
-    }.collectAsState(initial = controller.sessionBridge.telemetry.value.streamDetectedRange)
+    }.collectAsState(initial = route.selectedSource.videoSpec.dynamicRange)
+    val gl10BitHdrActive by remember(controller) {
+        controller.sessionBridge.telemetry.map { it.gl10BitHdrSurfaceActive }.distinctUntilChanged()
+    }.collectAsState(initial = false)
     val settings by viewModel.settingsStore.settings.collectAsState()
-    val isNativeHdrOutput = !activeStrategy.requiresGlRenderer && streamDetectedRange != DynamicRangeType.SDR
-    val overscanPct = settings.overscanMarginPercent.coerceIn(0, 8)
-    val overscanHorizDp = (overscanPct * 4.8f).dp
-    val overscanVertDp = (overscanPct * 2.7f).dp
+    val isNativeHdrOutput = (!activeStrategy.requiresGlRenderer && streamDetectedRange != DynamicRangeType.SDR) ||
+        gl10BitHdrActive
+    val cfg = LocalConfiguration.current
+    val (overscanHorizDp, overscanVertDp) = calculateOverscanPadding(
+        overscanPercent = settings.overscanMarginPercent,
+        screenWidthDp = cfg.screenWidthDp,
+        screenHeightDp = cfg.screenHeightDp
+    )
 
     var osdVisible by remember { mutableStateOf(false) }
     var activeDrawer by remember { mutableStateOf<OsdDrawerTab?>(null) }
@@ -168,6 +177,8 @@ fun AdaptiveVideoPlayerScreen(
         if (uiState.isPlaying) {
             hasEverStartedPlaying = true
             pauseCleanScreenMode = false
+        } else {
+            controller.setTemporarySpeedBoost(false)
         }
     }
 
@@ -181,6 +192,7 @@ fun AdaptiveVideoPlayerScreen(
 
     // Hold Center/OK key for instant 2.0x speed boost (release to restore!)
     var centerKeyHeld by remember { mutableStateOf(false) }
+    var centerKeyDownUptimeMs by remember { mutableLongStateOf(0L) }
     var centerKeyPressTick by remember { mutableLongStateOf(0L) }
     var centerLongPressConsumed by remember { mutableStateOf(false) }
     var centerScrubConfirmConsumed by remember { mutableStateOf(false) }
@@ -199,20 +211,23 @@ fun AdaptiveVideoPlayerScreen(
 
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
-    val settingsFocusRequester = remember { FocusRequester() }
+    val drawerButtonFocusRequesters = remember { OsdDrawerTab.entries.associateWith { FocusRequester() } }
     val drawerFirstItemFocus = remember { FocusRequester() }
 
-    var hadOpenDrawer by remember { mutableStateOf(false) }
+    var lastOpenedDrawer by remember { mutableStateOf<OsdDrawerTab?>(null) }
 
     LaunchedEffect(activeDrawer) {
         if (activeDrawer != null) {
-            hadOpenDrawer = true
+            lastOpenedDrawer = activeDrawer
             delay(70L)
             requestFocusSafely(drawerFirstItemFocus)
-        } else if (hadOpenDrawer && osdVisible) {
-            hadOpenDrawer = false
+        } else if (lastOpenedDrawer != null && osdVisible) {
+            val returnTarget = drawerButtonFocusRequesters[lastOpenedDrawer] ?: playPauseFocusRequester
+            lastOpenedDrawer = null
             delay(50L)
-            requestFocusSafely(settingsFocusRequester)
+            if (!requestFocusSafely(returnTarget)) {
+                requestFocusSafely(playPauseFocusRequester)
+            }
         }
     }
 
@@ -235,6 +250,12 @@ fun AdaptiveVideoPlayerScreen(
 
     LaunchedEffect(osdVisible) {
         if (osdVisible) {
+            // Clear any held 2.0x boost state immediately if OSD opens mid-hold!
+            if (centerKeyHeld || centerLongPressConsumed || uiState.isTempBoost2x) {
+                centerKeyHeld = false
+                centerLongPressConsumed = false
+                controller.setTemporarySpeedBoost(false)
+            }
             if (scrubPending) {
                 scrubPending = false
                 scrubStepCount = 0
@@ -245,7 +266,8 @@ fun AdaptiveVideoPlayerScreen(
         }
         delay(60L)
         if (osdVisible) {
-            runCatching { settingsFocusRequester.requestFocus() }
+            val target = activeDrawer?.let { drawerFirstItemFocus } ?: playPauseFocusRequester
+            runCatching { target.requestFocus() }
         } else {
             runCatching { rootFocusRequester.requestFocus() }
         }
@@ -289,8 +311,32 @@ fun AdaptiveVideoPlayerScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    // Clear transient scrub/drawer/hold state whenever switching episodes or media sources
+    LaunchedEffect(route.item.id, route.selectedSource.id) {
+        scrubPending = false
+        scrubStepCount = 0
+        seekHudVisible = false
+        activeDrawer = null
+        osdBarScrubbing = false
+        centerKeyHeld = false
+        centerLongPressConsumed = false
+        centerScrubConfirmConsumed = false
+        controller.setTemporarySpeedBoost(false)
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                centerKeyHeld = false
+                centerLongPressConsumed = false
+                centerScrubConfirmConsumed = false
+                controller.setTemporarySpeedBoost(false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             controller.setTemporarySpeedBoost(false)
         }
     }
@@ -319,8 +365,9 @@ fun AdaptiveVideoPlayerScreen(
         val isPausedAfterStart = hasEverStartedPlaying && !uiState.isPlaying
         when {
             activeDrawer != null -> {
+                val returnBtn = drawerButtonFocusRequesters[activeDrawer] ?: playPauseFocusRequester
                 activeDrawer = null
-                requestFocusSafely(settingsFocusRequester)
+                requestFocusSafely(returnBtn)
             }
             osdVisible && osdBarScrubbing -> {
                 // Cancel pending OSD seekbar drag cleanly without seeking or dismissing OSD
@@ -387,6 +434,18 @@ fun AdaptiveVideoPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = {
+                        osdInteractionTick = System.currentTimeMillis()
+                        if (osdVisible && activeDrawer != null) {
+                            activeDrawer = null
+                        } else {
+                            osdVisible = !osdVisible
+                        }
+                    }
+                )
+            }
             .focusRequester(rootFocusRequester)
             .focusable()
             .onPreviewKeyEvent { event ->
@@ -413,14 +472,24 @@ fun AdaptiveVideoPlayerScreen(
                         if (rep == 0) {
                             centerScrubConfirmConsumed = false
                             centerKeyHeld = true
+                            centerKeyDownUptimeMs = SystemClock.uptimeMillis()
                             centerLongPressConsumed = false
                             centerKeyPressTick += 1L
-                        } else if (rep >= 1 && !centerLongPressConsumed && uiState.isPlaying) {
+                        } else if (rep >= 1 && !centerLongPressConsumed && uiState.isPlaying &&
+                            (SystemClock.uptimeMillis() - centerKeyDownUptimeMs) >= 360L
+                        ) {
                             centerLongPressConsumed = true
                             controller.setTemporarySpeedBoost(true)
                         }
                         return@onPreviewKeyEvent true
                     } else if (event.type == KeyEventType.KeyUp) {
+                        if (event.nativeKeyEvent.isCanceled) {
+                            centerKeyHeld = false
+                            centerLongPressConsumed = false
+                            centerScrubConfirmConsumed = false
+                            controller.setTemporarySpeedBoost(false)
+                            return@onPreviewKeyEvent true
+                        }
                         if (centerScrubConfirmConsumed) {
                             centerScrubConfirmConsumed = false
                             centerKeyHeld = false
@@ -548,92 +617,140 @@ fun AdaptiveVideoPlayerScreen(
     ) {
         // 1. Adaptive Video Output Surface (Thread-Safe Main-Thread Marshaled!)
         if (useGlRenderer) {
-            var glSurfaceRef by remember(wantHdr10GlSurface) { mutableStateOf<AdaptiveDvGlSurfaceView?>(null) }
+            androidx.compose.runtime.key(wantHdr10GlSurface) {
+                var glSurfaceRef by remember(wantHdr10GlSurface) { mutableStateOf<AdaptiveDvGlSurfaceView?>(null) }
+                val lifecycleOwner = LocalLifecycleOwner.current
 
-            DisposableEffect(wantHdr10GlSurface) {
-                onDispose {
-                    controller.setGlFramePtsListener(null)
-                    glSurfaceRef = null
+                DisposableEffect(wantHdr10GlSurface, lifecycleOwner, glSurfaceRef) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_PAUSE -> glSurfaceRef?.onPause()
+                            Lifecycle.Event.ON_RESUME -> glSurfaceRef?.onResume()
+                            else -> Unit
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose {
+                        lifecycleOwner.lifecycle.removeObserver(observer)
+                    }
                 }
-            }
 
-            LaunchedEffect(uiState.videoWidth, uiState.videoHeight, uiState.aspectMode, glSurfaceRef) {
-                glSurfaceRef?.updateVideoDimensions(
-                    uiState.videoWidth,
-                    uiState.videoHeight,
-                    uiState.aspectMode
+                DisposableEffect(wantHdr10GlSurface) {
+                    onDispose {
+                        controller.setGlFramePtsListener(null)
+                        glSurfaceRef = null
+                    }
+                }
+
+                LaunchedEffect(uiState.videoWidth, uiState.videoHeight, uiState.aspectMode, glSurfaceRef) {
+                    glSurfaceRef?.updateVideoDimensions(
+                        uiState.videoWidth,
+                        uiState.videoHeight,
+                        uiState.aspectMode
+                    )
+                }
+
+                LaunchedEffect(uiState.frameRate, glSurfaceRef) {
+                    if (uiState.frameRate > 0f) {
+                        glSurfaceRef?.setVideoFrameRate(uiState.frameRate)
+                    }
+                }
+
+                // Trigger GL re-render ONLY when visual color-pipeline settings change (not subtitle/overscan)
+                LaunchedEffect(
+                    settings.toneExposureGain,
+                    settings.tonemapCurve,
+                    settings.sdrTargetPeakNits,
+                    settings.swapUvChroma,
+                    settings.gpuSamplerMode,
+                    settings.maliPerformanceCap1080p,
+                    glSurfaceRef
+                ) {
+                    glSurfaceRef?.requestRender()
+                }
+
+                AndroidView(
+                    factory = { ctx ->
+                        AdaptiveDvGlSurfaceView(
+                            context = ctx,
+                            sessionBridge = controller.sessionBridge,
+                            wantHdr10Surface = wantHdr10GlSurface,
+                            onDecoderSurfaceReady = { surf ->
+                                controller.attachSurface(surf)
+                            },
+                            onDecoderSurfaceDestroyed = { oldSurf ->
+                                controller.clearSurface(oldSurf)
+                            }
+                        ).also { view ->
+                            glSurfaceRef = view
+                            controller.setGlFramePtsListener { ptsUs, relNs -> view.notifyFramePts(ptsUs, relNs) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
                 )
             }
-
-            LaunchedEffect(uiState.frameRate, glSurfaceRef) {
-                if (uiState.frameRate > 0f) {
-                    glSurfaceRef?.setVideoFrameRate(uiState.frameRate)
-                }
-            }
-
-            LaunchedEffect(settings, glSurfaceRef) {
-                glSurfaceRef?.requestRender()
-            }
-
-            AndroidView(
-                factory = { ctx ->
-                    AdaptiveDvGlSurfaceView(
-                        context = ctx,
-                        sessionBridge = controller.sessionBridge,
-                        wantHdr10Surface = wantHdr10GlSurface,
-                        onDecoderSurfaceReady = { surf ->
-                            controller.attachSurface(surf)
-                        },
-                        onDecoderSurfaceDestroyed = { oldSurf ->
-                            controller.clearSurface(oldSurf)
-                        }
-                    ).also { view ->
-                        glSurfaceRef = view
-                        controller.setGlFramePtsListener { ptsUs, relNs -> view.notifyFramePts(ptsUs, relNs) }
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
         } else {
-            val surfaceAspectModifier = when (uiState.aspectMode) {
-                VideoAspectMode.STRETCH, VideoAspectMode.ZOOM -> Modifier.fillMaxSize()
-                VideoAspectMode.RATIO_16_9 -> Modifier.aspectRatio(16f / 9f).align(Alignment.Center)
-                VideoAspectMode.RATIO_21_9 -> Modifier.aspectRatio(21f / 9f).align(Alignment.Center)
-                VideoAspectMode.FIT -> {
-                    if (uiState.videoWidth > 0 && uiState.videoHeight > 0) {
-                        Modifier
-                            .aspectRatio(uiState.videoWidth.toFloat() / uiState.videoHeight.toFloat())
-                            .align(Alignment.Center)
-                    } else {
-                        Modifier.fillMaxSize()
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds(),
+                contentAlignment = Alignment.Center
+            ) {
+                val containerW = maxWidth
+                val containerH = maxHeight
+                val surfaceAspectModifier = when (uiState.aspectMode) {
+                    VideoAspectMode.STRETCH -> Modifier.fillMaxSize()
+                    VideoAspectMode.ZOOM -> {
+                        if (uiState.videoWidth > 0 && uiState.videoHeight > 0 && containerH.value > 0f) {
+                            val videoAr = uiState.videoWidth.toFloat() / uiState.videoHeight.toFloat()
+                            val screenAr = containerW.value / containerH.value
+                            if (videoAr > screenAr) {
+                                // Wider video (e.g. 2.39:1 on 16:9): scale up height to fill and crop left/right cleanly
+                                Modifier.requiredSize(width = containerH * videoAr, height = containerH)
+                            } else {
+                                // Taller video (e.g. 4:3 on 16:9): scale up width to fill and crop top/bottom cleanly
+                                Modifier.requiredSize(width = containerW, height = containerW / videoAr)
+                            }
+                        } else {
+                            Modifier.fillMaxSize()
+                        }
+                    }
+                    VideoAspectMode.RATIO_16_9 -> Modifier.aspectRatio(16f / 9f)
+                    VideoAspectMode.RATIO_21_9 -> Modifier.aspectRatio(21f / 9f)
+                    VideoAspectMode.FIT -> {
+                        if (uiState.videoWidth > 0 && uiState.videoHeight > 0) {
+                            Modifier.aspectRatio(uiState.videoWidth.toFloat() / uiState.videoHeight.toFloat())
+                        } else {
+                            Modifier.fillMaxSize()
+                        }
                     }
                 }
+
+                AndroidView(
+                    factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            holder.addCallback(object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(holder: SurfaceHolder) {
+                                    controller.setGlFramePtsListener(null)
+                                    controller.attachSurface(holder.surface)
+                                }
+
+                                override fun surfaceChanged(
+                                    holder: SurfaceHolder,
+                                    format: Int,
+                                    width: Int,
+                                    height: Int
+                                ) = Unit
+
+                                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                    controller.clearSurface(holder.surface)
+                                }
+                            })
+                        }
+                    },
+                    modifier = surfaceAspectModifier
+                )
             }
-
-            AndroidView(
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                controller.setGlFramePtsListener(null)
-                                controller.attachSurface(holder.surface)
-                            }
-
-                            override fun surfaceChanged(
-                                holder: SurfaceHolder,
-                                format: Int,
-                                width: Int,
-                                height: Int
-                            ) = Unit
-
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                controller.clearSurface(holder.surface)
-                            }
-                        })
-                    }
-                },
-                modifier = surfaceAspectModifier
-            )
         }
 
         // 2. Isolated Cinema-Grade Subtitle Overlay (automatic HDR dimming + accurate PGS positioning; hidden in paused clean view)
@@ -716,7 +833,7 @@ fun AdaptiveVideoPlayerScreen(
         // 3c. Bottom-Center High-Visibility Exit Confirmation & Resume Hint Pill
         val bottomBannerMsg = when {
             exitConfirmVisible -> "再按一次返回键退出播放"
-            resumeHintText != null && !osdVisible && !pauseCleanScreenMode -> resumeHintText
+            resumeHintText != null && !osdVisible && !pauseCleanScreenMode && !seekHudVisible -> resumeHintText
             else -> null
         }
         AnimatedVisibility(
@@ -841,7 +958,7 @@ fun AdaptiveVideoPlayerScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 48.dp, bottom = 54.dp)
+                    .padding(end = 48.dp + overscanHorizDp, bottom = 54.dp + overscanVertDp)
                     .clip(RoundedCornerShape(50))
                     .background(Color(0xE8F4F4F5))
                     .padding(horizontal = 20.dp, vertical = 10.dp)
@@ -868,7 +985,7 @@ fun AdaptiveVideoPlayerScreen(
                 onVisibleChanged = { visible -> nextUpActiveNow = visible },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 48.dp, bottom = 54.dp)
+                    .padding(end = 48.dp + overscanHorizDp, bottom = 54.dp + overscanVertDp)
             )
         }
 
@@ -879,7 +996,7 @@ fun AdaptiveVideoPlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(start = 44.dp, top = 28.dp)
+                .padding(start = 44.dp + overscanHorizDp, top = 28.dp + overscanVertDp)
         ) {
             PlayerDiagnosticsOverlay(
                 controller = controller,
@@ -889,15 +1006,13 @@ fun AdaptiveVideoPlayerScreen(
             )
         }
 
-        // 7. Cinema OSD Console
+        // 7. Cinema OSD Console (isolated leaf collectors -> 0 full-OSD recompositions per 2Hz timeline / 60Hz RPU tick!)
         AnimatedVisibility(
             visible = osdVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            val timeline by controller.timelineState.collectAsState()
-            val telemetry by controller.sessionBridge.telemetry.collectAsState()
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -910,7 +1025,7 @@ fun AdaptiveVideoPlayerScreen(
                         )
                     )
             ) {
-                // Top Header
+                // Top Header (reads only distinct streamDetectedRange & activeStrategy; wall clock isolated to 1-minute ticks!)
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -922,11 +1037,16 @@ fun AdaptiveVideoPlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.Top
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        val titleStr = if (route.item.seriesName != null && route.item.indexNumber != null) {
-                            "${route.item.seriesName} · S${route.item.parentIndexNumber ?: 1}E${route.item.indexNumber} ${route.item.title}"
-                        } else {
-                            route.item.title
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val titleStr = remember(route.item.id, route.item.title, route.item.seriesName, route.item.parentIndexNumber, route.item.indexNumber) {
+                            if (route.item.seriesName != null && route.item.indexNumber != null) {
+                                "${route.item.seriesName} · ${formatEpisodeCode(route.item)} ${route.item.title}"
+                            } else {
+                                route.item.title
+                            }
                         }
                         Text(
                             text = titleStr,
@@ -941,8 +1061,8 @@ fun AdaptiveVideoPlayerScreen(
                             if (route.item.serverName.isNotBlank()) {
                                 SpecBadgePill(route.item.serverName, Color.White, filled = true)
                             }
-                            SpecBadgePill(telemetry.streamDetectedRange.badge, OneTvColors.AccentGold, filled = true)
-                            SpecBadgePill(telemetry.activeStrategy.title, Color(0xFFE4E4E7))
+                            SpecBadgePill(streamDetectedRange.badge, OneTvColors.AccentGold, filled = true)
+                            SpecBadgePill(activeStrategy.title, Color(0xFFE4E4E7))
                             Text(
                                 text = route.selectedSource.name,
                                 color = OneTvColors.TextMuted,
@@ -951,20 +1071,7 @@ fun AdaptiveVideoPlayerScreen(
                         }
                     }
 
-                    val remainMs = (timeline.durationMs - timeline.positionMs).coerceAtLeast(0L)
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(Color(0x99141418))
-                            .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(50))
-                            .padding(horizontal = 16.dp, vertical = 7.dp)
-                    ) {
-                        LiveWallClockText(
-                            remainingDurationMs = remainMs,
-                            color = Color(0xFFE4E4E7),
-                            fontSizeSp = 13
-                        )
-                    }
+                    OsdWallClockPill(controller = controller)
                 }
 
                 // Bottom Control Dock
@@ -1016,10 +1123,8 @@ fun AdaptiveVideoPlayerScreen(
                         }
                     }
 
-                    TvInteractiveSeekBar(
-                        positionMs = timeline.positionMs,
-                        bufferedPositionMs = timeline.bufferedPositionMs,
-                        durationMs = timeline.durationMs,
+                    OsdSeekBarHost(
+                        controller = controller,
                         cancelScrubTick = osdBarCancelTick,
                         onScrubStateChanged = { scrubbing -> osdBarScrubbing = scrubbing },
                         onScrubActivity = { osdInteractionTick = System.currentTimeMillis() },
@@ -1033,24 +1138,26 @@ fun AdaptiveVideoPlayerScreen(
 
                     val isSeriesEpisode = route.episodePlaylist.size > 1 && route.currentEpisodeIndex >= 0
 
-                    Row(
+                    LazyRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        item(key = "dock_play_pause") {
                             TvActionButton(
                                 text = if (uiState.isPlaying) "暂停" else "播放",
-                                icon = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                icon = if (uiState.isPlaying) AppIcons.Pause else Icons.Default.PlayArrow,
                                 isPrimary = true,
                                 compact = isSeriesEpisode,
                                 focusRequester = playPauseFocusRequester,
                                 onClick = { controller.togglePlayPause() }
                             )
-                            if (isSeriesEpisode) {
+                        }
+                        if (isSeriesEpisode) {
+                            item(key = "dock_prev_ep") {
                                 TvActionButton(
                                     text = "上一集",
-                                    icon = Icons.Default.SkipPrevious,
+                                    icon = AppIcons.SkipPrevious,
                                     compact = true,
                                     onClick = {
                                         osdInteractionTick = System.currentTimeMillis()
@@ -1058,9 +1165,11 @@ fun AdaptiveVideoPlayerScreen(
                                         viewModel.playPreviousEpisode()
                                     }
                                 )
+                            }
+                            item(key = "dock_next_ep") {
                                 TvActionButton(
                                     text = "下一集",
-                                    icon = Icons.Default.SkipNext,
+                                    icon = AppIcons.SkipNext,
                                     compact = true,
                                     onClick = {
                                         osdInteractionTick = System.currentTimeMillis()
@@ -1068,23 +1177,29 @@ fun AdaptiveVideoPlayerScreen(
                                         viewModel.playNextEpisode()
                                     }
                                 )
-                            } else {
+                            }
+                        } else {
+                            item(key = "dock_rew") {
                                 TvActionButton(
                                     text = "-15s",
-                                    icon = Icons.Default.FastRewind,
+                                    icon = AppIcons.FastRewind,
                                     compact = true,
                                     onClick = { controller.seekBy(-15_000L) }
                                 )
+                            }
+                            item(key = "dock_ff") {
                                 TvActionButton(
                                     text = "+15s",
-                                    icon = Icons.Default.FastForward,
+                                    icon = AppIcons.FastForward,
                                     compact = true,
                                     onClick = { controller.seekBy(15_000L) }
                                 )
                             }
+                        }
+                        item(key = "dock_replay") {
                             TvActionButton(
                                 text = "从头",
-                                icon = Icons.Default.Replay,
+                                icon = AppIcons.Replay,
                                 compact = true,
                                 onClick = {
                                     controller.seekTo(0L)
@@ -1092,78 +1207,97 @@ fun AdaptiveVideoPlayerScreen(
                                 }
                             )
                         }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            if (isSeriesEpisode) {
+                        if (isSeriesEpisode) {
+                            item(key = "dock_episodes") {
                                 TvActionButton(
                                     text = "选集",
                                     compact = true,
+                                    focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.EPISODES],
                                     isSelected = activeDrawer == OsdDrawerTab.EPISODES,
                                     onClick = {
                                         activeDrawer = if (activeDrawer == OsdDrawerTab.EPISODES) null else OsdDrawerTab.EPISODES
                                     }
                                 )
                             }
+                        }
+                        item(key = "dock_color") {
                             TvActionButton(
                                 text = "色彩",
-                                icon = Icons.Default.ColorLens,
+                                icon = AppIcons.ColorLens,
                                 compact = true,
-                                focusRequester = settingsFocusRequester,
+                                focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.DOVI_COLOR],
                                 isSelected = activeDrawer == OsdDrawerTab.DOVI_COLOR,
                                 onClick = {
                                     activeDrawer = if (activeDrawer == OsdDrawerTab.DOVI_COLOR) null else OsdDrawerTab.DOVI_COLOR
                                 }
                             )
+                        }
+                        item(key = "dock_audio") {
                             TvActionButton(
                                 text = "音轨",
-                                icon = Icons.Default.GraphicEq,
+                                icon = AppIcons.GraphicEq,
                                 compact = true,
+                                focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.AUDIO],
                                 isSelected = activeDrawer == OsdDrawerTab.AUDIO,
                                 onClick = {
                                     activeDrawer = if (activeDrawer == OsdDrawerTab.AUDIO) null else OsdDrawerTab.AUDIO
                                 }
                             )
+                        }
+                        item(key = "dock_sub") {
                             TvActionButton(
                                 text = "字幕",
-                                icon = Icons.Default.ClosedCaption,
+                                icon = AppIcons.ClosedCaption,
                                 compact = true,
+                                focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.SUBTITLE],
                                 isSelected = activeDrawer == OsdDrawerTab.SUBTITLE,
                                 onClick = {
                                     activeDrawer = if (activeDrawer == OsdDrawerTab.SUBTITLE) null else OsdDrawerTab.SUBTITLE
                                 }
                             )
+                        }
+                        item(key = "dock_speed") {
                             TvActionButton(
                                 text = if (uiState.playbackSpeed == 1.0f) "倍速画面" else "${uiState.playbackSpeed}x",
-                                icon = Icons.Default.Speed,
+                                icon = AppIcons.Speed,
                                 compact = true,
+                                focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.SPEED_ASPECT],
                                 isSelected = activeDrawer == OsdDrawerTab.SPEED_ASPECT,
                                 onClick = {
                                     activeDrawer = if (activeDrawer == OsdDrawerTab.SPEED_ASPECT) null else OsdDrawerTab.SPEED_ASPECT
                                 }
                             )
-                            if (route.item.chapters.isNotEmpty()) {
+                        }
+                        if (route.item.chapters.isNotEmpty()) {
+                            item(key = "dock_chapters") {
                                 TvActionButton(
                                     text = "章节",
                                     compact = true,
+                                    focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.CHAPTERS],
                                     isSelected = activeDrawer == OsdDrawerTab.CHAPTERS,
                                     onClick = {
                                         activeDrawer = if (activeDrawer == OsdDrawerTab.CHAPTERS) null else OsdDrawerTab.CHAPTERS
                                     }
                                 )
                             }
-                            if (route.item.mediaSources.size > 1) {
+                        }
+                        if (route.item.mediaSources.size > 1) {
+                            item(key = "dock_versions") {
                                 TvActionButton(
                                     text = "版本",
                                     compact = true,
+                                    focusRequester = drawerButtonFocusRequesters[OsdDrawerTab.VERSIONS],
                                     isSelected = activeDrawer == OsdDrawerTab.VERSIONS,
                                     onClick = {
                                         activeDrawer = if (activeDrawer == OsdDrawerTab.VERSIONS) null else OsdDrawerTab.VERSIONS
                                     }
                                 )
                             }
+                        }
+                        item(key = "dock_diag") {
                             TvActionButton(
                                 text = "信息",
-                                icon = Icons.Default.BugReport,
+                                icon = AppIcons.BugReport,
                                 compact = true,
                                 isSelected = showDiagnostics,
                                 onClick = { showDiagnostics = !showDiagnostics }
@@ -1174,6 +1308,51 @@ fun AdaptiveVideoPlayerScreen(
             }
         }
     }
+}
+
+@Composable
+private fun OsdWallClockPill(controller: AdaptivePlayerController) {
+    // Quantize remaining duration to minutes so this pill recomposes at most ONCE per minute!
+    val remainMinutes by remember(controller) {
+        controller.timelineState
+            .map { ((it.durationMs - it.positionMs).coerceAtLeast(0L)) / 60_000L }
+            .distinctUntilChanged()
+    }.collectAsState(initial = 0L)
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0x99141418))
+            .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(50))
+            .padding(horizontal = 16.dp, vertical = 7.dp)
+    ) {
+        LiveWallClockText(
+            remainingDurationMs = remainMinutes * 60_000L,
+            color = Color(0xFFE4E4E7),
+            fontSizeSp = 13
+        )
+    }
+}
+
+@Composable
+private fun OsdSeekBarHost(
+    controller: AdaptivePlayerController,
+    cancelScrubTick: Long,
+    onScrubStateChanged: (Boolean) -> Unit,
+    onScrubActivity: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onTogglePlay: () -> Unit
+) {
+    val timeline by controller.timelineState.collectAsState()
+    TvInteractiveSeekBar(
+        positionMs = timeline.positionMs,
+        bufferedPositionMs = timeline.bufferedPositionMs,
+        durationMs = timeline.durationMs,
+        cancelScrubTick = cancelScrubTick,
+        onScrubStateChanged = onScrubStateChanged,
+        onScrubActivity = onScrubActivity,
+        onSeekTo = onSeekTo,
+        onTogglePlay = onTogglePlay
+    )
 }
 
 @Composable
@@ -1194,7 +1373,6 @@ private fun TvInteractiveSeekBar(
         label = "seekBarHeight"
     )
     var trackWidthPx by remember { mutableIntStateOf(1) }
-    val density = LocalDensity.current
 
     // Debounced SeekBar scrubbing: preview target glides immediately, then commits after 2s idle or on OK press!
     var isScrubbingBar by remember { mutableStateOf(false) }
@@ -1248,8 +1426,22 @@ private fun TvInteractiveSeekBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(20.dp)
+                .height(22.dp)
                 .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
+                .pointerInput(durationMs) {
+                    detectTapGestures { offset ->
+                        if (durationMs > 0L && trackWidthPx > 0) {
+                            val frac = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
+                            if (isScrubbingBar) {
+                                isScrubbingBar = false
+                                barStepCount = 0
+                                onScrubStateChanged(false)
+                            }
+                            onScrubActivity()
+                            onSeekTo((durationMs * frac).toLong())
+                        }
+                    }
+                }
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown) {
                         val maxDur = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
@@ -1274,6 +1466,7 @@ private fun TvInteractiveSeekBar(
                                 true
                             }
                             Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.ButtonA -> {
+                                if (event.nativeKeyEvent.repeatCount > 0) return@onKeyEvent true
                                 if (isScrubbingBar) {
                                     isScrubbingBar = false
                                     barStepCount = 0
@@ -1291,53 +1484,61 @@ private fun TvInteractiveSeekBar(
                 .focusable(interactionSource = interaction),
             contentAlignment = Alignment.CenterStart
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(barHeight)
-                    .clip(RoundedCornerShape(50))
-                    .background(if (isFocused) Color(0x55FFFFFF) else Color(0x32FFFFFF))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(buffered)
-                        .fillMaxHeight()
-                        .background(Color(0x44FFFFFF))
+            // Single-pass Canvas track/buffered/actual/progress/thumb draw (0 child Box layout churn!)
+            val trackBgColor = if (isFocused) Color(0x55FFFFFF) else Color(0x32FFFFFF)
+            val activeColor = when {
+                isScrubbingBar -> OneTvColors.AccentGold
+                isFocused -> Color.White
+                else -> OneTvColors.AccentGold
+            }
+            val thumbColor = if (isScrubbingBar) OneTvColors.AccentGold else Color.White
+            val thumbRadiusDp = if (isFocused) 8.dp else 5.dp
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val h = barHeight.toPx()
+                val cy = size.height / 2f
+                val top = cy - h / 2f
+                val corner = CornerRadius(h / 2f, h / 2f)
+
+                // Background track
+                drawRoundRect(
+                    color = trackBgColor,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, h),
+                    cornerRadius = corner
                 )
-                if (isScrubbingBar) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(actualProgress)
-                            .fillMaxHeight()
-                            .background(Color(0x66FFFFFF))
+                // Buffered range
+                if (buffered > 0f) {
+                    drawRoundRect(
+                        color = Color(0x44FFFFFF),
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width * buffered, h),
+                        cornerRadius = corner
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(progress)
-                        .fillMaxHeight()
-                        .background(
-                            when {
-                                isScrubbingBar -> OneTvColors.AccentGold
-                                isFocused -> Color.White
-                                else -> OneTvColors.AccentGold
-                            }
-                        )
-                )
+                // Actual playback position ghost while scrubbing
+                if (isScrubbingBar && actualProgress > 0f) {
+                    drawRoundRect(
+                        color = Color(0x66FFFFFF),
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width * actualProgress, h),
+                        cornerRadius = corner
+                    )
+                }
+                // Active progress fill
+                if (progress > 0f) {
+                    drawRoundRect(
+                        color = activeColor,
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width * progress, h),
+                        cornerRadius = corner
+                    )
+                }
+                // Thumb circle
+                val r = thumbRadiusDp.toPx()
+                val cx = (size.width * progress).coerceIn(r, (size.width - r).coerceAtLeast(r))
+                drawCircle(color = thumbColor, radius = r, center = Offset(cx, cy))
             }
-
-            val thumbSizeDp = if (isFocused) 16.dp else 10.dp
-            val thumbSizePx = with(density) { thumbSizeDp.toPx() }
-            val xOffsetPx = ((trackWidthPx * progress) - thumbSizePx / 2f)
-                .coerceIn(0f, (trackWidthPx - thumbSizePx).coerceAtLeast(0f))
-
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(xOffsetPx.roundToInt(), 0) }
-                    .size(thumbSizeDp)
-                    .clip(CircleShape)
-                    .background(if (isScrubbingBar) OneTvColors.AccentGold else Color.White)
-            )
         }
 
         Row(
@@ -1374,18 +1575,12 @@ private fun DoviColorDrawerContent(
     firstFocusRequester: FocusRequester? = null
 ) {
     val settings by viewModel.settingsStore.settings.collectAsState()
-    val telemetry by viewModel.playerController.sessionBridge.telemetry.collectAsState()
-    val isGpuPipeline = telemetry.activeStrategy.requiresGlRenderer
-    val coreModes = listOf(
-        DvColorMode.AUTO_ADAPTIVE to "自动适配（推荐）",
-        DvColorMode.FORCE_SDR_TONEMAP to "SDR 柔和映射",
-        DvColorMode.FORCE_BASE_HEVC to "仅解基础层"
-    )
-    val exposurePresets = listOf(
-        0.88f to "柔和暗房",
-        1.00f to "标准自然",
-        1.15f to "客厅提亮"
-    )
+    val activeStrategy by remember(viewModel) {
+        viewModel.playerController.sessionBridge.telemetry
+            .map { it.activeStrategy }
+            .distinctUntilChanged()
+    }.collectAsState(initial = DvPipelineStrategy.STANDARD_PASSTHROUGH)
+    val isGpuPipeline = activeStrategy.requiresGlRenderer
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -1400,19 +1595,21 @@ private fun DoviColorDrawerContent(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "当前管线：${telemetry.activeStrategy.title}",
+                text = "当前管线：${activeStrategy.title}",
                 color = OneTvColors.AccentGold,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )
         }
 
-        Row(
+        LazyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("色彩策略", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            coreModes.forEachIndexed { idx, (mode, label) ->
+            item(key = "color_label") {
+                Text("色彩策略", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            itemsIndexed(UiPresets.CORE_DV_MODES, key = { _, pair -> pair.first.name }) { idx, (mode, label) ->
                 val selected = settings.dvColorMode == mode ||
                     (mode == DvColorMode.AUTO_ADAPTIVE && settings.dvColorMode !in listOf(DvColorMode.FORCE_SDR_TONEMAP, DvColorMode.FORCE_BASE_HEVC))
                 TvActionButton(
@@ -1430,16 +1627,18 @@ private fun DoviColorDrawerContent(
         }
 
         if (isGpuPipeline) {
-            Row(
+            LazyRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "画面曝光 ${(settings.toneExposureGain * 100).roundToInt()}%",
-                    color = OneTvColors.TextMuted,
-                    fontSize = 12.sp
-                )
-                exposurePresets.forEach { (value, label) ->
+                item(key = "exp_label") {
+                    Text(
+                        text = "画面曝光 ${(settings.toneExposureGain * 100).roundToInt()}%",
+                        color = OneTvColors.TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+                itemsIndexed(UiPresets.EXPOSURE_PRESETS, key = { _, p -> p.second }) { _, (value, label) ->
                     TvActionButton(
                         text = label,
                         compact = true,
@@ -1449,16 +1648,20 @@ private fun DoviColorDrawerContent(
                         }
                     )
                 }
-                TvActionButton("-5%", compact = true, onClick = {
-                    viewModel.updatePlayerSettings {
-                        it.copy(toneExposureGain = (it.toneExposureGain - 0.05f).coerceIn(0.75f, 1.45f))
-                    }
-                })
-                TvActionButton("+5%", compact = true, onClick = {
-                    viewModel.updatePlayerSettings {
-                        it.copy(toneExposureGain = (it.toneExposureGain + 0.05f).coerceIn(0.75f, 1.45f))
-                    }
-                })
+                item(key = "exp_minus") {
+                    TvActionButton("-5%", compact = true, onClick = {
+                        viewModel.updatePlayerSettings {
+                            it.copy(toneExposureGain = (it.toneExposureGain - 0.05f).coerceIn(0.75f, 1.45f))
+                        }
+                    })
+                }
+                item(key = "exp_plus") {
+                    TvActionButton("+5%", compact = true, onClick = {
+                        viewModel.updatePlayerSettings {
+                            it.copy(toneExposureGain = (it.toneExposureGain + 0.05f).coerceIn(0.75f, 1.45f))
+                        }
+                    })
+                }
             }
         } else {
             Text(
@@ -1478,11 +1681,6 @@ private fun AudioDrawerContent(
     val controller = viewModel.playerController
     val uiState by controller.uiState.collectAsState()
     val settings by viewModel.settingsStore.settings.collectAsState()
-    val coreAudioModes = listOf(
-        AudioPassthroughMode.PCM_DECODE,
-        AudioPassthroughMode.AUTO_HDMI,
-        AudioPassthroughMode.PCM_MULTICHANNEL
-    )
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("音轨、输出与音画同步", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -1490,7 +1688,10 @@ private fun AudioDrawerContent(
             Text("当前片源仅包含默认音轨", color = OneTvColors.TextMuted, fontSize = 13.sp)
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(uiState.audioTracks, key = { _, it -> it.id }) { idx, track ->
+                itemsIndexed(
+                    items = uiState.audioTracks,
+                    key = { _, it -> "${it.groupIndex}_${it.trackIndex}_${it.id}" }
+                ) { idx, track ->
                     TvActionButton(
                         text = track.label,
                         focusRequester = if (idx == 0) firstFocusRequester else null,
@@ -1502,12 +1703,14 @@ private fun AudioDrawerContent(
             }
         }
 
-        Row(
+        LazyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("输出模式", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            coreAudioModes.forEachIndexed { idx, mode ->
+            item(key = "audio_out_label") {
+                Text("输出模式", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            itemsIndexed(UiPresets.CORE_AUDIO_MODES, key = { _, m -> m.name }) { idx, mode ->
                 val selected = settings.audioOutputMode == mode ||
                     (mode == AudioPassthroughMode.AUTO_HDMI && settings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH)
                 TvActionButton(
@@ -1524,29 +1727,40 @@ private fun AudioDrawerContent(
             }
         }
 
-        Row(
+        LazyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val delaySign = if (settings.audioDelayMs > 0) "+" else ""
-            Text("音画同步 ${delaySign}${settings.audioDelayMs}ms", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            TvActionButton("提前50ms", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(audioDelayMs = (it.audioDelayMs - 50).coerceIn(-500, 500))
+            item(key = "sync_label") {
+                val delaySign = if (settings.audioDelayMs > 0) "+" else ""
+                Text("音画同步 ${delaySign}${settings.audioDelayMs}ms", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            item(key = "sync_minus") {
+                TvActionButton("提前50ms", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(audioDelayMs = (it.audioDelayMs - 50).coerceIn(-500, 500))
+                    }
+                })
+            }
+            item(key = "sync_reset") {
+                TvActionButton("重置", compact = true, isSelected = settings.audioDelayMs == 0, onClick = {
+                    viewModel.updatePlayerSettings { it.copy(audioDelayMs = 0) }
+                })
+            }
+            item(key = "sync_plus") {
+                TvActionButton("延后50ms", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(audioDelayMs = (it.audioDelayMs + 50).coerceIn(-500, 500))
+                    }
+                })
+            }
+            item(key = "boost_label") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(Modifier.width(8.dp))
+                    Text("人声增强", color = OneTvColors.TextMuted, fontSize = 12.sp)
                 }
-            })
-            TvActionButton("重置", compact = true, isSelected = settings.audioDelayMs == 0, onClick = {
-                viewModel.updatePlayerSettings { it.copy(audioDelayMs = 0) }
-            })
-            TvActionButton("延后50ms", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(audioDelayMs = (it.audioDelayMs + 50).coerceIn(-500, 500))
-                }
-            })
-
-            Spacer(Modifier.width(8.dp))
-            Text("人声增强", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            listOf(100 to "关闭", 140 to "适中", 200 to "强效").forEach { (pct, label) ->
+            }
+            itemsIndexed(UiPresets.AUDIO_BOOST_PRESETS, key = { _, p -> p.first }) { _, (pct, label) ->
                 TvActionButton(
                     text = label,
                     compact = true,
@@ -1571,8 +1785,9 @@ private fun SubtitleDrawerContent(
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("字幕选择与同步调节", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        TvActionButton("扫码空投字幕", compact = true, onClick = { viewModel.setQrModalVisible(true) })
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
+            item(key = "sub_off") {
                 TvActionButton(
                     text = "关闭字幕",
                     focusRequester = if (uiState.subtitleTracks.isEmpty()) firstFocusRequester else null,
@@ -1581,7 +1796,10 @@ private fun SubtitleDrawerContent(
                     onClick = { controller.selectSubtitleTrack(null) }
                 )
             }
-            itemsIndexed(uiState.subtitleTracks, key = { _, it -> it.id }) { idx, sub ->
+            itemsIndexed(
+                items = uiState.subtitleTracks,
+                key = { _, it -> "${it.groupIndex}_${it.trackIndex}_${it.id}" }
+            ) { idx, sub ->
                 TvActionButton(
                     text = sub.label,
                     focusRequester = if (idx == 0) firstFocusRequester else null,
@@ -1592,37 +1810,45 @@ private fun SubtitleDrawerContent(
             }
         }
 
-        Row(
+        LazyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("字号 ${settings.subtitleSizeSp.toInt()}", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            TvActionButton("A-", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(subtitleSizeSp = (it.subtitleSizeSp - 2f).coerceAtLeast(18f))
-                }
-            })
-            TvActionButton("A+", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(subtitleSizeSp = (it.subtitleSizeSp + 2f).coerceAtMost(44f))
-                }
-            })
-
-            Spacer(Modifier.width(4.dp))
-            Text("高度", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            TvActionButton("下移", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent - 2).coerceAtLeast(2))
-                }
-            })
-            TvActionButton("上移", compact = true, onClick = {
-                viewModel.updatePlayerSettings {
-                    it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent + 2).coerceAtMost(24))
-                }
-            })
-
-            Spacer(Modifier.width(4.dp))
-            listOf(0xFFFFFFFFL to "柔和白", 0xFFFFE082L to "暖黄").forEach { (hex, label) ->
+            item(key = "sub_size_label") {
+                Text("字号 ${settings.subtitleSizeSp.toInt()}", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            item(key = "sub_size_dec") {
+                TvActionButton("A-", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(subtitleSizeSp = (it.subtitleSizeSp - 2f).coerceAtLeast(18f))
+                    }
+                })
+            }
+            item(key = "sub_size_inc") {
+                TvActionButton("A+", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(subtitleSizeSp = (it.subtitleSizeSp + 2f).coerceAtMost(44f))
+                    }
+                })
+            }
+            item(key = "sub_pos_label") {
+                Text("高度", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            item(key = "sub_pos_down") {
+                TvActionButton("下移", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent - 2).coerceAtLeast(2))
+                    }
+                })
+            }
+            item(key = "sub_pos_up") {
+                TvActionButton("上移", compact = true, onClick = {
+                    viewModel.updatePlayerSettings {
+                        it.copy(subtitleBottomMarginPercent = (it.subtitleBottomMarginPercent + 2).coerceAtMost(24))
+                    }
+                })
+            }
+            itemsIndexed(UiPresets.SUBTITLE_COLOR_PRESETS, key = { _, p -> p.first }) { _, (hex, label) ->
                 TvActionButton(
                     text = label,
                     compact = true,
@@ -1632,15 +1858,21 @@ private fun SubtitleDrawerContent(
                     }
                 )
             }
-
-            Spacer(Modifier.width(4.dp))
-            val subSecStr = String.format("%+.1fs", uiState.subtitleOffsetMs / 1000.0)
-            Text("偏移 $subSecStr", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            TvActionButton("-0.5s", compact = true, onClick = { controller.adjustSubtitleOffset(-500L) })
-            TvActionButton("归零", compact = true, isSelected = uiState.subtitleOffsetMs == 0L, onClick = {
-                controller.resetSubtitleOffset()
-            })
-            TvActionButton("+0.5s", compact = true, onClick = { controller.adjustSubtitleOffset(500L) })
+            item(key = "sub_off_label") {
+                val subSecStr = String.format("%+.1fs", uiState.subtitleOffsetMs / 1000.0)
+                Text("偏移 $subSecStr", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            item(key = "sub_off_dec") {
+                TvActionButton("-0.5s", compact = true, onClick = { controller.adjustSubtitleOffset(-500L) })
+            }
+            item(key = "sub_off_zero") {
+                TvActionButton("归零", compact = true, isSelected = uiState.subtitleOffsetMs == 0L, onClick = {
+                    controller.resetSubtitleOffset()
+                })
+            }
+            item(key = "sub_off_inc") {
+                TvActionButton("+0.5s", compact = true, onClick = { controller.adjustSubtitleOffset(500L) })
+            }
         }
     }
 }
@@ -1654,12 +1886,14 @@ private fun SpeedAndAspectDrawerContent(
     val uiState by controller.uiState.collectAsState()
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
+        LazyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("倍速", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f).forEachIndexed { idx, spd ->
+            item(key = "spd_label") {
+                Text("倍速", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            itemsIndexed(UiPresets.PLAYBACK_SPEED_PRESETS, key = { _, s -> s }) { idx, spd ->
                 TvActionButton(
                     text = "${spd}x",
                     focusRequester = if (idx == 1) firstFocusRequester else null,
@@ -1670,12 +1904,14 @@ private fun SpeedAndAspectDrawerContent(
             }
         }
 
-        Row(
+        LazyRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("比例", color = OneTvColors.TextMuted, fontSize = 12.sp)
-            VideoAspectMode.entries.forEach { mode ->
+            item(key = "ar_label") {
+                Text("比例", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            itemsIndexed(VideoAspectMode.entries, key = { _, m -> m.name }) { _, mode ->
                 TvActionButton(
                     text = mode.label,
                     compact = true,
@@ -1696,7 +1932,10 @@ private fun ChaptersDrawerContent(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("章节快速跳转", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            itemsIndexed(route.item.chapters) { idx, ch ->
+            itemsIndexed(
+                items = route.item.chapters,
+                key = { idx, ch -> "${idx}_${ch.startPositionMs}" }
+            ) { idx, ch ->
                 val chTitle = ch.name.ifBlank { "章节 ${idx + 1}" }
                 TvActionButton(
                     text = "$chTitle · ${formatDurationMs(ch.startPositionMs)}",
@@ -1719,7 +1958,10 @@ private fun VersionsDrawerContent(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("切换片源版本", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            itemsIndexed(route.item.mediaSources) { idx, src ->
+            itemsIndexed(
+                items = route.item.mediaSources,
+                key = { idx, src -> "${idx}_${src.id}" }
+            ) { idx, src ->
                 val badge = listOf(src.videoSpec.resolutionBadge, src.videoSpec.dynamicRange.badge)
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
@@ -1731,7 +1973,7 @@ private fun VersionsDrawerContent(
                     isSelected = src.id == route.selectedSource.id,
                     onClick = {
                         onSelected()
-                        viewModel.startPlayback(route.item, idx, route.episodePlaylist, fromBeginning = false)
+                        viewModel.switchPlaybackSourceVersion(idx)
                     }
                 )
             }
@@ -1863,6 +2105,7 @@ private fun PlayerSubtitleOverlay(
         // 1. Accurate authored positioning for PGS / VobSub graphic subtitles (top notes stay top, dialogue stays bottom)
         bitmapCues.forEach { cue ->
             val bmp = cue.bitmap ?: return@forEach
+            val imgBmp = remember(bmp) { bmp.asImageBitmap() }
             val hasCoords = cue.position != Cue.DIMEN_UNSET &&
                 cue.line != Cue.DIMEN_UNSET &&
                 cue.size != Cue.DIMEN_UNSET &&
@@ -1889,7 +2132,7 @@ private fun PlayerSubtitleOverlay(
                 val clampedX = anchoredX.coerceIn(0.dp, (containerW - widthDp).coerceAtLeast(0.dp))
                 val clampedY = anchoredY.coerceIn(0.dp, (containerH - heightDp).coerceAtLeast(0.dp))
                 Image(
-                    bitmap = bmp.asImageBitmap(),
+                    bitmap = imgBmp,
                     contentDescription = null,
                     colorFilter = hdrBitmapFilter,
                     contentScale = ContentScale.Fit,
@@ -1900,13 +2143,13 @@ private fun PlayerSubtitleOverlay(
                 )
             } else {
                 Image(
-                    bitmap = bmp.asImageBitmap(),
+                    bitmap = imgBmp,
                     contentDescription = null,
                     colorFilter = hdrBitmapFilter,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = (bottomFraction * 520f).dp)
+                        .padding(bottom = containerH * bottomFraction)
                         .fillMaxWidth(0.65f)
                 )
             }
@@ -1918,7 +2161,7 @@ private fun PlayerSubtitleOverlay(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth(0.86f)
-                    .padding(bottom = (bottomFraction * 520f).dp),
+                    .padding(bottom = containerH * bottomFraction),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1978,9 +2221,20 @@ private fun PlayerNextEpisodeCountdownOverlay(
     onVisibleChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val timeline by controller.timelineState.collectAsState()
-    val remainingMs = (timeline.durationMs - timeline.positionMs).coerceAtLeast(0L)
-    val shouldShow = timeline.durationMs > 90_000L && remainingMs in 1_000L..12_500L
+    // Map timeline to countdown integer ONLY in final 12.5s -> ZERO recompositions for 99.5% of episode!
+    val countdownSec by remember(controller) {
+        controller.timelineState
+            .map { tl ->
+                val rem = (tl.durationMs - tl.positionMs).coerceAtLeast(0L)
+                if (tl.durationMs > 90_000L && rem in 1_000L..12_500L) {
+                    ((rem + 500L) / 1000L).toInt().coerceAtLeast(1)
+                } else {
+                    null
+                }
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null)
+    val shouldShow = countdownSec != null
 
     LaunchedEffect(shouldShow) {
         onVisibleChanged(shouldShow)
@@ -1992,13 +2246,8 @@ private fun PlayerNextEpisodeCountdownOverlay(
         exit = fadeOut(),
         modifier = modifier
     ) {
-        val remainSec = ((remainingMs + 500L) / 1000L).coerceAtLeast(1L)
-        val epTag = when {
-            nextEpisode.parentIndexNumber != null && nextEpisode.indexNumber != null ->
-                "S${nextEpisode.parentIndexNumber}E${nextEpisode.indexNumber}"
-            nextEpisode.indexNumber != null -> "第${nextEpisode.indexNumber}集"
-            else -> "下一集"
-        }
+        val remainSec = countdownSec ?: 1
+        val epTag = formatEpisodeCode(nextEpisode).ifBlank { "下一集" }
         Column(
             modifier = Modifier
                 .width(330.dp)
@@ -2052,6 +2301,8 @@ private fun PlayerDiagnosticsOverlay(
     val telemetry by controller.sessionBridge.telemetry.collectAsState()
     val netBytes by controller.networkSpeedBytesPerSec.collectAsState()
     val droppedFrames by controller.droppedFrames.collectAsState()
+    val startupMs by controller.startupMs.collectAsState()
+    val rebuffers by controller.rebuffers.collectAsState()
     val netSpeed = formatNetworkSpeed(netBytes)
     Column(
         modifier = Modifier
@@ -2103,6 +2354,7 @@ private fun PlayerDiagnosticsOverlay(
             "视频流统计",
             "${uiState.videoWidth}x${uiState.videoHeight} @ ${String.format("%.2f", uiState.frameRate)}fps | $mbps | 丢帧 $droppedFrames$speedSuffix"
         )
+        DiagLine("首帧 / 播放中缓冲", "${startupMs?.let { "${it} ms" } ?: "等待首帧"} · $rebuffers 次")
     }
 }
 

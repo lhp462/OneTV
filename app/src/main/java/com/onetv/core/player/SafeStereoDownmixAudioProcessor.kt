@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
 package com.onetv.core.player
 
 import androidx.media3.common.C
@@ -32,6 +34,7 @@ class SafeStereoDownmixAudioProcessor(
     private var multiAccum = FloatArray(16)
     private var accumCount: Int = 0
     private val nativeFirState = FloatArray(32)
+    private val nativeMcFirState = FloatArray(128)
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount <= 0) {
@@ -68,6 +71,7 @@ class SafeStereoDownmixAudioProcessor(
         }
         accumCount = 0
         nativeFirState.fill(0f)
+        nativeMcFirState.fill(0f)
 
         val outChannels = if (preserveMultichannel) ch else 2
         return AudioFormat(sr / decim, outChannels, C.ENCODING_PCM_16BIT)
@@ -85,6 +89,31 @@ class SafeStereoDownmixAudioProcessor(
         val totalFrames = remaining / frameBytes
         if (preserveMultichannel) {
             val ch = inputChannels
+            if (NativeDoviBridge.isNativeAvailable && inputBuffer.isDirect && ch in 1..8 && decimFactor > 1) {
+                val maxOutFrames = (totalFrames / decimFactor) + 2
+                val outCap = maxOutFrames * ch * 2
+                val outBuf = replaceOutputBuffer(outCap)
+                if (outBuf.isDirect) {
+                    val packed = NativeDoviBridge.nativeDecimateMultichannelPcm16Direct(
+                        inDirectBuf = inputBuffer,
+                        inPos = pos,
+                        inLimit = limit,
+                        outDirectBuf = outBuf,
+                        outCapacity = outCap,
+                        channels = ch,
+                        decimFactor = decimFactor,
+                        mcStateFloats = nativeMcFirState
+                    )
+                    if (packed >= 0L) {
+                        val consumedBytes = (packed ushr 32).toInt()
+                        val writtenBytes = (packed and 0xFFFF_FFFFL).toInt()
+                        inputBuffer.position(pos + consumedBytes)
+                        outBuf.position(0)
+                        outBuf.limit(writtenBytes)
+                        return
+                    }
+                }
+            }
             val outFrames = (accumCount + totalFrames) / decimFactor
             val outBuf = replaceOutputBuffer(outFrames * ch * 2)
             var readOffset = pos
@@ -255,6 +284,7 @@ class SafeStereoDownmixAudioProcessor(
         multiAccum.fill(0f)
         accumCount = 0
         nativeFirState.fill(0f)
+        nativeMcFirState.fill(0f)
     }
 
     override fun onReset() {
@@ -263,6 +293,7 @@ class SafeStereoDownmixAudioProcessor(
         multiAccum.fill(0f)
         accumCount = 0
         nativeFirState.fill(0f)
+        nativeMcFirState.fill(0f)
         inputChannels = 2
         decimFactor = 1
         invDecimFactor = 1f

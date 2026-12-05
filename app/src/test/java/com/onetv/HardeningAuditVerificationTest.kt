@@ -1,7 +1,11 @@
 package com.onetv
 
+import com.onetv.core.network.NetworkSecurityUtils
 import com.onetv.core.player.dv.DoviBitstreamParser
 import com.onetv.data.remote.WebDavAndSmbClient
+import com.onetv.data.store.CredentialStore
+import com.onetv.data.store.CredentialVaultPayload
+import com.onetv.data.store.ServerSecretRecord
 import com.onetv.model.MediaServerConfig
 import com.onetv.model.ServerType
 import org.junit.Assert.assertArrayEquals
@@ -10,6 +14,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class HardeningAuditVerificationTest {
 
@@ -120,6 +126,110 @@ class HardeningAuditVerificationTest {
             assertEquals(resolvedLogical, resolvedLegacy)
         } finally {
             client.close()
+        }
+    }
+
+    @Test
+    fun `stripApiKeyParam preserves query structure for first middle and trailing api_key`() {
+        assertEquals(
+            "https://emby.example.com/Videos/1/stream.mkv?Static=true&mediaSourceId=abc",
+            NetworkSecurityUtils.stripApiKeyParam(
+                "https://emby.example.com/Videos/1/stream.mkv?Static=true&api_key=SECRET123&mediaSourceId=abc"
+            )
+        )
+        assertEquals(
+            "https://emby.example.com/Videos/1/stream.mkv?mediaSourceId=abc",
+            NetworkSecurityUtils.stripApiKeyParam(
+                "https://emby.example.com/Videos/1/stream.mkv?api_key=SECRET123&mediaSourceId=abc"
+            )
+        )
+        assertEquals(
+            "https://emby.example.com/Items/1/Images/Primary?maxWidth=600",
+            NetworkSecurityUtils.stripApiKeyParam(
+                "https://emby.example.com/Items/1/Images/Primary?maxWidth=600&API_KEY=SECRET123"
+            )
+        )
+        assertEquals(
+            "https://emby.example.com/Items/1/Images/Primary",
+            NetworkSecurityUtils.stripApiKeyParam(
+                "https://emby.example.com/Items/1/Images/Primary?api_key=SECRET123"
+            )
+        )
+    }
+
+    @Test
+    fun `sameOrigin and isAllowedHttpUrl handle brackets spaces underscores and canonical loopback`() {
+        assertTrue(
+            NetworkSecurityUtils.sameOrigin(
+                "http://192.168.1.10:5244/dav/[4K] Dune (2024).mkv",
+                "http://192.168.1.10:5244/dav"
+            )
+        )
+        assertTrue(
+            NetworkSecurityUtils.sameOrigin(
+                "http://my_nas:8096/Videos/1/stream.mkv",
+                "http://my_nas:8096"
+            )
+        )
+        assertFalse(
+            NetworkSecurityUtils.sameOrigin(
+                "https://cdn.other.com/video.mkv",
+                "https://emby.example.com:8920"
+            )
+        )
+        assertTrue(NetworkSecurityUtils.isAllowedHttpUrl("http://192.168.1.10:5244/dav/[4K] Movie.mkv", allowLoopback = false))
+        assertFalse(NetworkSecurityUtils.isAllowedHttpUrl("http://127.1/secret", allowLoopback = false))
+        assertFalse(NetworkSecurityUtils.isAllowedHttpUrl("http://[::ffff:127.0.0.1]/secret", allowLoopback = false))
+        assertFalse(NetworkSecurityUtils.isAllowedHttpUrl("http://[0:0:0:0:0:0:0:1]/secret", allowLoopback = false))
+    }
+
+    @Test
+    fun `decodeUrlPathSegment preserves CJK characters alongside percent-encoded spaces and plus`() {
+        val client = WebDavAndSmbClient()
+        try {
+            assertEquals(
+                "流浪地球 2019 HDR10+.mkv",
+                client.decodeUrlPathSegment("流浪地球%202019%20HDR10+.mkv")
+            )
+            assertEquals(
+                "沙丘2 [4K].mkv",
+                client.decodeUrlPathSegment("%E6%B2%99%E4%B8%982%20%5B4K%5D.mkv")
+            )
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun `CredentialStore refuses to overwrite unreadable encrypted vault on non-explicit save`() {
+        val tempDir = Files.createTempDirectory("onetv_cred_test").toFile()
+        try {
+            // Simulate an encrypted vault whose AndroidKeyStore key is transiently unavailable on JVM/TV
+            val vaultFile = File(tempDir, "credentials.vault")
+            val fakeEncrypted = byteArrayOf('O'.code.toByte(), 'T'.code.toByte(), 'V'.code.toByte(), '1'.code.toByte()) +
+                ByteArray(32) { 0x42 }
+            vaultFile.writeBytes(fakeEncrypted)
+
+            val store = CredentialStore(tempDir)
+            val loaded = store.loadVault()
+            assertTrue(loaded.servers.isEmpty())
+            assertTrue("Expected lastLoadFailed=true for unreadable encrypted vault", store.lastLoadFailed)
+
+            // Unrelated settings save (forceOverwriteCorrupt=false) MUST NOT wipe credentials.vault
+            assertFalse(store.saveVault(CredentialVaultPayload(), forceOverwriteCorrupt = false))
+            assertArrayEquals(fakeEncrypted, vaultFile.readBytes())
+
+            // Explicit user credential save backs up unreadable vault and writes cleanly
+            val saved = store.saveVault(
+                CredentialVaultPayload(servers = mapOf("s1" to ServerSecretRecord(accessToken = "tok_new"))),
+                forceOverwriteCorrupt = true
+            )
+            assertTrue(saved)
+            assertTrue(File(tempDir, "credentials.vault.bak").exists())
+            assertFalse(store.lastLoadFailed)
+            assertEquals("tok_new", store.loadVault().servers["s1"]?.accessToken)
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 }

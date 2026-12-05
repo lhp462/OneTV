@@ -2,6 +2,7 @@ package com.onetv.core.portal
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import com.onetv.core.network.NetworkSecurityUtils
 import com.onetv.data.emby.EmbyJellyfinClient
 import com.onetv.data.store.SettingsStore
 import com.onetv.model.MediaServerConfig
@@ -11,20 +12,27 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
 import io.ktor.http.content.forEachPart
 import io.ktor.http.content.streamProvider
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.request.contentLength
 import io.ktor.server.request.receiveMultipart
 import io.ktor.server.request.receiveParameters
+import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.sync.Semaphore
+import java.io.File
+import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
@@ -32,45 +40,93 @@ import java.util.UUID
 class LanConfigPortalServer(
     private val settingsStore: SettingsStore,
     private val embyClient: EmbyJellyfinClient,
-    private val onRemotePlayUrlPushed: (title: String, url: String) -> Unit,
-    private val onRemoteSubtitleAirdropped: (bytes: ByteArray, fileName: String) -> Unit,
+    private val onRemotePlayUrlPushed: suspend (title: String, url: String) -> Boolean,
+    private val onRemoteSubtitleAirdropped: suspend (bytes: ByteArray, fileName: String) -> Boolean,
     private val onServersModified: () -> Unit
 ) {
     private var engine: ApplicationEngine? = null
+    private val pairing = PairingWindow()
+    private val uploadGate = Semaphore(1)
+
+    fun revoke() = pairing.revoke()
+    fun isActive() = pairing.accepts(pairing.token)
+
+    private suspend fun ApplicationCall.paired(): Boolean {
+        if (pairing.accepts(request.headers["X-OneTV-Pairing"])) return true
+        respondText("配对已失效，请在电视上重新扫码", status = HttpStatusCode.Forbidden)
+        return false
+    }
+
+    private suspend fun ApplicationCall.rejectIfBodyTooLarge(maxBytes: Long): Boolean {
+        val len = request.contentLength() ?: 0L
+        if (len > maxBytes) {
+            respondText("请求体过大", status = HttpStatusCode.PayloadTooLarge)
+            return true
+        }
+        return false
+    }
+
     var activePort: Int = 18688
         private set
 
-    fun startIfNeeded(): String {
+    @Synchronized fun startIfNeeded(): String {
+        check(pairing.accepts(pairing.token))
+        val lanIp = detectLanIp()
+        check(lanIp != "127.0.0.1") { "未检测到局域网连接，请先将电视连入家庭 Wi-Fi 或网线" }
         if (engine == null) {
             for (port in 18688..18698) {
                 val started = runCatching {
-                    embeddedServer(CIO, host = "0.0.0.0", port = port) {
+                    // Bind strictly to the detected RFC1918 LAN IP instead of 0.0.0.0 (protects VPN/hotspot NICs)
+                    embeddedServer(CIO, host = lanIp, port = port) {
                         routing {
                             get("/") {
+                                call.response.header(HttpHeaders.CacheControl, "no-store")
+                                call.response.header("X-Content-Type-Options", "nosniff")
+                                call.response.header("X-Frame-Options", "DENY")
+                                call.response.header("Referrer-Policy", "no-referrer")
+                                call.response.header(
+                                    "Content-Security-Policy",
+                                    "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+                                )
                                 call.respondText(PORTAL_HTML, ContentType.Text.Html)
                             }
 
                             post("/api/emby") {
+                                if (!call.paired()) return@post
+                                if (call.rejectIfBodyTooLarge(MAX_FORM_BODY_BYTES)) return@post
                                 val params = call.receiveParameters()
+                                if (!call.paired()) return@post
                                 val typeStr = params["type"] ?: "EMBY"
                                 val srvType = if (typeStr == "JELLYFIN") ServerType.JELLYFIN else ServerType.EMBY
                                 val name = params["name"].orEmpty().trim()
-                                val url = params["url"].orEmpty().trim()
+                                val rawUrl = params["url"].orEmpty().trim()
+                                val normalizedUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) {
+                                    rawUrl
+                                } else {
+                                    "http://$rawUrl"
+                                }
+                                if (!NetworkSecurityUtils.isAllowedHttpUrl(normalizedUrl, allowLoopback = false)) {
+                                    call.respondText("服务器地址不合法（仅支持 HTTP/HTTPS）", status = HttpStatusCode.BadRequest)
+                                    return@post
+                                }
                                 val user = params["username"].orEmpty().trim()
                                 val pass = params["password"].orEmpty()
 
-                                val authRes = embyClient.authenticate(url, user, pass, srvType)
+                                val authRes = embyClient.authenticate(normalizedUrl, user, pass, srvType)
                                 authRes.fold(
                                     onSuccess = { auth ->
+                                        if (!call.paired()) return@post
+                                        // Never persist Emby/Jellyfin plaintext password after exchanging for accessToken!
                                         val cfg = MediaServerConfig(
                                             id = UUID.randomUUID().toString(),
                                             name = name.ifBlank { auth.serverName },
                                             type = srvType,
                                             baseUrl = auth.resolvedBaseUrl,
                                             username = user,
-                                            password = pass,
+                                            password = "",
                                             accessToken = auth.accessToken,
                                             userId = auth.userId,
+                                            deviceId = auth.deviceId,
                                             isDefaultHome = settingsStore.servers.value.isEmpty()
                                         )
                                         settingsStore.upsertServer(cfg)
@@ -80,9 +136,9 @@ class LanConfigPortalServer(
                                         onServersModified()
                                         call.respondText("已添加并同步到电视：${cfg.name}（可继续添加更多 Emby 服）", ContentType.Text.Plain)
                                     },
-                                    onFailure = { err ->
+                                    onFailure = {
                                         call.respondText(
-                                            "登录失败：${err.message}",
+                                            "登录失败：请核对服务器地址、端口及账号密码",
                                             ContentType.Text.Plain,
                                             HttpStatusCode.BadRequest
                                         )
@@ -91,16 +147,27 @@ class LanConfigPortalServer(
                             }
 
                             post("/api/webdav") {
+                                if (!call.paired()) return@post
+                                if (call.rejectIfBodyTooLarge(MAX_FORM_BODY_BYTES)) return@post
                                 val params = call.receiveParameters()
+                                if (!call.paired()) return@post
                                 val name = params["name"].orEmpty().ifBlank { "WebDAV" }
-                                val url = params["url"].orEmpty().trim()
+                                val rawUrl = params["url"].orEmpty().trim()
+                                val url = if (rawUrl.isNotBlank() &&
+                                    !rawUrl.startsWith("http://", ignoreCase = true) &&
+                                    !rawUrl.startsWith("https://", ignoreCase = true)
+                                ) {
+                                    "http://$rawUrl"
+                                } else {
+                                    rawUrl
+                                }
                                 val rootPath = params["rootPath"].orEmpty().ifBlank { "/" }
                                 val user = params["username"].orEmpty().trim()
                                 val pass = params["password"].orEmpty()
                                 val tmdbKey = params["tmdbKey"].orEmpty().trim()
 
-                                if (url.isBlank()) {
-                                    call.respondText("请填写 WebDAV 地址", status = HttpStatusCode.BadRequest)
+                                if (!NetworkSecurityUtils.isAllowedHttpUrl(url, allowLoopback = false)) {
+                                    call.respondText("请填写有效的 HTTP/HTTPS WebDAV 地址", status = HttpStatusCode.BadRequest)
                                     return@post
                                 }
                                 if (tmdbKey.isNotBlank()) {
@@ -122,47 +189,75 @@ class LanConfigPortalServer(
                             }
 
                             post("/api/push-url") {
+                                if (!call.paired()) return@post
+                                if (call.rejectIfBodyTooLarge(MAX_FORM_BODY_BYTES)) return@post
                                 val params = call.receiveParameters()
                                 val url = params["url"].orEmpty().trim()
                                 val title = params["title"].orEmpty().ifBlank { "手机投送视频" }
-                                if (url.isBlank()) {
-                                    call.respondText("视频直链不能为空", status = HttpStatusCode.BadRequest)
+                                if (!NetworkSecurityUtils.isAllowedHttpUrl(url, allowLoopback = false)) {
+                                    call.respondText("仅支持有效的 HTTP / HTTPS 视频直链", status = HttpStatusCode.BadRequest)
                                     return@post
                                 }
-                                onRemotePlayUrlPushed(title, url)
-                                call.respondText("已在电视端开始播放", ContentType.Text.Plain)
+                                if (!call.paired()) return@post
+                                if (onRemotePlayUrlPushed(title, url)) call.respondText("播放请求已发送到电视", ContentType.Text.Plain)
+                                else call.respondText("配对已失效", status = HttpStatusCode.Forbidden)
                             }
 
                             post("/api/upload-sub") {
-                                val multipart = call.receiveMultipart()
-                                var subName = "remote.srt"
-                                var subBytes: ByteArray? = null
-                                var tooLarge = false
-                                multipart.forEachPart { part ->
-                                    if (part is PartData.FileItem) {
-                                        subName = part.originalFileName ?: "remote.srt"
-                                        val readResult = readStreamBounded(part.streamProvider(), MAX_SUBTITLE_UPLOAD_BYTES)
-                                        if (readResult == null) {
-                                            tooLarge = true
-                                        } else {
-                                            subBytes = readResult
-                                        }
-                                    }
-                                    part.dispose()
-                                }
-                                if (tooLarge) {
-                                    call.respondText(
-                                        "字幕文件过大（上限 20 MB）",
-                                        status = HttpStatusCode.PayloadTooLarge
-                                    )
+                                if (!call.paired()) return@post
+                                if (!uploadGate.tryAcquire()) {
+                                    call.respondText("正在处理上一个字幕上传，请稍后再试", status = HttpStatusCode.TooManyRequests)
                                     return@post
                                 }
-                                val bytes = subBytes
-                                if (bytes != null && bytes.isNotEmpty()) {
-                                    onRemoteSubtitleAirdropped(bytes, subName)
-                                    call.respondText("字幕 [$subName] 已加载到当前播放画面", ContentType.Text.Plain)
-                                } else {
-                                    call.respondText("未检测到字幕文件", status = HttpStatusCode.BadRequest)
+                                val tempFile = runCatching { File.createTempFile("onetv_sub_upload_", ".bin") }.getOrNull()
+                                try {
+                                    val multipart = call.receiveMultipart()
+                                    var subName = "remote.srt"
+                                    var receivedSize = 0
+                                    var tooLarge = false
+                                    var gotFile = false
+                                    multipart.forEachPart { part ->
+                                        try {
+                                            if (!tooLarge && !gotFile && part is PartData.FileItem) {
+                                                gotFile = true
+                                                subName = (part.originalFileName ?: "remote.srt")
+                                                    .substringAfterLast('/')
+                                                    .substringAfterLast('\\')
+                                                    .ifBlank { "remote.srt" }
+                                                val written = if (tempFile != null) {
+                                                    copyStreamBoundedToFile(part.streamProvider(), tempFile, MAX_SUBTITLE_UPLOAD_BYTES)
+                                                } else -1
+                                                if (written < 0) {
+                                                    tooLarge = true
+                                                } else {
+                                                    receivedSize = written
+                                                }
+                                            }
+                                        } finally {
+                                            part.dispose()
+                                        }
+                                    }
+                                    if (tooLarge) {
+                                        call.respondText(
+                                            "字幕文件过大（上限 20 MB）",
+                                            status = HttpStatusCode.PayloadTooLarge
+                                        )
+                                        return@post
+                                    }
+                                    if (!call.paired()) return@post
+                                    if (gotFile && receivedSize > 0 && tempFile != null) {
+                                        val bytes = tempFile.readBytes()
+                                        if (onRemoteSubtitleAirdropped(bytes, subName)) {
+                                            call.respondText("字幕 [$subName] 已添加到当前影片", ContentType.Text.Plain)
+                                        } else {
+                                            call.respondText("请在当前影片的字幕菜单重新扫码", status = HttpStatusCode.Conflict)
+                                        }
+                                    } else {
+                                        call.respondText("未检测到字幕文件", status = HttpStatusCode.BadRequest)
+                                    }
+                                } finally {
+                                    runCatching { tempFile?.delete() }
+                                    uploadGate.release()
                                 }
                             }
                         }
@@ -175,30 +270,39 @@ class LanConfigPortalServer(
                 }
             }
         }
-        return "http://${detectLanIp()}:$activePort"
+        check(engine != null) { "局域网配对端口不可用" }
+        return "http://$lanIp:$activePort/#${pairing.token}"
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
+        revoke()
         runCatching { engine?.stop(300, 500) }
         engine = null
     }
 
     companion object {
+        private const val MAX_FORM_BODY_BYTES = 64L * 1024L
         private const val MAX_SUBTITLE_UPLOAD_BYTES = 20 * 1024 * 1024
 
-        private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        /**
+         * Streams upload directly into a bounded temp file (16KB buffer) instead of ByteArrayOutputStream
+         * doubling up to ~60MB peak heap on 2GB TV boxes! Returns bytes written, or -1 if > maxBytes.
+         */
+        private fun copyStreamBoundedToFile(input: java.io.InputStream, dest: File, maxBytes: Int): Int {
             return input.use { stream ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0
-                while (true) {
-                    val n = stream.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > maxBytes) return null
-                    out.write(buf, 0, n)
+                FileOutputStream(dest).use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) return -1
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                    total
                 }
-                out.toByteArray()
             }
         }
 
@@ -211,25 +315,61 @@ class LanConfigPortalServer(
             return false
         }
 
+        private fun isVirtualOrVpnInterface(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.startsWith("tun") ||
+                lower.startsWith("tap") ||
+                lower.startsWith("wg") ||
+                lower.startsWith("ppp") ||
+                lower.startsWith("tailscale") ||
+                lower.startsWith("utun") ||
+                lower.startsWith("rmnet") ||
+                lower.startsWith("ccmni") ||
+                lower.startsWith("p2p") ||
+                lower.startsWith("ap") ||
+                lower.startsWith("dummy") ||
+                lower.startsWith("docker") ||
+                lower.startsWith("veth") ||
+                lower == "lo"
+        }
+
         fun detectLanIp(): String {
+            var bestIp: String? = null
+            var bestScore = -1
             runCatching {
                 val interfaces = NetworkInterface.getNetworkInterfaces()
                 while (interfaces.hasMoreElements()) {
                     val nif = interfaces.nextElement()
-                    if (!nif.isUp || nif.isLoopback) continue
+                    if (!nif.isUp || nif.isLoopback || nif.isPointToPoint) continue
+                    val ifName = nif.name.orEmpty().lowercase()
+                    if (isVirtualOrVpnInterface(ifName)) continue
+                    val ifScore = when {
+                        ifName.startsWith("eth") || ifName.startsWith("en") -> 40
+                        ifName.startsWith("wlan") || ifName.startsWith("wi") -> 30
+                        else -> 10
+                    }
                     val addrs = nif.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val addr = addrs.nextElement()
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
                             val ip = addr.hostAddress.orEmpty()
                             if (isRfc1918Ipv4(ip)) {
-                                return ip
+                                val ipScore = when {
+                                    ip.startsWith("192.168.") -> 15
+                                    ip.startsWith("10.") -> 10
+                                    else -> 5
+                                }
+                                val total = ifScore + ipScore
+                                if (total > bestScore) {
+                                    bestScore = total
+                                    bestIp = ip
+                                }
                             }
                         }
                     }
                 }
             }
-            return "127.0.0.1"
+            return bestIp ?: "127.0.0.1"
         }
 
         fun generateQrBitmap(content: String, sizePx: Int = 420): Bitmap? = runCatching {
@@ -327,26 +467,39 @@ class LanConfigPortalServer(
 
 <div id="toast"></div>
 <script>
+const hashToken = location.hash ? location.hash.slice(1) : '';
+if (hashToken) {
+  try { sessionStorage.setItem('onetv_pairing', hashToken); } catch {}
+}
+const pairingToken = hashToken || (function(){ try { return sessionStorage.getItem('onetv_pairing') || ''; } catch { return ''; } })();
+if (hashToken && history.replaceState) { history.replaceState(null, '', '/'); }
+const pairingHeaders = { 'X-OneTV-Pairing': pairingToken };
 function showMsg(txt) {
   const el = document.getElementById('toast');
   el.textContent = txt; el.style.display = 'block';
   setTimeout(() => el.style.display = 'none', 4000);
 }
+if (!pairingToken) {
+  showMsg('未检测到配对凭证，请直接用手机扫描电视屏幕二维码打开');
+}
 async function submitForm(e, endpoint, resetOnOk) {
   e.preventDefault();
   const form = e.target;
   const data = new URLSearchParams(new FormData(form));
-  const res = await fetch(endpoint, { method:'POST', body:data });
-  const txt = await res.text();
-  showMsg(txt);
-  if (res.ok && resetOnOk) form.reset();
+  try {
+    const res = await fetch(endpoint, { method:'POST', headers:pairingHeaders, body:data });
+    showMsg(await res.text());
+    if (res.ok && resetOnOk) form.reset();
+  } catch { showMsg('无法连接电视，请确认网络并重新扫码'); }
 }
 async function uploadSub(e) {
   e.preventDefault();
   const fd = new FormData();
   fd.append('file', document.getElementById('subFile').files[0]);
-  const res = await fetch('/api/upload-sub', { method:'POST', body:fd });
-  showMsg(await res.text());
+  try {
+    const res = await fetch('/api/upload-sub', { method:'POST', headers:pairingHeaders, body:fd });
+    showMsg(await res.text());
+  } catch { showMsg('无法连接电视，请确认网络并重新扫码'); }
 }
 </script>
 </body>

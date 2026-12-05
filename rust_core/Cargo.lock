@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "onetv_dovi"
-version = "2.2.0"
+version = "2.4.2"
 dependencies = [
  "dolby_vision",
  "jni",

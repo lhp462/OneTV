@@ -28,11 +28,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -58,6 +55,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -68,6 +66,8 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.onetv.model.MediaItemType
 import com.onetv.ui.MainViewModel
+import com.onetv.ui.common.AppIcons
+import com.onetv.ui.common.formatEpisodeCode
 import com.onetv.ui.components.LiveWallClockText
 import com.onetv.ui.components.MediaSpecBadgesRow
 import com.onetv.ui.components.TvActionButton
@@ -121,15 +121,22 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
         return
     }
 
-    val context = LocalContext.current
+    val appCtx = LocalContext.current.applicationContext
+    val isNarrowScreen = LocalConfiguration.current.screenWidthDp < 780
     val selectedSource = item.mediaSources.getOrNull(state.selectedSourceIndex)
         ?: item.mediaSources.firstOrNull()
-    val seriesTargetEp = if (item.type == MediaItemType.SERIES) {
-        state.resumeTargetEpisode
-            ?: state.episodes.firstOrNull { it.resumePositionMs > 5_000L }
-            ?: state.episodes.firstOrNull { !it.isPlayed }
-            ?: state.episodes.firstOrNull()
-    } else null
+    val seriesTargetEp = remember(item.type, state.resumeTargetEpisode, state.episodes) {
+        if (item.type == MediaItemType.SERIES) {
+            state.resumeTargetEpisode
+                ?: state.episodes.firstOrNull { it.resumePositionMs > 5_000L }
+                ?: state.episodes.firstOrNull { !it.isPlayed }
+                ?: state.episodes.firstOrNull()
+        } else null
+    }
+    val watchedCountInSeason = remember(state.episodes) { state.episodes.count { it.isPlayed } }
+    val epPosInSeason = remember(state.episodes, seriesTargetEp?.id) {
+        seriesTargetEp?.id?.let { tid -> state.episodes.indexOfFirst { it.id == tid } } ?: -1
+    }
     val activeVideoSpec = selectedSource?.videoSpec ?: seriesTargetEp?.videoSpec ?: item.videoSpec
     val activeAudioSpec = selectedSource?.audioStreams?.firstOrNull()
         ?: seriesTargetEp?.primaryAudioSpec
@@ -144,7 +151,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
         val backdrop = item.backdropUrl ?: item.posterUrl
         if (!backdrop.isNullOrBlank()) {
             val backdropReq = remember(backdrop) {
-                ImageRequest.Builder(context)
+                ImageRequest.Builder(appCtx)
                     .data(backdrop)
                     .size(1280, 720)
                     .allowRgb565(true)
@@ -233,7 +240,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(200.dp)
+                            .width(if (isNarrowScreen) 140.dp else 200.dp)
                             .aspectRatio(2f / 3f)
                             .clip(RoundedCornerShape(14.dp))
                             .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(14.dp))
@@ -241,7 +248,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                     ) {
                         if (!item.posterUrl.isNullOrBlank()) {
                             val posterReq = remember(item.posterUrl) {
-                                ImageRequest.Builder(context)
+                                ImageRequest.Builder(appCtx)
                                     .data(item.posterUrl)
                                     .size(400, 600)
                                     .allowRgb565(true)
@@ -261,8 +268,14 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (!item.logoUrl.isNullOrBlank()) {
+                            val logoReq = remember(item.logoUrl) {
+                                ImageRequest.Builder(appCtx)
+                                    .data(item.logoUrl)
+                                    .size(640, 180)
+                                    .build()
+                            }
                             AsyncImage(
-                                model = item.logoUrl,
+                                model = logoReq,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Fit,
                                 alignment = Alignment.CenterStart,
@@ -337,21 +350,14 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
                         // High-visibility Currently-Watching Episode Status Strip for TV Series
                         val epCode = seriesTargetEp?.let { ep ->
-                            val eNum = ep.indexNumber
-                            val sNum = ep.parentIndexNumber
-                            when {
-                                sNum != null && eNum != null && (state.seasons.size > 1 || sNum > 1) -> "S${sNum}E${eNum}"
-                                eNum != null -> "第${eNum}集"
-                                else -> ""
-                            }
+                            val showSeason = state.seasons.size > 1 || (ep.parentIndexNumber ?: 1) > 1
+                            formatEpisodeCode(ep, includeSeason = showSeason)
                         }.orEmpty()
                         val hasSeriesMidProgress = seriesTargetEp != null &&
                             seriesTargetEp.resumePositionMs > 5_000L &&
                             (seriesTargetEp.durationMs <= 0L || seriesTargetEp.resumePositionMs < seriesTargetEp.durationMs - 15_000L)
 
                         if (item.type == MediaItemType.SERIES && seriesTargetEp != null) {
-                            val watchedCountInSeason = state.episodes.count { it.isPlayed }
-                            val epPosInSeason = state.episodes.indexOfFirst { it.id == seriesTargetEp.id }
                             val seasonPrefix = seriesTargetEp.parentIndexNumber
                                 ?.takeIf { state.seasons.size > 1 || it > 1 }
                                 ?.let { "第${it}季 · " }
@@ -500,7 +506,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             if (item.type == MediaItemType.SERIES && hasSeriesMidProgress) {
                                 TvActionButton(
                                     text = "本集从头",
-                                    icon = Icons.Default.Replay,
+                                    icon = AppIcons.Replay,
                                     onClick = {
                                         viewModel.startPlayback(
                                             item = seriesTargetEp ?: item,
@@ -513,7 +519,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             } else if (item.resumePositionMs > 5_000L && item.type != MediaItemType.SERIES) {
                                 TvActionButton(
                                     text = "从头播放",
-                                    icon = Icons.Default.Replay,
+                                    icon = AppIcons.Replay,
                                     onClick = {
                                         viewModel.startPlayback(
                                             item = item,
@@ -541,7 +547,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
                             TvActionButton(
                                 text = "片头片尾",
-                                icon = Icons.Default.SkipNext,
+                                icon = AppIcons.SkipNext,
                                 isSelected = showSkipEditor,
                                 onClick = { showSkipEditor = !showSkipEditor }
                             )
@@ -550,7 +556,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                         if (item.mediaSources.size > 1) {
                             Spacer(Modifier.height(4.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                itemsIndexed(item.mediaSources) { idx, src ->
+                                itemsIndexed(item.mediaSources, key = { idx, src -> "${idx}_${src.id}" }) { idx, src ->
                                     val sizeGb = if (src.sizeBytes > 0) {
                                         String.format(" · %.1f GB", src.sizeBytes / 1_073_741_824.0)
                                     } else ""
@@ -704,7 +710,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 if (targetIdx >= 0 && state.episodes.size > 3) {
                                     TvActionButton(
                                         text = "定位当前集",
-                                        icon = Icons.Default.MyLocation,
+                                        icon = AppIcons.MyLocation,
                                         compact = true,
                                         onClick = {
                                             coroutineScope.launch {
@@ -723,7 +729,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 contentPadding = PaddingValues(vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
-                                items(state.episodes, key = { it.id }) { ep ->
+                                items(state.episodes, key = { it.id }, contentType = { "episode_card" }) { ep ->
                                     val isCurrentTarget = targetEpId != null && ep.id == targetEpId
                                     val epNumTag = when {
                                         ep.indexNumber != null && state.seasons.size > 1 && ep.parentIndexNumber != null ->
@@ -777,7 +783,11 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             contentPadding = PaddingValues(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            items(item.people, key = { "${it.id}_${it.name}_${it.role}" }) { person ->
+                            itemsIndexed(
+                                items = item.people,
+                                key = { idx, p -> "${idx}_${p.id}_${p.type}" },
+                                contentType = { _, _ -> "cast_member" }
+                            ) { _, person ->
                                 TvFocusableBox(
                                     onClick = { viewModel.searchByPerson(person.name, person.id, item.serverId) },
                                     shape = RoundedCornerShape(14.dp),
@@ -801,7 +811,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                         ) {
                                             if (!person.imageUrl.isNullOrBlank()) {
                                                 val avatarReq = remember(person.imageUrl) {
-                                                    ImageRequest.Builder(context)
+                                                    ImageRequest.Builder(appCtx)
                                                         .data(person.imageUrl)
                                                         .size(160, 160)
                                                         .allowRgb565(true)

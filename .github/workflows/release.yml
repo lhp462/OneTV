@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.2.4)'
+        description: 'Release tag (e.g. v2.4.1)'
         required: true
-        default: 'v2.2.4'
+        default: 'v2.4.1'
 
 permissions:
   contents: write
@@ -38,7 +38,7 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
 
-      - name: Decode Release Keystore (when Secret configured)
+      - name: Decode required release keystore
         id: signing
         env:
           KEYSTORE_B64: ${{ secrets.ONETV_KEYSTORE_BASE64 }}
@@ -49,8 +49,8 @@ jobs:
             echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
             echo "Release keystore decoded to $KS_PATH ($(wc -c < "$KS_PATH") bytes)"
           else
-            echo "keystore_path=" >> "$GITHUB_OUTPUT"
-            echo "::warning::ONETV_KEYSTORE_BASE64 secret not configured; falling back to CI debug signing."
+            echo "::error::Missing release keystore. Refusing to publish."
+            exit 1
           fi
 
       - name: Run Kotlin unit tests & build Release APK
@@ -73,9 +73,11 @@ jobs:
           APK_NAME="OneTV-${TAG}-release.apk"
           cp app/build/outputs/apk/release/app-release.apk "${APK_NAME}"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "${APK_NAME}"
-          fi
+          test -x "$APKSIGNER"
+          CERTS="$("$APKSIGNER" verify --print-certs "${APK_NAME}")"
+          EXPECTED="$(tr -d '[:space:]' < release-cert.sha256)"
+          ACTUAL="$(printf '%s\n' "$CERTS" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')"
+          test "$ACTUAL" = "$EXPECTED" || { echo "::error::Unexpected update signer"; exit 1; }
           NOTES_FILE="$RUNNER_TEMP/release_notes.md"
           awk -v ver="${TAG}" '
             $0 ~ "^## " ver "([[:space:]]|$)" { found=1; print; next }
