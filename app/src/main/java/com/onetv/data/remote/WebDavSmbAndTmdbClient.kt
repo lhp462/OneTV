@@ -67,6 +67,10 @@ import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.EnumSet
 import java.util.LinkedHashMap
@@ -731,6 +735,7 @@ class WebDavAndSmbClient {
                         communityRating = scraped?.rating,
                         posterUrl = scraped?.posterUrl,
                         backdropUrl = scraped?.backdropUrl,
+                        dateAddedEpochMs = video.lastModifiedEpochMs,
                         parentIndexNumber = parsed.season,
                         indexNumber = parsed.episode,
                         videoSpec = parsed.videoSpec,
@@ -769,7 +774,8 @@ class WebDavAndSmbClient {
             val relPath: String,
             val parentFolder: String,
             val fileName: String,
-            val sizeBytes: Long
+            val sizeBytes: Long,
+            val lastModifiedEpochMs: Long = 0L
         )
 
         val foundVideos = mutableListOf<SmbFoundFile>()
@@ -796,7 +802,12 @@ class WebDavAndSmbClient {
                                 if (isDir) {
                                     crawlSmbDir(relPath, depth + 1)
                                 } else if (SmartFilenameParser.isVideoFile(name)) {
-                                    foundVideos += SmbFoundFile(relPath, folder, name, fileInfo.endOfFile)
+                                    val smbTimeMs = runCatching {
+                                        fileInfo.lastWriteTime?.toEpochMillis()?.takeIf { it > 0L }
+                                            ?: fileInfo.creationTime?.toEpochMillis()?.takeIf { it > 0L }
+                                            ?: 0L
+                                    }.getOrDefault(0L)
+                                    foundVideos += SmbFoundFile(relPath, folder, name, fileInfo.endOfFile, smbTimeMs)
                                 } else if (SmartFilenameParser.isSubtitleFile(name)) {
                                     subsByFolder.getOrPut(folder) { mutableListOf() } +=
                                         SmbFoundFile(relPath, folder, name, fileInfo.endOfFile)
@@ -848,6 +859,7 @@ class WebDavAndSmbClient {
                         communityRating = scraped?.rating,
                         posterUrl = scraped?.posterUrl,
                         backdropUrl = scraped?.backdropUrl,
+                        dateAddedEpochMs = vid.lastModifiedEpochMs,
                         parentIndexNumber = parsed.season,
                         indexNumber = parsed.episode,
                         videoSpec = parsed.videoSpec,
@@ -876,7 +888,8 @@ class WebDavAndSmbClient {
         val fullUrl: String,
         val displayName: String,
         val isDirectory: Boolean,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val lastModifiedEpochMs: Long = 0L
     )
 
     /** RFC 3986 percent-decoding for URL path segments (preserves literal `+` and raw UTF-8/CJK characters!). */
@@ -910,8 +923,8 @@ class WebDavAndSmbClient {
     }
 
     private suspend fun propfindOnce(dirUrl: String, headers: Map<String, String>): List<WebDavEntry> {
-        // Minimal PROPFIND requesting only resourcetype & getcontentlength instead of heavy <D:allprop/>!
-        val body = """<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"""
+        // Minimal PROPFIND requesting only resourcetype, getcontentlength, and timestamp fields instead of heavy <D:allprop/>!
+        val body = """<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:creationdate/></D:prop></D:propfind>"""
         val reqBuilder = Request.Builder()
             .url(if (dirUrl.endsWith("/")) dirUrl else "$dirUrl/")
             .header("Depth", "1")
@@ -929,6 +942,8 @@ class WebDavAndSmbClient {
 
                 val hrefBuilder = StringBuilder(128)
                 val sizeBuilder = StringBuilder(24)
+                val lastModBuilder = StringBuilder(40)
+                val creationBuilder = StringBuilder(40)
                 var isCollection = false
                 var currentTag = ""
 
@@ -940,6 +955,8 @@ class WebDavAndSmbClient {
                             if (currentTag == "response") {
                                 hrefBuilder.setLength(0)
                                 sizeBuilder.setLength(0)
+                                lastModBuilder.setLength(0)
+                                creationBuilder.setLength(0)
                                 isCollection = false
                             } else if (currentTag == "collection") {
                                 isCollection = true
@@ -952,6 +969,8 @@ class WebDavAndSmbClient {
                                 when (currentTag) {
                                     "href" -> hrefBuilder.append(txt)
                                     "getcontentlength" -> sizeBuilder.append(txt)
+                                    "getlastmodified" -> lastModBuilder.append(txt)
+                                    "creationdate" -> creationBuilder.append(txt)
                                 }
                             }
                         }
@@ -963,11 +982,15 @@ class WebDavAndSmbClient {
                                 if (href.isNotBlank()) {
                                     val resolvedUrl = if (href.startsWith("http", ignoreCase = true)) href else "$originMatch$href"
                                     val decodedName = decodeUrlPathSegment(href.trimEnd('/').substringAfterLast('/'))
+                                    val lastModifiedMs = parseWebDavDateToEpochMs(lastModBuilder.toString())
+                                        .takeIf { it > 0L }
+                                        ?: parseWebDavDateToEpochMs(creationBuilder.toString())
                                     entries += WebDavEntry(
                                         fullUrl = resolvedUrl,
                                         displayName = decodedName,
                                         isDirectory = isCollection || href.endsWith("/"),
-                                        sizeBytes = sizeBuilder.toString().trim().toLongOrNull() ?: 0L
+                                        sizeBytes = sizeBuilder.toString().trim().toLongOrNull() ?: 0L,
+                                        lastModifiedEpochMs = lastModifiedMs
                                     )
                                 }
                             }
@@ -1082,5 +1105,19 @@ class WebDavAndSmbClient {
     companion object {
         const val SMB_PROXY_AUTH_HEADER = "X-OneTV-Proxy-Auth"
         private const val SMB_CHUNK_BYTES = 512 * 1024
+
+        internal fun parseWebDavDateToEpochMs(raw: String): Long {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return 0L
+            return runCatching {
+                ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant()
+                    .toEpochMilli()
+            }.recoverCatching {
+                Instant.parse(trimmed).toEpochMilli()
+            }.recoverCatching {
+                OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+            }.getOrDefault(0L)
+        }
     }
 }
