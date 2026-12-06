@@ -26,6 +26,7 @@ data class ActiveDvTelemetry(
     val glExtYuvTargetActive: Boolean = false,
     val gl10BitHdrSurfaceActive: Boolean = false,
     val glLutFormatTag: String = "RGB10_A2",
+    val glCasActiveTag: String = "",
     val hdr10DynamicPeakActive: Boolean = false,
     val rustNativeCoreActive: Boolean = NativeDoviBridge.isNativeAvailable,
     val videoMimeIn: String = "",

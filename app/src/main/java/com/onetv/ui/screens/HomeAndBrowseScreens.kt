@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed as rowItemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -415,6 +417,7 @@ private fun AmbientCinemaBackdrop(targetUrl: String?) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeDashboardScreen(
     viewModel: MainViewModel,
@@ -438,7 +441,9 @@ fun HomeDashboardScreen(
     val savedFocusKey = remember { viewModel.savedHomeFocusKey }
     var requestedInitialFocus by remember { mutableStateOf(false) }
 
+    val homeCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.55f, behindFraction = 0.25f) }
     val homeListState = rememberLazyListState(
+        cacheWindow = homeCacheWindow,
         initialFirstVisibleItemIndex = viewModel.savedHomeScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.savedHomeScrollOffset
     )
@@ -1344,6 +1349,7 @@ fun LibrariesOverviewScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryCatalogGridScreen(
     viewModel: MainViewModel,
@@ -1375,7 +1381,9 @@ fun LibraryCatalogGridScreen(
     val backBtnFocus = if (items.isEmpty()) (contentEntryFocusRequester ?: localBackFocus) else localBackFocus
     val showFilterRow = activeSort != CatalogSortHelper.SORT_RECENT_PLAYED
 
+    val catalogCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.6f, behindFraction = 0.3f) }
     val gridState = rememberLazyGridState(
+        cacheWindow = catalogCacheWindow,
         initialFirstVisibleItemIndex = viewModel.savedCatalogScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.savedCatalogScrollOffset
     )
@@ -1658,6 +1666,7 @@ fun LibraryCatalogGridScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GlobalSearchScreen(
     viewModel: MainViewModel,
@@ -1686,7 +1695,9 @@ fun GlobalSearchScreen(
     var restorePad by remember { mutableStateOf(false) }
     val backToPad = keyAFocus
 
+    val searchCacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.5f, behindFraction = 0.25f) }
     val searchGridState = rememberLazyGridState(
+        cacheWindow = searchCacheWindow,
         initialFirstVisibleItemIndex = viewModel.savedSearchScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.savedSearchScrollOffset
     )

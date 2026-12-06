@@ -269,6 +269,7 @@ class WebDavAndSmbClient {
         val cfg = SmbConfig.builder()
             .withDfsEnabled(true)
             .withMultiProtocolNegotiate(true)
+            .withSigningRequired(false)
             .withBufferSize(1024 * 1024)
             .withReadBufferSize(1024 * 1024)
             .withTimeout(15, TimeUnit.SECONDS)

@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import com.onetv.model.AutoFrameRateMode
+import com.onetv.model.DetailEnhancementLevel
 import com.onetv.model.DynamicRangeType
 import com.onetv.model.GpuSamplerMode
 import com.onetv.model.VideoAspectMode
@@ -371,7 +372,27 @@ private class DoviGlShaderRenderer(
     private var oesTexId: Int = 0
     private var lutTexId: Int = 0
     private var mmrTexId: Int = 0
-    private var bakedLutTexId: Int = 0
+    // Double-buffered 65x33x33 3D LUTs: Pass 2 reads bakedLutTexIds[activeLutSlot] while gradual
+    // dynamic luminance re-bakes write bakedLutTexIds[1 - activeLutSlot] incrementally (6 slices/frame),
+    // eliminating the 15-23ms single-frame Mali-G31 bake stall!
+    private val bakedLutTexIds = IntArray(2)
+    private var activeLutSlot: Int = 0
+    private var doubleBufferedLutReady: Boolean = false
+    private var incrementalBakeActive: Boolean = false
+    private var incrementalBakeSlot: Int = 1
+    private var incrementalBakeNextSlice: Int = 0
+    private var incrementalBakeSlicesPerFrame: Int = 6
+    private var incPipelineMode: Int = 0
+    private var incUseLut: Int = 0
+    private var incRpuMeta: DoviFrameMetadata? = null
+    private var incSourcePeakNits: Float = 1000f
+    private var incSceneAvgNits: Float = 28f
+    private var incTargetPeakNits: Float = 203f
+    private var incBrightnessBoost: Float = 1f
+    private var incTonemapCurve: Int = 0
+    private var incOutputHdr10: Int = 0
+    private var incSaturation: Float = 1f
+    private var incContrast: Float = 1f
     private var bakeFboId: Int = 0
     private var videoQuadVboId: Int = 0
     private var bakeQuadVboId: Int = 0
@@ -387,6 +408,8 @@ private class DoviGlShaderRenderer(
     private val probePboHasData = BooleanArray(2)
     private var probeWriteSlot: Int = 0
     private var probeFrameCounter: Int = 0
+    private var probeDeferPending: Boolean = false
+    private var framesSinceLastDynamicBake: Int = 999
     private var probeReady: Boolean = false
     private var probeMeasuredPeakNits: Float = 0f
     private var probeMeasuredAvgNits: Float = 0f
@@ -756,12 +779,20 @@ private class DoviGlShaderRenderer(
         var shouldKickProbe = false
         if (newFrameLatched) {
             ditherFrameCounter = (ditherFrameCounter + 1) and 0x3F
+            framesSinceLastDynamicBake = (framesSinceLastDynamicBake + 1).coerceAtMost(999)
             if (useDynamicHdr10Probe) {
                 probeFrameCounter++
-                if (probeFrameCounter == 1 || probeFrameCounter % PROBE_INTERVAL_FRAMES == 0) {
-                    tryReadCompletedPeakPbo()
+                val phase = probeFrameCounter % PROBE_INTERVAL_FRAMES
+                // Strictly stagger PBO readback vs PBO write across opposite halves of the 12-frame cycle:
+                // - phase == 1: enqueue tiny 32x18 FBO + async glReadPixels into PBO
+                // - phase == 7 (~240ms later): read retired PBO via glMapBufferRange (zero Mali pipeline flush stall!)
+                if (probeFrameCounter == 1 || phase == 1 || probeDeferPending) {
                     shouldKickProbe = true
+                } else if (phase == PROBE_READ_PHASE) {
+                    tryReadCompletedPeakPbo()
                 }
+            } else {
+                probeDeferPending = false
             }
         }
 
@@ -848,7 +879,7 @@ private class DoviGlShaderRenderer(
 
         // Pass 1 (ONLY when RPU / dynamic peak / user settings actually changed!):
         // Bakes the entire DoVi / HDR10 / HLG + Oklab gamut pipeline into a 65x33x33 3D LUT!
-        bake3dLutIfNeeded(
+        val didBakeLutThisFrame = bake3dLutIfNeeded(
             pipelineMode = pipelineMode,
             useLut = useLutFlag,
             rpuMeta = rpuMeta,
@@ -860,6 +891,7 @@ private class DoviGlShaderRenderer(
             outputHdr10 = outputHdr10,
             saturation = settings.saturation,
             contrast = settings.contrast,
+            isAmlogicSoC = caps.isAmlogicSoC,
             isHighFpsAmlogic = isHighFpsAmlogic
         )
 
@@ -876,7 +908,7 @@ private class DoviGlShaderRenderer(
         GLES30.glUniform1i(videoHandles.uFrameTexLoc, 0)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexIds[activeLutSlot])
         GLES30.glUniform1i(videoHandles.uBakedLutTexLoc, 2)
 
         GLES30.glUniformMatrix4fv(videoHandles.uTexMatrixLoc, 1, false, texMatrix, 0)
@@ -894,30 +926,63 @@ private class DoviGlShaderRenderer(
         val sampleW = minOf(videoWidth.coerceAtLeast(640).toFloat(), viewWidth.coerceAtLeast(640) * 1.25f)
         val sampleH = minOf(videoHeight.coerceAtLeast(360).toFloat(), viewHeight.coerceAtLeast(360) * 1.25f)
         GLES30.glUniform2f(videoHandles.uTexelStepLoc, scaleU / sampleW, scaleV / sampleH)
-        val effectiveCas = if (isHighFpsAmlogic) 0f else settings.detailEnhancement.casStrength
+        // On Amlogic Mali-G31, 4K->1080p downscaling already performs 4x hardware bilinear supersampling;
+        // running 5-tap 4K CAS on every 1080p pixel doubles GPU load (~28% -> ~56%) and causes frame drops.
+        // Auto-bypass default STANDARD CAS on Amlogic 4K->1080p while keeping explicit VIVID override intact.
+        val is4kDownscaleAmlogic = caps.isAmlogicSoC && videoWidth >= 3000 && viewWidth <= 2048
+        val casActiveTag: String
+        val effectiveCas = when {
+            settings.detailEnhancement == DetailEnhancementLevel.OFF -> {
+                casActiveTag = "关闭"
+                0f
+            }
+            isHighFpsAmlogic -> {
+                casActiveTag = "自动关闭(高帧保护)"
+                0f
+            }
+            is4kDownscaleAmlogic && settings.detailEnhancement == DetailEnhancementLevel.STANDARD -> {
+                casActiveTag = "自动关闭(4K超采)"
+                0f
+            }
+            else -> {
+                casActiveTag = settings.detailEnhancement.label
+                settings.detailEnhancement.casStrength
+            }
+        }
+        if (telemetry.glCasActiveTag != casActiveTag) {
+            sessionBridge.updateTelemetry { it.copy(glCasActiveTag = casActiveTag) }
+        }
         GLES30.glUniform1f(videoHandles.uCasSharpnessLoc, effectiveCas)
 
         drawVideoQuad()
 
-        // Optional Pass 3 (async 64x36 PBO capture every 4 frames on static HDR10 streams — zero pipeline stall)
+        // Optional Pass 3 (tiny 32x18 async PBO capture every 12 frames on static HDR10 streams).
+        // Never stack 33-slice 3D-LUT bake + PBO capture on the same Mali-G31 frame: defer 1 frame if LUT baked!
         if (shouldKickProbe) {
-            enqueueAsyncPeakProbe(
-                useExtYuv = videoHandles.isExtYuv,
-                swapChroma = settings.swapUvChroma,
-                scaleU = scaleU,
-                scaleV = scaleV
-            )
+            if (didBakeLutThisFrame) {
+                probeDeferPending = true
+            } else {
+                probeDeferPending = false
+                enqueueAsyncPeakProbe(
+                    useExtYuv = videoHandles.isExtYuv,
+                    swapChroma = settings.swapUvChroma,
+                    scaleU = scaleU,
+                    scaleV = scaleV
+                )
+            }
         }
 
-        // Stamp SurfaceFlinger with ExoPlayer's exact VSync-aligned release timestamp for silky 3:2 pulldown!
+        // Stamp SurfaceFlinger with ExoPlayer's VSync-aligned release timestamp (-4ms centering bias so the
+        // timestamp lands cleanly inside the target VSync bucket instead of straddling the +1.5ms cutoff edge!).
         if (newFrameLatched && latchedReleaseNs > 0L) {
+            val targetPresentNs = latchedReleaseNs - 4_000_000L
             val nowAfterDrawNs = System.nanoTime()
-            if (latchedReleaseNs in (nowAfterDrawNs + 1_000_000L)..(nowAfterDrawNs + 120_000_000L)) {
+            if (targetPresentNs in (nowAfterDrawNs + 1_000_000L)..(nowAfterDrawNs + 120_000_000L)) {
                 runCatching {
                     val eglDisplay = EGL14.eglGetCurrentDisplay()
                     val eglSurface = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
                     if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglSurface != EGL14.EGL_NO_SURFACE) {
-                        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, latchedReleaseNs)
+                        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, targetPresentNs)
                     }
                 }
             }
@@ -966,10 +1031,10 @@ private class DoviGlShaderRenderer(
                 var totalSamples = 0
                 var activeSamples = 0
                 var activeAvgPqSum = 0L
-                // Skip 2-pixel border on all sides to ignore decoder stride padding
-                for (y in 2 until PROBE_H - 2) {
+                // Skip 1-pixel border on all sides to ignore decoder stride padding (30x16 = 480 samples)
+                for (y in 1 until PROBE_H - 1) {
                     val rowOff = y * PROBE_W * 4
-                    for (x in 2 until PROBE_W - 2) {
+                    for (x in 1 until PROBE_W - 1) {
                         val pxOff = rowOff + x * 4
                         val maxByte = mapped.get(pxOff).toInt() and 0xFF
                         val avgByte = mapped.get(pxOff + 1).toInt() and 0xFF
@@ -1087,19 +1152,14 @@ private class DoviGlShaderRenderer(
         outputHdr10: Int,
         saturation: Float,
         contrast: Float,
+        isAmlogicSoC: Boolean,
         isHighFpsAmlogic: Boolean
-    ) {
-        val bakeHandles = bakeProgram ?: return
-        if (!bakeFboReady) return
+    ): Boolean {
+        val bakeHandles = bakeProgram ?: return false
+        if (!bakeFboReady) return false
 
         val nlOff = rpuMeta.nonlinearOffset
-        val peakThreshold = if (isHighFpsAmlogic) {
-            max(15.0f, bakedPeakNits * 0.025f)
-        } else {
-            max(8.0f, bakedPeakNits * 0.012f)
-        }
-        val avgThreshold = max(2.5f, bakedAvgNits * 0.08f)
-        val changed = lutNeedsBake ||
+        val structuralChanged = lutNeedsBake ||
             bakedPipelineMode != pipelineMode ||
             bakedLutRef !== rpuMeta.lutRgbInterleaved ||
             bakedMmrRef !== rpuMeta.mmrPackedRow ||
@@ -1108,8 +1168,6 @@ private class DoviGlShaderRenderer(
             abs(bakedOffset0 - nlOff[0]) > 1e-4f ||
             abs(bakedOffset1 - nlOff[1]) > 1e-4f ||
             abs(bakedOffset2 - nlOff[2]) > 1e-4f ||
-            abs(sourcePeakNits - bakedPeakNits) >= peakThreshold ||
-            (outputHdr10 == 0 && abs(sceneAvgNits - bakedAvgNits) >= avgThreshold) ||
             abs(targetPeakNits - bakedTargetNits) >= 1.0f ||
             abs(brightnessBoost - bakedBrightnessBoost) >= 0.005f ||
             bakedTonemapCurve != tonemapCurveOrdinal ||
@@ -1117,8 +1175,143 @@ private class DoviGlShaderRenderer(
             abs(saturation - bakedSaturation) >= 0.005f ||
             abs(contrast - bakedContrast) >= 0.005f
 
-        if (!changed) return
+        val peakThreshold = when {
+            isHighFpsAmlogic -> max(24.0f, bakedPeakNits * 0.04f)
+            isAmlogicSoC -> max(20.0f, bakedPeakNits * 0.03f)
+            else -> max(12.0f, bakedPeakNits * 0.02f)
+        }
+        val avgThreshold = when {
+            isAmlogicSoC -> max(6.0f, bakedAvgNits * 0.14f)
+            else -> max(3.5f, bakedAvgNits * 0.10f)
+        }
+        val peakDelta = abs(sourcePeakNits - bakedPeakNits)
+        val avgDelta = abs(sceneAvgNits - bakedAvgNits)
+        val largeLuminanceJump = bakedPeakNits <= 0f ||
+            peakDelta >= max(80.0f, bakedPeakNits * 0.25f) ||
+            (outputHdr10 == 0 && avgDelta >= max(20.0f, bakedAvgNits * 0.40f))
+        val gradualLuminanceChanged = (peakDelta >= peakThreshold ||
+            (outputHdr10 == 0 && avgDelta >= avgThreshold)) &&
+            framesSinceLastDynamicBake >= MIN_DYNAMIC_BAKE_INTERVAL_FRAMES
 
+        // Case 1: First frame, RPU structural change, or user setting edit -> synchronous full 33-slice bake
+        // into the active LUT slot so Frame 1 and interactive slider changes take effect immediately.
+        if (structuralChanged || bakedPeakNits <= 0f || !doubleBufferedLutReady) {
+            if (!structuralChanged && !largeLuminanceJump && !gradualLuminanceChanged) {
+                return false
+            }
+            incrementalBakeActive = false
+            bakeLutSliceRange(
+                bakeHandles = bakeHandles,
+                targetTexId = bakedLutTexIds[activeLutSlot],
+                startSlice = 0,
+                endSliceExclusive = LUT3D_C_DIM,
+                pipelineMode = pipelineMode,
+                useLut = useLut,
+                rpuMeta = rpuMeta,
+                sourcePeakNits = sourcePeakNits,
+                sceneAvgNits = sceneAvgNits,
+                targetPeakNits = targetPeakNits,
+                brightnessBoost = brightnessBoost,
+                tonemapCurveOrdinal = tonemapCurveOrdinal,
+                outputHdr10 = outputHdr10,
+                saturation = saturation,
+                contrast = contrast
+            )
+            recordBakedState(
+                pipelineMode = pipelineMode,
+                rpuMeta = rpuMeta,
+                sourcePeakNits = sourcePeakNits,
+                sceneAvgNits = sceneAvgNits,
+                targetPeakNits = targetPeakNits,
+                brightnessBoost = brightnessBoost,
+                tonemapCurveOrdinal = tonemapCurveOrdinal,
+                outputHdr10 = outputHdr10,
+                saturation = saturation,
+                contrast = contrast
+            )
+            return true
+        }
+
+        // Case 2: Dynamic luminance shift during playback -> incremental double-buffered bake into the
+        // inactive 3D LUT texture (6 slices/frame for gradual drift ~2ms/frame; 11 slices/frame on scene cuts
+        // ~4ms/frame) so Mali-G31 never suffers a 15-23ms single-frame stall!
+        if (!incrementalBakeActive) {
+            if (!largeLuminanceJump && !gradualLuminanceChanged) return false
+            incrementalBakeSlot = 1 - activeLutSlot
+            incrementalBakeNextSlice = 0
+            incrementalBakeSlicesPerFrame = if (largeLuminanceJump) 11 else 6
+            incPipelineMode = pipelineMode
+            incUseLut = useLut
+            incRpuMeta = rpuMeta
+            incSourcePeakNits = sourcePeakNits
+            incSceneAvgNits = sceneAvgNits
+            incTargetPeakNits = targetPeakNits
+            incBrightnessBoost = brightnessBoost
+            incTonemapCurve = tonemapCurveOrdinal
+            incOutputHdr10 = outputHdr10
+            incSaturation = saturation
+            incContrast = contrast
+            incrementalBakeActive = true
+        }
+
+        val snapRpu = incRpuMeta ?: rpuMeta
+        val startSlice = incrementalBakeNextSlice
+        val endSlice = minOf(LUT3D_C_DIM, startSlice + incrementalBakeSlicesPerFrame)
+        bakeLutSliceRange(
+            bakeHandles = bakeHandles,
+            targetTexId = bakedLutTexIds[incrementalBakeSlot],
+            startSlice = startSlice,
+            endSliceExclusive = endSlice,
+            pipelineMode = incPipelineMode,
+            useLut = incUseLut,
+            rpuMeta = snapRpu,
+            sourcePeakNits = incSourcePeakNits,
+            sceneAvgNits = incSceneAvgNits,
+            targetPeakNits = incTargetPeakNits,
+            brightnessBoost = incBrightnessBoost,
+            tonemapCurveOrdinal = incTonemapCurve,
+            outputHdr10 = incOutputHdr10,
+            saturation = incSaturation,
+            contrast = incContrast
+        )
+        incrementalBakeNextSlice = endSlice
+        if (incrementalBakeNextSlice >= LUT3D_C_DIM) {
+            activeLutSlot = incrementalBakeSlot
+            incrementalBakeActive = false
+            recordBakedState(
+                pipelineMode = incPipelineMode,
+                rpuMeta = snapRpu,
+                sourcePeakNits = incSourcePeakNits,
+                sceneAvgNits = incSceneAvgNits,
+                targetPeakNits = incTargetPeakNits,
+                brightnessBoost = incBrightnessBoost,
+                tonemapCurveOrdinal = incTonemapCurve,
+                outputHdr10 = incOutputHdr10,
+                saturation = incSaturation,
+                contrast = incContrast
+            )
+        }
+        return true
+    }
+
+    private fun bakeLutSliceRange(
+        bakeHandles: BakeShaderHandles,
+        targetTexId: Int,
+        startSlice: Int,
+        endSliceExclusive: Int,
+        pipelineMode: Int,
+        useLut: Int,
+        rpuMeta: DoviFrameMetadata,
+        sourcePeakNits: Float,
+        sceneAvgNits: Float,
+        targetPeakNits: Float,
+        brightnessBoost: Float,
+        tonemapCurveOrdinal: Int,
+        outputHdr10: Int,
+        saturation: Float,
+        contrast: Float
+    ) {
+        val nlOff = rpuMeta.nonlinearOffset
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bakeFboId)
         GLES30.glViewport(0, 0, LUT3D_Y_DIM, LUT3D_C_DIM)
         GLES30.glUseProgram(bakeHandles.programId)
@@ -1159,11 +1352,11 @@ private class DoviGlShaderRenderer(
             GLES30.glEnableVertexAttribArray(0)
             GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, bakeQuadVertices)
         }
-        for (zSlice in 0 until LUT3D_C_DIM) {
+        for (zSlice in startSlice until endSliceExclusive) {
             GLES30.glFramebufferTextureLayer(
                 GLES30.GL_FRAMEBUFFER,
                 GLES30.GL_COLOR_ATTACHMENT0,
-                bakedLutTexId,
+                targetTexId,
                 0,
                 zSlice
             )
@@ -1176,7 +1369,21 @@ private class DoviGlShaderRenderer(
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewWidth, viewHeight)
+    }
 
+    private fun recordBakedState(
+        pipelineMode: Int,
+        rpuMeta: DoviFrameMetadata,
+        sourcePeakNits: Float,
+        sceneAvgNits: Float,
+        targetPeakNits: Float,
+        brightnessBoost: Float,
+        tonemapCurveOrdinal: Int,
+        outputHdr10: Int,
+        saturation: Float,
+        contrast: Float
+    ) {
+        val nlOff = rpuMeta.nonlinearOffset
         lutNeedsBake = false
         bakedPipelineMode = pipelineMode
         bakedLutRef = rpuMeta.lutRgbInterleaved
@@ -1194,6 +1401,7 @@ private class DoviGlShaderRenderer(
         bakedOutputHdr10 = outputHdr10
         bakedSaturation = saturation
         bakedContrast = contrast
+        framesSinceLastDynamicBake = 0
     }
 
     private fun computeAspectScaleInto(out: FloatArray) {
@@ -1243,14 +1451,15 @@ private class DoviGlShaderRenderer(
             probePboIds[0] = 0
             probePboIds[1] = 0
         }
-        val oldTexs = intArrayOf(oesTexId, lutTexId, mmrTexId, bakedLutTexId, probeTexId)
+        val oldTexs = intArrayOf(oesTexId, lutTexId, mmrTexId, bakedLutTexIds[0], bakedLutTexIds[1], probeTexId)
             .filter { it != 0 }.toIntArray()
         if (oldTexs.isNotEmpty()) {
             GLES30.glDeleteTextures(oldTexs.size, oldTexs, 0)
             oesTexId = 0
             lutTexId = 0
             mmrTexId = 0
-            bakedLutTexId = 0
+            bakedLutTexIds[0] = 0
+            bakedLutTexIds[1] = 0
             probeTexId = 0
         }
         val oldFbos = intArrayOf(bakeFboId, probeFboId).filter { it != 0 }.toIntArray()
@@ -1259,6 +1468,8 @@ private class DoviGlShaderRenderer(
             bakeFboId = 0
             probeFboId = 0
             bakeFboReady = false
+            doubleBufferedLutReady = false
+            incrementalBakeActive = false
             probeReady = false
         }
 
@@ -1288,13 +1499,14 @@ private class DoviGlShaderRenderer(
         }
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
 
-        val texIds = IntArray(5)
-        GLES30.glGenTextures(5, texIds, 0)
+        val texIds = IntArray(6)
+        GLES30.glGenTextures(6, texIds, 0)
         oesTexId = texIds[0]
         lutTexId = texIds[1]
         mmrTexId = texIds[2]
-        bakedLutTexId = texIds[3]
-        probeTexId = texIds[4]
+        bakedLutTexIds[0] = texIds[3]
+        bakedLutTexIds[1] = texIds[4]
+        probeTexId = texIds[5]
 
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -1351,15 +1563,17 @@ private class DoviGlShaderRenderer(
             mmrUploadBuffer
         )
 
-        // Core GLES 3.0 native odd-sized 65x33x33 GL_TEXTURE_3D LUT:
+        // Core GLES 3.0 native odd-sized 65x33x33 double-buffered GL_TEXTURE_3D LUTs:
         // Odd dimensions place neutral chroma (0.5 -> slice 16/32) AND 10-bit limited black (64/1024 -> 4/64)
         // dead-on exact grid nodes, eliminating neutral-grey color tint & black lift at zero per-frame cost!
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexId)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        for (slot in 0..1) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexIds[slot])
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        }
 
         val fboIds = IntArray(2)
         GLES30.glGenFramebuffers(2, fboIds, 0)
@@ -1388,9 +1602,11 @@ private class DoviGlShaderRenderer(
             }
         }
         var fboOk = false
+        var doubleBufOk = false
         var chosenFormatTag = "10bit"
         for ((internalFmt, pixelType, tag) in formatCandidates) {
             while (GLES30.glGetError() != GLES30.GL_NO_ERROR) { /* clear stale error */ }
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexIds[0])
             GLES30.glTexImage3D(
                 GLES30.GL_TEXTURE_3D,
                 0,
@@ -1406,19 +1622,47 @@ private class DoviGlShaderRenderer(
             GLES30.glFramebufferTextureLayer(
                 GLES30.GL_FRAMEBUFFER,
                 GLES30.GL_COLOR_ATTACHMENT0,
-                bakedLutTexId,
+                bakedLutTexIds[0],
                 0,
                 0
             )
-            val err = GLES30.glGetError()
-            val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-            if (err == GLES30.GL_NO_ERROR && status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            val err0 = GLES30.glGetError()
+            val status0 = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            if (err0 == GLES30.GL_NO_ERROR && status0 == GLES30.GL_FRAMEBUFFER_COMPLETE) {
                 fboOk = true
                 chosenFormatTag = tag
+                // Allocate second LUT buffer for zero-stall incremental dynamic luminance baking
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexIds[1])
+                GLES30.glTexImage3D(
+                    GLES30.GL_TEXTURE_3D,
+                    0,
+                    internalFmt,
+                    LUT3D_Y_DIM,
+                    LUT3D_C_DIM,
+                    LUT3D_C_DIM,
+                    0,
+                    GLES30.GL_RGBA,
+                    pixelType,
+                    null
+                )
+                GLES30.glFramebufferTextureLayer(
+                    GLES30.GL_FRAMEBUFFER,
+                    GLES30.GL_COLOR_ATTACHMENT0,
+                    bakedLutTexIds[1],
+                    0,
+                    0
+                )
+                val err1 = GLES30.glGetError()
+                val status1 = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+                doubleBufOk = (err1 == GLES30.GL_NO_ERROR && status1 == GLES30.GL_FRAMEBUFFER_COMPLETE)
                 break
             }
         }
         bakeFboReady = fboOk
+        doubleBufferedLutReady = doubleBufOk
+        activeLutSlot = 0
+        incrementalBakeActive = false
+        incrementalBakeNextSlice = 0
         activeLutFormatTag = chosenFormatTag
         sessionBridge.updateTelemetry { it.copy(glLutFormatTag = chosenFormatTag) }
 
@@ -1594,10 +1838,14 @@ private class DoviGlShaderRenderer(
         private const val LUT3D_Y_DIM = 65
         private const val LUT3D_C_DIM = 33
 
-        private const val PROBE_W = 64
-        private const val PROBE_H = 36
+        // Lightweight 32x18 (480 active multi-tap samples) staggered PBO probe:
+        // Enqueue at frame%12==1, read retired PBO at frame%12==7 (~240ms later -> 0 Mali pipeline flush stall!)
+        private const val PROBE_W = 32
+        private const val PROBE_H = 18
         private const val PROBE_BYTES = PROBE_W * PROBE_H * 4
-        private const val PROBE_INTERVAL_FRAMES = 4
+        private const val PROBE_INTERVAL_FRAMES = 12
+        private const val PROBE_READ_PHASE = 7
+        private const val MIN_DYNAMIC_BAKE_INTERVAL_FRAMES = 8
 
         private val PQ_8BIT_TO_NITS_LUT: FloatArray = FloatArray(256) { bin ->
             DoviColorMatrices.pqEotf(bin / 255f) * 10000f

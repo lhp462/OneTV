@@ -104,25 +104,27 @@ android {
 }
 
 dependencies {
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.activity:activity-compose:1.9.2")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
 
-    // AndroidX Compose BOM 2025.02.00 -> Compose UI/Foundation 1.7.8 (fixes LazyLayoutBeyondBounds / TwoDimensionalFocusSearch isAttached crash!)
-    val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
+    // AndroidX Compose BOM 2026.03.01 -> Compose UI/Foundation 1.10.5 (Pausable Composition + LazyLayoutCacheWindow + TV focus optimizations)
+    val composeBom = platform("androidx.compose:compose-bom:2026.03.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.runtime:runtime")
 
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
-    val media3Version = "1.9.0"
+    val media3Version = "1.9.2"
     implementation("androidx.media3:media3-common:$media3Version")
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
@@ -140,9 +142,9 @@ dependencies {
 
     implementation("org.slf4j:slf4j-nop:2.0.9")
 
-    implementation("io.coil-kt:coil-compose:2.6.0")
+    implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("com.google.zxing:core:3.5.3")
-    implementation("com.hierynomus:smbj:0.13.0") {
+    implementation("com.hierynomus:smbj:0.14.0") {
         // Avoid colliding with Android 9 bootclasspath org.bouncycastle classes on startup
         exclude(group = "org.bouncycastle", module = "bcprov-jdk18on")
     }

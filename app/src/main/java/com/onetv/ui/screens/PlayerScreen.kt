@@ -82,7 +82,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1024,14 +1024,18 @@ fun AdaptiveVideoPlayerScreen(
             )
         }
 
-        // 6. Isolated Real-Time Decoder Stats Overlay
+        // 6. Isolated Real-Time Decoder Stats Overlay (glides cleanly below top title header while OSD is open)
+        val diagTopPad by animateDpAsState(
+            targetValue = if (osdVisible) 104.dp else 28.dp,
+            label = "diagTopPad"
+        )
         AnimatedVisibility(
             visible = showDiagnostics,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(start = 44.dp + overscanHorizDp, top = 28.dp + overscanVertDp)
+                .padding(start = 48.dp + overscanHorizDp, top = diagTopPad + overscanVertDp)
         ) {
             PlayerDiagnosticsOverlay(
                 controller = controller,
@@ -2506,7 +2510,9 @@ private fun PlayerDiagnosticsOverlay(
         DiagLine(
             "渲染输出",
             if (useGlRenderer) {
-                val casTag = controller.sessionBridge.playerSettings.detailEnhancement.label
+                val casTag = telemetry.glCasActiveTag.ifBlank {
+                    controller.sessionBridge.playerSettings.detailEnhancement.label
+                }
                 val samplerTag = if (telemetry.glExtYuvTargetActive) "EXT_YUV" else "OES逆矩阵(画质降级)"
                 val lutTag = if (telemetry.glLutFormatTag == "8bit") "8bit(降级)" else telemetry.glLutFormatTag
                 "GLES30 65×33 3D-LUT ($lutTag · $samplerTag · CAS=$casTag)"
