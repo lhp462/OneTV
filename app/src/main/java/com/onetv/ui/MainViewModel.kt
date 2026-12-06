@@ -722,7 +722,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 requestLocalStoragePermissionIfNeeded(forcePrompt = false)
             }
             if (!silent) _isHomeLoading.value = true
-            val dashboard = repository.loadHomeDashboard(_selectedServerScope.value)
+            val fetched = repository.loadHomeDashboard(_selectedServerScope.value)
+            val prev = _homeState.value
+            val activeServerIds = settingsStore.servers.value.mapTo(HashSet()) { it.id }
+            val preservePrevRows = prev.scopeId == fetched.scopeId &&
+                fetched.libraryRows.isEmpty() &&
+                prev.libraryRows.isNotEmpty() &&
+                prev.libraryRows.all { it.library.serverId in activeServerIds }
+            val dashboard = if (preservePrevRows) {
+                fetched.copy(
+                    libraryViews = fetched.libraryViews.ifEmpty { prev.libraryViews },
+                    libraryRows = prev.libraryRows,
+                    serverGroups = fetched.serverGroups.map { grp ->
+                        if (grp.libraries.isNotEmpty()) grp
+                        else {
+                            val oldLibs = prev.serverGroups.firstOrNull { it.server.id == grp.server.id }?.libraries.orEmpty()
+                            if (oldLibs.isNotEmpty()) grp.copy(libraries = oldLibs) else grp
+                        }
+                    }
+                )
+            } else {
+                fetched
+            }
             _selectedServerScope.value = dashboard.scopeId
             _homeState.value = dashboard
             repository.saveCachedHomeDashboard(dashboard)
@@ -1294,6 +1315,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             startPositionMs = startPos,
             hintDynamicRange = source.videoSpec.dynamicRange,
             hintDvProfile = source.videoSpec.dvProfile,
+            hintFrameRate = source.videoSpec.frameRate,
             externalSubtitles = source.subtitleStreams,
             chapters = fullItem.chapters,
             introSkipSec = introSec,

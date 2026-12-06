@@ -400,7 +400,7 @@ class MediaRepository(
         // Load all servers' data in parallel with per-request isolation (and generous budget for cold WebDAV/SMB scans)
         val perServerSlices = targetServers.map { srv ->
             async {
-                val sliceTimeoutMs = if (srv.type == ServerType.WEBDAV || srv.type == ServerType.SMB) 45_000L else 22_000L
+                val sliceTimeoutMs = if (srv.type == ServerType.WEBDAV || srv.type == ServerType.SMB) 45_000L else 35_000L
                 withTimeoutOrNull(sliceTimeoutMs) {
                     loadSingleServerSlice(srv, isMultiServerView)
                 } ?: SingleServerSlice(server = srv)
@@ -769,19 +769,19 @@ class MediaRepository(
         when (active.type) {
             ServerType.EMBY, ServerType.JELLYFIN -> {
                 // Per-request timeouts ensure 1 slow endpoint or library never blanks the entire server!
-                val pingDeferred = async { withTimeoutOrNull(4_000L) { embyClient.pingLatencyMs(active) } }
-                val heroDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getHeroFeaturedItems(active, limit = 6) }.orEmpty() }
-                val resumeDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getResumeItems(active, limit = 16) }.orEmpty() }
-                val recentDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getRecentlyPlayedItems(active, limit = 8) }.orEmpty() }
-                val nextUpDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getNextUpEpisodes(active, limit = 12) }.orEmpty() }
-                val viewsDeferred = async { withTimeoutOrNull(7_000L) { embyClient.getLibraries(active) }.orEmpty() }
+                val pingDeferred = async { withTimeoutOrNull(5_000L) { embyClient.pingLatencyMs(active) } }
+                val heroDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getHeroFeaturedItems(active, limit = 6) }.orEmpty() }
+                val resumeDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getResumeItems(active, limit = 16) }.orEmpty() }
+                val recentDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getRecentlyPlayedItems(active, limit = 8) }.orEmpty() }
+                val nextUpDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getNextUpEpisodes(active, limit = 12) }.orEmpty() }
+                val viewsDeferred = async { withTimeoutOrNull(12_000L) { embyClient.getLibraries(active) }.orEmpty() }
 
                 val views = viewsDeferred.await()
-                val libSemaphore = Semaphore(4)
+                val libSemaphore = Semaphore(6)
                 val rows = views.map { view ->
                     async {
                         libSemaphore.withPermit {
-                            val latest = withTimeoutOrNull(7_000L) {
+                            val latest = withTimeoutOrNull(12_000L) {
                                 embyClient.getLatestInLibrary(active, view.id, limit = 16)
                             }.orEmpty()
                             HomeLibraryRow(view, latest, showServerBadge = showServerBadgeInRow)

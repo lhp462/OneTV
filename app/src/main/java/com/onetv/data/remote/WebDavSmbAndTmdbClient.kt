@@ -52,10 +52,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.floatOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -1079,16 +1079,19 @@ class WebDavAndSmbClient {
                     }
                     if (resp.code == 404) return@use Pair(0L, TmdbFetchOutcome(null, cacheable = true))
                     if (!resp.isSuccessful) return@use Pair(0L, TmdbFetchOutcome(null, cacheable = false))
-                    val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                    val first = root["results"]?.jsonArray?.firstOrNull()?.jsonObject
+                    val root = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject
+                        ?: return@use Pair(0L, TmdbFetchOutcome(null, cacheable = false))
+                    val first = (root["results"] as? JsonArray)?.firstOrNull() as? JsonObject
                         ?: return@use Pair(0L, TmdbFetchOutcome(null, cacheable = true))
-                    val title = (first["title"] ?: first["name"])?.jsonPrimitive?.content ?: query
-                    val overview = first["overview"]?.jsonPrimitive?.content.orEmpty()
-                    val dateStr = (first["release_date"] ?: first["first_air_date"])?.jsonPrimitive?.content.orEmpty()
+                    fun JsonObject.str(key: String): String? =
+                        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+                    val title = first.str("title") ?: first.str("name") ?: query
+                    val overview = first.str("overview").orEmpty()
+                    val dateStr = first.str("release_date") ?: first.str("first_air_date") ?: ""
                     val parsedYear = dateStr.take(4).toIntOrNull() ?: year
-                    val rating = first["vote_average"]?.jsonPrimitive?.floatOrNull
-                    val poster = first["poster_path"]?.jsonPrimitive?.content?.let { "https://image.tmdb.org/t/p/w500$it" }
-                    val backdrop = first["backdrop_path"]?.jsonPrimitive?.content?.let { "https://image.tmdb.org/t/p/w1280$it" }
+                    val rating = (first["vote_average"] as? JsonPrimitive)?.floatOrNull
+                    val poster = first.str("poster_path")?.let { "https://image.tmdb.org/t/p/w500$it" }
+                    val backdrop = first.str("backdrop_path")?.let { "https://image.tmdb.org/t/p/w1280$it" }
                     Pair(0L, TmdbFetchOutcome(TmdbScrapedMeta(title, overview, parsedYear, rating, poster, backdrop), cacheable = true))
                 }
             }.getOrNull() ?: return TmdbFetchOutcome(null, cacheable = false)

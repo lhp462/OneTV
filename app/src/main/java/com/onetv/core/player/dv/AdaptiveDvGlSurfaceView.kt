@@ -694,7 +694,7 @@ private class DoviGlShaderRenderer(
             pipelineMode = pipelineMode,
             useLut = useLutFlag,
             rpuMeta = rpuMeta,
-            sourcePeakNits = if (pipelineMode == 2) 1000f else smoothedPeakNits,
+            sourcePeakNits = if (pipelineMode == 2) (if (outputHdr10 == 1) 1000f else 650f) else smoothedPeakNits,
             targetPeakNits = targetPeak,
             brightnessBoost = brightnessBoost,
             tonemapCurveOrdinal = settings.tonemapCurve.shaderId,
@@ -1309,9 +1309,14 @@ vec3 hlgEotfTo10kNorm(vec3 rgbHlg) {
         hlgInvOetfScalar(rgbHlg.g),
         hlgInvOetfScalar(rgbHlg.b)
     );
-    float ys = max(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
-    float ootfGain = pow(ys, 0.2); // gamma = 1.2 for 1000-nit HLG reference display
-    return scene * (ootfGain * (1000.0 / 10000.0));
+    if (uOutputHdr10 == 1) {
+        float ys = max(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+        float ootfGain = pow(ys, 0.2); // gamma = 1.2 for 1000-nit HLG reference display
+        return scene * (ootfGain * (1000.0 / 10000.0));
+    }
+    // For ~203-nit SDR displays, ITU-R BT.2100 system gamma ≈ 1.0: avoid double 1000-nit OOTF darkening
+    // so HLG 75% diffuse white stays crisp & natural while BT.2390 smoothly compresses 75%..100% speculars.
+    return scene * (650.0 / 10000.0);
 }
 
 float bt2390EetfPq(float ePq, float srcMaxPq, float dstMaxPq) {

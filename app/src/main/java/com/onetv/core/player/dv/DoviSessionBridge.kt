@@ -42,6 +42,9 @@ class DoviSessionBridge(
     @Volatile
     var mediaHintDvProfile: Int? = null
 
+    @Volatile
+    var mediaHintFrameRate: Float = 0f
+
     private val _telemetry = MutableStateFlow(ActiveDvTelemetry())
     val telemetry: StateFlow<ActiveDvTelemetry> = _telemetry.asStateFlow()
 
@@ -54,9 +57,10 @@ class DoviSessionBridge(
     private var lastReadCursor = -1
     private val ringLock = Any()
 
-    fun resetForNewMedia(hintRange: DynamicRangeType, hintDvProfile: Int?) {
+    fun resetForNewMedia(hintRange: DynamicRangeType, hintDvProfile: Int?, hintFrameRate: Float = 0f) {
         mediaHintDynamicRange = hintRange
         mediaHintDvProfile = hintDvProfile
+        mediaHintFrameRate = hintFrameRate
         synchronized(ringLock) {
             ringBuffer.fill(null)
             ringWriteIdx = 0
@@ -67,7 +71,8 @@ class DoviSessionBridge(
             dynamicRange = hintRange,
             dvProfile = hintDvProfile,
             caps = hardwareCaps,
-            settings = playerSettings
+            settings = playerSettings,
+            frameRate = hintFrameRate
         )
         _telemetry.value = ActiveDvTelemetry(
             streamDetectedRange = hintRange,

@@ -129,13 +129,13 @@ flowchart LR
 
 ### 方式一：直接下载正式版 APK（推荐）
 
-前往 [**GitHub Releases**](https://github.com/lhp462/OneTV/releases/latest) 下载最新 `OneTV-v2.4.2-release.apk`：
+前往 [**GitHub Releases**](https://github.com/lhp462/OneTV/releases/latest) 下载最新 `OneTV-v2.4.3-release.apk`：
 
 - **U 盘安装**：将 APK 拷贝至 U 盘，插入电视或盒子用文件管理器直接安装。
 - **ADB 局域网安装**：
   ```bash
   adb connect <电视盒子局域网IP>:5555
-  adb install -r OneTV-v2.4.2-release.apk
+  adb install -r OneTV-v2.4.3-release.apk
   ```
 - 在可信的同一局域网内，打开电视端扫码窗口，可录入 Emby / Jellyfin / WebDAV 或投送直链；SMB 在电视的媒体源页配置。在播放页的字幕菜单扫码可向当前影片添加字幕。二维码有效期 5 分钟，关闭窗口或将应用退至后台会立即撤销配对。配对凭证不替代网络加密，请勿将端口转发到公网。
 

@@ -382,7 +382,8 @@ object DeviceCapabilitiesDetector {
         dynamicRange: DynamicRangeType,
         dvProfile: Int?,
         caps: HardwareCapabilities,
-        settings: PlayerSettings
+        settings: PlayerSettings,
+        frameRate: Float = 0f
     ): DvPipelineStrategy {
         val isDv = dynamicRange in setOf(
             DynamicRangeType.DOLBY_VISION,
@@ -391,7 +392,7 @@ object DeviceCapabilitiesDetector {
             DynamicRangeType.DOLBY_VISION_P8
         ) || dvProfile != null
 
-        val chosen = selectRawStrategy(dynamicRange, dvProfile, isDv, caps, settings)
+        val chosen = selectRawStrategy(dynamicRange, dvProfile, isDv, caps, settings, frameRate)
         // Guard for legacy Mali-450 / GLES 2.0-only boxes: never instantiate GLES 3.0 shader pipeline
         if (!caps.supportsOpenGlEs3 && chosen.requiresGlRenderer) {
             return if (isDv) DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH
@@ -405,7 +406,8 @@ object DeviceCapabilitiesDetector {
         dvProfile: Int?,
         isDv: Boolean,
         caps: HardwareCapabilities,
-        settings: PlayerSettings
+        settings: PlayerSettings,
+        frameRate: Float = 0f
     ): DvPipelineStrategy {
         val resolvedProfile = dvProfile ?: when (dynamicRange) {
             DynamicRangeType.DOLBY_VISION_P5 -> 5
@@ -453,13 +455,19 @@ object DeviceCapabilitiesDetector {
             DvColorMode.AUTO_ADAPTIVE -> Unit
         }
 
+        // On SDR-only TVs, Amlogic S905X3/X4 stock kernel hdr10_tmo_alg crushes shadows & midtones on dark-graded
+        // 4K HDR10/HLG anime & movies. Route <=35fps content to OneTV's GLES 3.0 3D-LUT BT.2390 SDR tone-mapper
+        // (~37% Mali-G31 load, 0 dropped frames) while keeping >35fps (50/60fps) on hardware passthrough for lock-60fps.
+        val isSdrOnlyDisplay = !caps.displaySupportsHdr10 && !caps.displaySupportsHlg
+        val preferGpuSdrOnSdrTv = isSdrOnlyDisplay && (!caps.isAmlogicSoC || frameRate <= 35f)
+
         if (!isDv) {
             val isHdr = dynamicRange in setOf(
                 DynamicRangeType.HDR10,
                 DynamicRangeType.HDR10_PLUS,
                 DynamicRangeType.HLG
             )
-            return if (isHdr && !caps.displaySupportsHdr10 && !caps.displaySupportsHlg && !caps.isAmlogicSoC) {
+            return if (isHdr && preferGpuSdrOnSdrTv) {
                 DvPipelineStrategy.HDR10_TO_SDR_SHADER
             } else {
                 DvPipelineStrategy.STANDARD_PASSTHROUGH
@@ -489,7 +497,7 @@ object DeviceCapabilitiesDetector {
                         DvPipelineStrategy.NATIVE_DV_PASSTHROUGH
                     caps.displaySupportsDolbyVision && caps.codecSupportsHwDvP8 ->
                         DvPipelineStrategy.DV_P7_TO_P81_CONVERSION
-                    caps.displaySupportsHdr10 || caps.isAmlogicSoC ->
+                    caps.displaySupportsHdr10 || (caps.isAmlogicSoC && !preferGpuSdrOnSdrTv) ->
                         DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH
                     else ->
                         DvPipelineStrategy.HDR10_TO_SDR_SHADER
@@ -500,7 +508,7 @@ object DeviceCapabilitiesDetector {
                 when {
                     caps.displaySupportsDolbyVision && caps.codecSupportsHwDvP8 ->
                         DvPipelineStrategy.NATIVE_DV_PASSTHROUGH
-                    caps.displaySupportsHdr10 || caps.isAmlogicSoC ->
+                    caps.displaySupportsHdr10 || (caps.isAmlogicSoC && !preferGpuSdrOnSdrTv) ->
                         DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH
                     else ->
                         DvPipelineStrategy.HDR10_TO_SDR_SHADER
@@ -512,7 +520,7 @@ object DeviceCapabilitiesDetector {
                 when {
                     caps.displaySupportsDolbyVision && caps.codecSupportsHwDvAv1 ->
                         DvPipelineStrategy.NATIVE_DV_PASSTHROUGH
-                    caps.displaySupportsHdr10 || caps.displaySupportsHlg || caps.isAmlogicSoC ->
+                    caps.displaySupportsHdr10 || caps.displaySupportsHlg || (caps.isAmlogicSoC && !preferGpuSdrOnSdrTv) ->
                         DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH
                     else ->
                         DvPipelineStrategy.HDR10_TO_SDR_SHADER

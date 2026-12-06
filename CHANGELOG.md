@@ -1,5 +1,17 @@
 # 更新日志
 
+## v2.4.3
+
+### 修复主页分类缺失与 SDR 电视 HDR 画面偏暗
+- **修复部分 Emby / 兼容后端主页与资源库不显示分类的问题**：
+  - 全面加固 `EmbyJellyfinClient` 对 `JsonNull` 字段（如 `BackdropImageTags: null`、`ImageTags: null`、`Genres: null` 等）的空安全解析与单项容错，解决 `v2.4.2` 在部分 Emby/自研 ULID 后端上 `/Users/{uid}/Views` 与 `/Shows/NextUp` 解析异常导致主页分类行和「资源库」媒体库变空的问题。
+  - 为各分类首页拉取补充 `/Items` 兜底查询，放宽多分类远程服务器超时与并发预算，并在刷新遇临时超时时保留已有分类缓存不再覆盖清空；同步修复 TMDB `null` 海报路径误拼问题。
+- **修复 Amlogic 盒子接普通 SDR 电视播放 HDR10 / HLG 片源整体偏暗**：
+  - 针对 **Amlogic S905X3 / S905X4 盒子连接非 HDR（SDR）电视** 的场景，自动将 **≤35fps 的 HDR10 / HLG / DoVi P7 & P8 片源**（如 25fps《凡人修仙传》、24fps 电影与剧集）路由至 OneTV 自研 **GLES 3.0 3D-LUT BT.2390 色调映射**，彻底避开 Amlogic 原厂内核 `hdr10_tmo_alg` 暗部压暗发闷的问题，同时保留 50/60fps 高帧率片源硬解直通以确保满帧零丢帧。
+  - 校准 HLG 片源在 SDR 映射下的系统 Gamma，消除 1000-nit OOTF 叠加压暗，并修复码流明确标为 SDR 时被外部标题误判为 HDR 的边界情况。
+
+---
+
 ## v2.4.2
 
 ### 媒体库排序升级、安全加固与轻量瘦身

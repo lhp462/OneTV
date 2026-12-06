@@ -271,4 +271,50 @@ class DeviceCapabilitiesDetectorTest {
             )
         )
     }
+
+    @Test
+    fun amlogicOnSdrTvUsesGpuTonemapUpTo35FpsAndPassthroughAt60Fps() {
+        val amlogicSdrTv = HardwareCapabilities(
+            deviceModelTag = "HK1RBOX-X4 (Android 11)",
+            isAmlogicSoC = true,
+            isS905x3OrUncertifiedAmlogic = true,
+            supportsOpenGlEs3 = true,
+            displaySupportsDolbyVision = false,
+            displaySupportsHdr10 = false,
+            displaySupportsHlg = false,
+            codecSupportsHwHevcMain10 = true
+        )
+        val auto = PlayerSettings(dvColorMode = DvColorMode.AUTO_ADAPTIVE)
+
+        assertEquals(
+            DvPipelineStrategy.HDR10_TO_SDR_SHADER,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.HDR10, null, amlogicSdrTv, auto, frameRate = 25f)
+        )
+        assertEquals(
+            DvPipelineStrategy.HDR10_TO_SDR_SHADER,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.HLG, null, amlogicSdrTv, auto, frameRate = 24f)
+        )
+        assertEquals(
+            DvPipelineStrategy.HDR10_TO_SDR_SHADER,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.DOLBY_VISION_P8, 8, amlogicSdrTv, auto, frameRate = 24f)
+        )
+        assertEquals(
+            DvPipelineStrategy.STANDARD_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.HDR10, null, amlogicSdrTv, auto, frameRate = 60f)
+        )
+        assertEquals(
+            DvPipelineStrategy.BASE_LAYER_HDR10_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.DOLBY_VISION_P8, 8, amlogicSdrTv, auto, frameRate = 60f)
+        )
+        assertEquals(
+            DvPipelineStrategy.STANDARD_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.SDR, null, amlogicSdrTv, auto, frameRate = 25f)
+        )
+
+        val amlogicHdrTv = amlogicSdrTv.copy(displaySupportsHdr10 = true)
+        assertEquals(
+            DvPipelineStrategy.STANDARD_PASSTHROUGH,
+            DeviceCapabilitiesDetector.selectStrategy(DynamicRangeType.HDR10, null, amlogicHdrTv, auto, frameRate = 25f)
+        )
+    }
 }

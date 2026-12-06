@@ -18,8 +18,8 @@ android {
         applicationId = "com.onetv.player"
         minSdk = 26
         targetSdk = 36
-        versionCode = 242
-        versionName = "2.4.2"
+        versionCode = 243
+        versionName = "2.4.3"
 
         // Package only real Android TV ARM ABIs matching libonetv_dovi.so (strips ~2.95 MB unused x86/x86_64 FFmpeg .so)
         ndk {

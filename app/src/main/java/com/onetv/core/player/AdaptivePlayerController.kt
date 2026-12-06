@@ -341,6 +341,7 @@ class AdaptivePlayerController(
     private var currentStartPositionMs: Long = 0L
     private var currentHintRange: DynamicRangeType = DynamicRangeType.SDR
     private var currentHintDvProfile: Int? = null
+    private var currentHintFrameRate: Float = 0f
     private var currentExternalSubs: List<ExternalSubtitleStream> = emptyList()
     private val airdroppedSubUris = mutableListOf<MediaItem.SubtitleConfiguration>()
     private var prepareMediaJob: Job? = null
@@ -947,6 +948,7 @@ class AdaptivePlayerController(
         startPositionMs: Long = 0L,
         hintDynamicRange: DynamicRangeType = DynamicRangeType.SDR,
         hintDvProfile: Int? = null,
+        hintFrameRate: Float = 0f,
         externalSubtitles: List<ExternalSubtitleStream> = emptyList(),
         chapters: List<ChapterMarker> = emptyList(),
         introSkipSec: Int = 0,
@@ -958,6 +960,7 @@ class AdaptivePlayerController(
             startPositionMs = startPositionMs,
             hintDynamicRange = hintDynamicRange,
             hintDvProfile = hintDvProfile,
+            hintFrameRate = hintFrameRate,
             externalSubtitles = externalSubtitles,
             chapters = chapters,
             introSkipSec = introSkipSec,
@@ -972,6 +975,7 @@ class AdaptivePlayerController(
         startPositionMs: Long,
         hintDynamicRange: DynamicRangeType,
         hintDvProfile: Int?,
+        hintFrameRate: Float = currentHintFrameRate,
         externalSubtitles: List<ExternalSubtitleStream>,
         chapters: List<ChapterMarker>,
         introSkipSec: Int,
@@ -990,6 +994,7 @@ class AdaptivePlayerController(
             lastKnownPositionMs = startPositionMs
             currentHintRange = hintDynamicRange
             currentHintDvProfile = hintDvProfile
+            currentHintFrameRate = hintFrameRate
             currentExternalSubs = externalSubtitles
             currentChapters = chapters
             val introStartChapter = chapters.firstOrNull {
@@ -1045,7 +1050,7 @@ class AdaptivePlayerController(
             refreshDisplayCapabilitiesAsync()
             val effectiveSettings = resolveEffectiveSettings()
             sessionBridge.playerSettings = effectiveSettings
-            sessionBridge.resetForNewMedia(hintDynamicRange, hintDvProfile)
+            sessionBridge.resetForNewMedia(hintDynamicRange, hintDvProfile, hintFrameRate)
 
             if (exoPlayer == null || pipelineKey != effectiveSettings.pipelineKey()) {
                 rebuildExoPlayerOnMain(effectiveSettings)

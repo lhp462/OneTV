@@ -204,22 +204,26 @@ private class DoviInterceptorTrackOutput(
                 codecs.startsWith("dvh1", ignoreCase = true)
             )
 
+        val colorTransfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE
         val detectedRange = when {
             detectedProfile == 5 -> DynamicRangeType.DOLBY_VISION_P5
             detectedProfile == 7 -> DynamicRangeType.DOLBY_VISION_P7
             detectedProfile == 8 -> DynamicRangeType.DOLBY_VISION_P8
             detectedProfile == 10 || detectedProfile == 4 || isMimeDv -> DynamicRangeType.DOLBY_VISION
-            format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> DynamicRangeType.HLG
+            colorTransfer == C.COLOR_TRANSFER_HLG -> DynamicRangeType.HLG
             isHdrTransfer -> DynamicRangeType.HDR10
+            colorTransfer == C.COLOR_TRANSFER_SDR -> DynamicRangeType.SDR
             sessionBridge.mediaHintDynamicRange != DynamicRangeType.SDR -> sessionBridge.mediaHintDynamicRange
             else -> DynamicRangeType.SDR
         }
 
+        val effectiveFrameRate = format.frameRate.takeIf { it > 0f } ?: sessionBridge.mediaHintFrameRate
         val strategy = DeviceCapabilitiesDetector.selectStrategy(
             dynamicRange = detectedRange,
             dvProfile = detectedProfile,
             caps = sessionBridge.hardwareCaps,
-            settings = sessionBridge.playerSettings
+            settings = sessionBridge.playerSettings,
+            frameRate = effectiveFrameRate
         )
 
         rpuParser.reset()

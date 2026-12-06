@@ -26,15 +26,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
@@ -144,12 +142,12 @@ class EmbyJellyfinClient {
                 }
                 resp.use { r ->
                     if (r.isSuccessful) {
-                        val root = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
-                        val token = root["AccessToken"]?.jsonPrimitive?.content.orEmpty()
-                        val userObj = root["User"]?.jsonObject
-                        val uid = userObj?.get("Id")?.jsonPrimitive?.content.orEmpty()
+                        val root = json.parseToJsonElement(r.body?.string().orEmpty()).asObj()
+                        val token = root?.str("AccessToken").orEmpty()
+                        val userObj = root?.obj("User")
+                        val uid = userObj?.str("Id").orEmpty()
                         val srvName = getPublicServerName(prefix, token)
-                            ?: userObj?.get("ServerName")?.jsonPrimitive?.content
+                            ?: userObj?.str("ServerName")
                             ?: if (serverType == ServerType.EMBY) "Emby" else "Jellyfin"
                         if (token.isNotBlank() && uid.isNotBlank()) {
                             return@withContext Result.success(
@@ -188,7 +186,7 @@ class EmbyJellyfinClient {
             .build()
         httpClient.executeCancellable(req).use { r ->
             if (!r.isSuccessful) return null
-            val obj = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
+            val obj = json.parseToJsonElement(r.body?.string().orEmpty()).asObj() ?: return null
             obj.str("ServerName")?.takeIf { it.isNotBlank() }
         }
     } catch (ce: CancellationException) {
@@ -197,22 +195,20 @@ class EmbyJellyfinClient {
         null
     }
 
-    suspend fun getLibraries(config: MediaServerConfig): List<MediaLibraryView> = withContext(Dispatchers.IO) {
-        try {
-            val root = getJson(config, "/Users/${config.userId}/Views")?.jsonObject ?: return@withContext emptyList()
-            val items = root["Items"]?.jsonArray ?: return@withContext emptyList()
-            items.mapNotNull { el ->
-                val obj = el.jsonObject
+    internal fun parseLibrariesElement(config: MediaServerConfig, element: JsonElement?): List<MediaLibraryView> {
+        val items = element.asObj()?.arr("Items") ?: element.asArr() ?: return emptyList()
+        return items.mapNotNull { el ->
+            runCatching {
+                val obj = el.asObj() ?: return@mapNotNull null
                 val id = obj.str("Id") ?: return@mapNotNull null
                 if (id in config.hiddenLibraryIds) return@mapNotNull null
                 val colType = obj.str("CollectionType") ?: "mixed"
                 if (colType.equals("playlists", true) || colType.equals("livetv", true)) return@mapNotNull null
                 val name = obj.str("Name") ?: "媒体库"
-                val imageTags = obj["ImageTags"]?.jsonObject
+                val imageTags = obj.obj("ImageTags")
                 val primaryTag = imageTags?.str("Primary")
                 val thumbTag = imageTags?.str("Thumb")
-                val backdropTag = obj["BackdropImageTags"]?.jsonArray
-                    ?.firstOrNull()?.jsonPrimitive?.content
+                val backdropTag = obj.firstStrInArray("BackdropImageTags")
                 val coverUrl = when {
                     primaryTag != null -> imageUrl(config, id, "Primary", maxWidth = 720, tag = primaryTag)
                     thumbTag != null -> imageUrl(config, id, "Thumb", maxWidth = 720, tag = thumbTag)
@@ -229,7 +225,16 @@ class EmbyJellyfinClient {
                     backdropUrl = backdropTag?.let { imageUrl(config, id, "Backdrop", maxWidth = 1280, tag = it) },
                     itemCount = obj.int("ChildCount") ?: 0
                 )
-            }
+            }.getOrNull()
+        }
+    }
+
+    internal fun parseLibrariesJson(config: MediaServerConfig, rawJson: String): List<MediaLibraryView> =
+        runCatching { parseLibrariesElement(config, json.parseToJsonElement(rawJson)) }.getOrDefault(emptyList())
+
+    suspend fun getLibraries(config: MediaServerConfig): List<MediaLibraryView> = withContext(Dispatchers.IO) {
+        try {
+            parseLibrariesElement(config, getJson(config, "/Users/${config.userId}/Views"))
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -287,9 +292,18 @@ class EmbyJellyfinClient {
         try {
             val fields = "Overview,Genres,CommunityRating,OfficialRating,MediaStreams,BackdropImageTags"
             val path = "/Users/${config.userId}/Items/Latest?ParentId=$libraryId&Limit=$limit&Fields=$fields"
-            val el = getJson(config, path) ?: return@withContext emptyList()
-            val arr = el as? JsonArray ?: el.jsonObject["Items"]?.jsonArray ?: return@withContext emptyList()
-            arr.mapNotNull { parseMediaItem(config, it.jsonObject) }
+            val el = getJson(config, path)
+            val arr = el.asArr() ?: el.asObj()?.arr("Items")
+            val latest = arr?.mapNotNull { itemEl ->
+                itemEl.asObj()?.let { runCatching { parseMediaItem(config, it) }.getOrNull() }
+            }.orEmpty()
+            if (latest.isNotEmpty()) return@withContext latest
+
+            // Fallback for custom Emby-compatible servers or mixed/all-watched folders where /Items/Latest returns empty
+            val fallbackPath = "/Users/${config.userId}/Items?ParentId=$libraryId&Recursive=true" +
+                "&IncludeItemTypes=Movie,Series,BoxSet,Video&SortBy=DateCreated,SortName&SortOrder=Descending" +
+                "&Limit=$limit&Fields=$fields"
+            fetchItemsList(config, fallbackPath)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -314,10 +328,10 @@ class EmbyJellyfinClient {
             val path = "/Users/${config.userId}/Items?ParentId=$libraryId&Recursive=true" +
                 "&IncludeItemTypes=Movie,Series,BoxSet,Video$filterParam$fourKParam" +
                 "&SortBy=$sortBy&SortOrder=$sortOrder&StartIndex=$startIndex&Limit=$limit&Fields=$fields"
-            val root = getJson(config, path)?.jsonObject ?: return@withContext (emptyList<MediaItemModel>() to 0)
+            val root = getJson(config, path).asObj() ?: return@withContext (emptyList<MediaItemModel>() to 0)
             val total = root.int("TotalRecordCount") ?: 0
-            val arr = root["Items"]?.jsonArray ?: return@withContext (emptyList<MediaItemModel>() to total)
-            arr.mapNotNull { parseMediaItem(config, it.jsonObject) } to total
+            val arr = root.arr("Items") ?: return@withContext (emptyList<MediaItemModel>() to total)
+            arr.mapNotNull { el -> el.asObj()?.let { runCatching { parseMediaItem(config, it) }.getOrNull() } } to total
         }.getOrDefault(emptyList<MediaItemModel>() to 0)
     }
 
@@ -343,7 +357,7 @@ class EmbyJellyfinClient {
     suspend fun getItemDetail(config: MediaServerConfig, itemId: String): MediaItemModel? =
         withContext(Dispatchers.IO) {
             runCatching {
-                val obj = getJson(config, "/Users/${config.userId}/Items/$itemId")?.jsonObject
+                val obj = getJson(config, "/Users/${config.userId}/Items/$itemId").asObj()
                     ?: return@withContext null
                 parseMediaItem(config, obj)
             }.getOrNull()
@@ -514,11 +528,17 @@ class EmbyJellyfinClient {
         }
     }
 
+    internal fun parseMediaItemsJson(config: MediaServerConfig, rawJson: String): List<MediaItemModel> = runCatching {
+        val el = json.parseToJsonElement(rawJson)
+        val arr = el.asArr() ?: el.asObj()?.arr("Items") ?: return@runCatching emptyList()
+        arr.mapNotNull { itemEl -> itemEl.asObj()?.let { runCatching { parseMediaItem(config, it) }.getOrNull() } }
+    }.getOrDefault(emptyList())
+
     private suspend fun fetchItemsList(config: MediaServerConfig, path: String): List<MediaItemModel> {
         return try {
-            val root = getJson(config, path)?.jsonObject ?: return emptyList()
-            val arr = root["Items"]?.jsonArray ?: return emptyList()
-            arr.mapNotNull { parseMediaItem(config, it.jsonObject) }
+            val el = getJson(config, path) ?: return emptyList()
+            val arr = el.asArr() ?: el.asObj()?.arr("Items") ?: return emptyList()
+            arr.mapNotNull { itemEl -> itemEl.asObj()?.let { runCatching { parseMediaItem(config, it) }.getOrNull() } }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -545,19 +565,19 @@ class EmbyJellyfinClient {
             else -> MediaItemType.VIDEO_FILE
         }
 
-        val userData = obj["UserData"]?.jsonObject
+        val userData = obj.obj("UserData")
         val posTicks = userData?.long("PlaybackPositionTicks") ?: 0L
         val playedPct = userData?.float("PlayedPercentage") ?: 0f
         val isPlayed = userData?.bool("Played") ?: false
         val isFav = userData?.bool("IsFavorite") ?: false
         val lastPlayedMs = parseIsoToEpochMs(userData?.str("LastPlayedDate"))
 
-        val imageTags = obj["ImageTags"]?.jsonObject
+        val imageTags = obj.obj("ImageTags")
         val primaryTag = imageTags?.str("Primary")
         val logoTag = imageTags?.str("Logo")
         val thumbTag = imageTags?.str("Thumb")
-        val backdropTag = obj["BackdropImageTags"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
-        val parentBackdropTag = obj["ParentBackdropImageTags"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
+        val backdropTag = obj.firstStrInArray("BackdropImageTags")
+        val parentBackdropTag = obj.firstStrInArray("ParentBackdropImageTags")
         val parentBackdropItemId = obj.str("ParentBackdropItemId") ?: obj.str("SeriesId")
         val seriesIdStr = obj.str("SeriesId")
         val seriesPrimaryTag = obj.str("SeriesPrimaryImageTag")
@@ -595,25 +615,25 @@ class EmbyJellyfinClient {
             else -> backdropUrl
         }
 
-        val mediaSources = parseMediaSources(config, id, obj["MediaSources"]?.jsonArray)
+        val mediaSources = parseMediaSources(config, id, obj.arr("MediaSources"))
         val primarySource = mediaSources.firstOrNull()
 
         val fallbackStreamsPair = if (primarySource == null) {
-            parseStreamsPair(config, id, id, obj["MediaStreams"]?.jsonArray)
+            parseStreamsPair(config, id, id, obj.arr("MediaStreams"))
         } else null
         val fallbackVideoSpec = primarySource?.videoSpec ?: fallbackStreamsPair?.first ?: VideoStreamSpec()
         val fallbackAudioSpec = primarySource?.audioStreams?.firstOrNull() ?: fallbackStreamsPair?.second?.firstOrNull()
 
-        val genres = obj["Genres"]?.jsonArray
-            ?.mapNotNull { it.jsonPrimitive.content }
+        val genres = obj.arr("Genres")
+            ?.mapNotNull { it.asStr() }
             ?: emptyList()
 
-        val taglines = obj["Taglines"]?.jsonArray
-            ?.mapNotNull { it.jsonPrimitive.content }
+        val taglines = obj.arr("Taglines")
+            ?.mapNotNull { it.asStr() }
             .orEmpty()
 
-        val people = obj["People"]?.jsonArray?.take(18)?.mapNotNull { pEl ->
-            val pObj = pEl.jsonObject
+        val people = obj.arr("People")?.take(18)?.mapNotNull { pEl ->
+            val pObj = pEl.asObj() ?: return@mapNotNull null
             val pId = pObj.str("Id").orEmpty()
             val pName = pObj.str("Name") ?: return@mapNotNull null
             val avatarTag = pObj.str("PrimaryImageTag")
@@ -626,8 +646,8 @@ class EmbyJellyfinClient {
             )
         } ?: emptyList()
 
-        val chapters = obj["Chapters"]?.jsonArray?.mapNotNull { cEl ->
-            val cObj = cEl.jsonObject
+        val chapters = obj.arr("Chapters")?.mapNotNull { cEl ->
+            val cObj = cEl.asObj() ?: return@mapNotNull null
             val startTicks = cObj.long("StartPositionTicks") ?: return@mapNotNull null
             ChapterMarker(
                 name = cObj.str("Name") ?: "章节",
@@ -686,7 +706,7 @@ class EmbyJellyfinClient {
         )
 
         return arr.mapNotNull { sEl ->
-            val sObj = sEl.jsonObject
+            val sObj = sEl.asObj() ?: return@mapNotNull null
             val sourceId = sObj.str("Id") ?: itemId
             val container = sObj.str("Container")?.substringBefore(',') ?: "mkv"
             val name = sObj.str("Name") ?: container.uppercase()
@@ -698,7 +718,7 @@ class EmbyJellyfinClient {
                 config = config,
                 itemId = itemId,
                 sourceId = sourceId,
-                streams = sObj["MediaStreams"]?.jsonArray,
+                streams = sObj.arr("MediaStreams"),
                 container = container
             )
 
@@ -749,7 +769,7 @@ class EmbyJellyfinClient {
         val externalSubs = mutableListOf<ExternalSubtitleStream>()
 
         for (el in streams) {
-            val st = el.jsonObject
+            val st = el.asObj() ?: continue
             when (st.str("Type")) {
                 "Video" -> {
                     val codec = st.str("Codec").orEmpty()
@@ -955,18 +975,32 @@ class EmbyJellyfinClient {
         }
     }
 
+    private fun JsonElement?.asObj(): JsonObject? = this as? JsonObject
+
+    private fun JsonElement?.asArr(): JsonArray? = this as? JsonArray
+
+    private fun JsonElement?.asStr(): String? =
+        (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
+
+    private fun JsonObject.arr(key: String): JsonArray? = this[key] as? JsonArray
+
+    private fun JsonObject.firstStrInArray(key: String): String? =
+        arr(key)?.firstNotNullOfOrNull { it.asStr()?.takeIf { s -> s.isNotBlank() } }
+
     private fun JsonObject.str(key: String): String? =
-        this[key]?.jsonPrimitive?.takeIf { it.isString }?.content
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     private fun JsonObject.int(key: String): Int? =
-        this[key]?.jsonPrimitive?.intOrNull
+        (this[key] as? JsonPrimitive)?.intOrNull
 
     private fun JsonObject.long(key: String): Long? =
-        this[key]?.jsonPrimitive?.longOrNull
+        (this[key] as? JsonPrimitive)?.longOrNull
 
     private fun JsonObject.float(key: String): Float? =
-        this[key]?.jsonPrimitive?.floatOrNull ?: this[key]?.jsonPrimitive?.doubleOrNull?.toFloat()
+        (this[key] as? JsonPrimitive)?.let { it.floatOrNull ?: it.doubleOrNull?.toFloat() }
 
     private fun JsonObject.bool(key: String): Boolean? =
-        this[key]?.jsonPrimitive?.booleanOrNull
+        (this[key] as? JsonPrimitive)?.booleanOrNull
 }
