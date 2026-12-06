@@ -243,14 +243,15 @@ fn parse_rpu_direct_impl(
     }
 
     let raw_rpu = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut meta = [0.0f32; 28];
+    let mut meta = [0.0f32; 31];
+    let write_meta_len = meta_cap.min(31);
     let mut flags = [0i32; 12];
     let write_flags_len = flags_cap.min(12);
 
     let status = dovi::parse_rpu_with_callback_for_session(
         session_handle,
         raw_rpu,
-        &mut meta,
+        &mut meta[..write_meta_len],
         &mut flags[..write_flags_len],
         |lut_rgb, mmr_opt| {
             if env
@@ -274,7 +275,10 @@ fn parse_rpu_direct_impl(
         return status;
     }
 
-    if env.set_float_array_region(meta_out_floats, 0, &meta).is_err() {
+    if env
+        .set_float_array_region(meta_out_floats, 0, &meta[..write_meta_len])
+        .is_err()
+    {
         return -4;
     }
     if env

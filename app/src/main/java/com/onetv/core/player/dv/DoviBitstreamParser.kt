@@ -38,26 +38,61 @@ class DoviFrameMetadata(
     val sceneMaxPq: Int,                   // L1 dynamic max_pq [0..4095]
     val sceneAvgPq: Int,                   // L1 dynamic avg_pq [0..4095]
     val nonlinearColMajor: FloatArray = DoviColorMatrices.toColumnMajor(nonlinearMatrix),
-    val linearColMajor: FloatArray = DoviColorMatrices.toColumnMajor(linearMatrix)
+    val linearColMajor: FloatArray = DoviColorMatrices.toColumnMajor(linearMatrix),
+    val l6MaxMasteringNits: Float = 0f,    // Optional L6 MDCV max luminance (nits)
+    val l6MaxCllNits: Float = 0f,          // Optional L6 MaxCLL (nits)
+    val l6MaxFallNits: Float = 0f          // Optional L6 MaxFALL (nits)
 ) {
     /** Raw Level 1 scene peak luminance (for telemetry & unit test verification). */
-    val effectiveMaxNits: Float = DoviColorMatrices.pq12BitToNits(if (sceneMaxPq > 0) sceneMaxPq else sourceMaxPq)
-        .coerceIn(100f, 10000f)
+    val effectiveMaxNits: Float = when {
+        sceneMaxPq > 0 -> DoviColorMatrices.pq12BitToNits(sceneMaxPq)
+        l6MaxCllNits in 100f..10000f -> l6MaxCllNits
+        sourceMaxPq > 0 -> DoviColorMatrices.pq12BitToNits(sourceMaxPq)
+        l6MaxMasteringNits in 100f..10000f -> l6MaxMasteringNits
+        else -> 1000f
+    }.coerceIn(100f, 10000f)
+
+    /** Mastering display peak luminance from DM source_max_pq or L6 MDCV. */
+    val masterPeakNits: Float = when {
+        sourceMaxPq > 0 -> DoviColorMatrices.pq12BitToNits(sourceMaxPq)
+        l6MaxMasteringNits in 100f..10000f -> l6MaxMasteringNits
+        else -> 1000f
+    }.coerceIn(300f, 10000f)
 
     /**
-     * Stabilized tone-mapping peak luminance: prevents midtone brightness pumping ("突然变亮")
-     * when L1 sceneMaxPq drops near SDR target white (203 nits) in dim indoor shots.
-     * Precomputed once per frame via 4096-entry LUT (zero `Math.pow` on GLThread).
+     * Curve-aware stabilized tone-mapping peak luminance:
+     * - HDR10 output: tracks real L1 scene peak directly so scenes that fit within display peak pass through 1:1.
+     * - BT.2390 SDR (shaderId == 0): identity below the knee, so no midtone pumping; tracks true L1 down to
+     *   `max(targetPeak * 1.5, 350)` even on 4000-nit masters instead of locking at a 2480-nit floor.
+     * - Hable / Mobius / Reinhard SDR: curve shape scales with source peak, so applies a moderate anti-pumping
+     *   floor (`max(min(master * 0.45, 900), 480)`) while still tracking bright scenes dynamically.
      */
-    val stabilizedTonemapPeakNits: Float = run {
-        val masterNits = DoviColorMatrices.pq12BitToNits(if (sourceMaxPq > 0) sourceMaxPq else 3079)
-            .coerceIn(400f, 10000f)
-        val safeFloor = max(masterNits * 0.62f, 600f)
-        max(effectiveMaxNits, safeFloor).coerceIn(400f, 10000f)
+    fun stabilizedPeakForPipeline(
+        tonemapCurveId: Int,
+        targetPeakNits: Float,
+        outputHdr10: Boolean
+    ): Float {
+        if (outputHdr10) {
+            return effectiveMaxNits.coerceIn(100f, 10000f)
+        }
+        return if (tonemapCurveId == 0) {
+            val btFloor = max(targetPeakNits * 1.5f, 350f)
+            max(effectiveMaxNits, btFloor).coerceIn(350f, 10000f)
+        } else {
+            val curveFloor = max(minOf(masterPeakNits * 0.45f, 900f), 480f)
+            max(effectiveMaxNits, curveFloor).coerceIn(480f, 10000f)
+        }
     }
 
-    val effectiveAvgNits: Float = DoviColorMatrices.pq12BitToNits(if (sceneAvgPq > 0) sceneAvgPq else 2048)
-        .coerceIn(10f, 4000f)
+    /** Default BT.2390 SDR stabilized peak luminance (kept for backward compatibility). */
+    val stabilizedTonemapPeakNits: Float
+        get() = stabilizedPeakForPipeline(tonemapCurveId = 0, targetPeakNits = 203f, outputHdr10 = false)
+
+    val effectiveAvgNits: Float = when {
+        sceneAvgPq > 0 -> DoviColorMatrices.pq12BitToNits(sceneAvgPq)
+        l6MaxFallNits in 10f..4000f -> l6MaxFallNits
+        else -> 28f
+    }.coerceIn(2f, 4000f)
 
     companion object {
         val NO_MMR_FLAGS = intArrayOf(0, 0, 0)
@@ -681,7 +716,7 @@ class DoviRpuSessionParser {
     private val dmRgbToLmsScratch = FloatArray(9)
     private val nativeLutScratch = FloatArray(DoviColorMatrices.LUT_SIZE * 3)
     private val nativeMmrScratch = FloatArray(DoviColorMatrices.MMR_FLOATS)
-    private val nativeMetaScratch = FloatArray(28)
+    private val nativeMetaScratch = FloatArray(31)
     private val nativeFlagsScratch = IntArray(12)
     private var nativeLastLutRef: FloatArray = DoviColorMatrices.IDENTITY_LUT
     private var nativeLastMmrRef: FloatArray? = null
@@ -845,7 +880,10 @@ class DoviRpuSessionParser {
             sceneMaxPq = nativeMetaScratch[24].toInt(),
             sceneAvgPq = nativeMetaScratch[25].toInt(),
             nonlinearColMajor = nlCol,
-            linearColMajor = linCol
+            linearColMajor = linCol,
+            l6MaxMasteringNits = nativeMetaScratch[28],
+            l6MaxCllNits = nativeMetaScratch[29],
+            l6MaxFallNits = nativeMetaScratch[30]
         ).also { lastValidMetadata = it }
     }
 
@@ -941,6 +979,9 @@ class DoviRpuSessionParser {
             var sceneMinPq = lastValidMetadata.sceneMinPq
             var sceneMaxPq = lastValidMetadata.sceneMaxPq
             var sceneAvgPq = lastValidMetadata.sceneAvgPq
+            var l6MaxMastering = lastValidMetadata.l6MaxMasteringNits
+            var l6MaxCll = lastValidMetadata.l6MaxCllNits
+            var l6MaxFall = lastValidMetadata.l6MaxFallNits
             var sceneRefresh = false
 
             val minDmBits = if (seqCompressedDmData) 12 else 200
@@ -956,6 +997,9 @@ class DoviRpuSessionParser {
                     sceneMinPq = dmParsed.sceneMinPq
                     sceneMaxPq = dmParsed.sceneMaxPq
                     sceneAvgPq = dmParsed.sceneAvgPq
+                    l6MaxMastering = dmParsed.l6MaxMasteringNits
+                    l6MaxCll = dmParsed.l6MaxCllNits
+                    l6MaxFall = dmParsed.l6MaxFallNits
                     sceneRefresh = dmParsed.sceneRefreshFlag
                 }
             }
@@ -987,7 +1031,10 @@ class DoviRpuSessionParser {
                 sceneMaxPq = sceneMaxPq,
                 sceneAvgPq = sceneAvgPq,
                 nonlinearColMajor = reusedNlCol,
-                linearColMajor = reusedLinCol
+                linearColMajor = reusedLinCol,
+                l6MaxMasteringNits = l6MaxMastering,
+                l6MaxCllNits = l6MaxCll,
+                l6MaxFallNits = l6MaxFall
             ).also { lastValidMetadata = it }
         }.getOrElse {
             copyWithPts(lastValidMetadata, ptsUs)
@@ -1014,7 +1061,10 @@ class DoviRpuSessionParser {
             sceneMaxPq = src.sceneMaxPq,
             sceneAvgPq = src.sceneAvgPq,
             nonlinearColMajor = src.nonlinearColMajor,
-            linearColMajor = src.linearColMajor
+            linearColMajor = src.linearColMajor,
+            l6MaxMasteringNits = src.l6MaxMasteringNits,
+            l6MaxCllNits = src.l6MaxCllNits,
+            l6MaxFallNits = src.l6MaxFallNits
         )
     }
 
@@ -1184,7 +1234,8 @@ class DoviRpuSessionParser {
                     xp *= x
                 }
                 val clamped = y.coerceIn(0f, 1f)
-                if (abs(clamped - x) > 0.004f) {
+                // Strict < 0.5 of a 10-bit step so subtle RPU reshaping polynomials are never skipped
+                if (abs(clamped - x) > 0.0004f) {
                     isApproxIdentity = false
                 }
                 lut[idx * 3 + cmp] = clamped
@@ -1217,11 +1268,19 @@ class DoviRpuSessionParser {
                     val pFloat = chBaseFloat + (3 + p * 7) * 4
                     if (pSrc[0] < 1f) {
                         val polyC = allPolyCoeffs[cmp].getOrNull(p)
+                        val c0 = polyC?.getOrElse(0) { 0f } ?: 0f
+                        val c1 = polyC?.getOrElse(1) { 1f } ?: 1f
+                        val c2 = polyC?.getOrElse(2) { 0f } ?: 0f
+                        val hasQuad = abs(c2) > 1e-7f
                         row[pFloat + 0] = 1f
-                        row[pFloat + 1] = 1f
-                        row[pFloat + 2] = polyC?.getOrElse(0) { 0f } ?: 0f
-                        val dstOrd = pFloat + 4
-                        row[dstOrd + cmp] = polyC?.getOrElse(1) { 1f } ?: 1f
+                        row[pFloat + 1] = if (hasQuad) 2f else 1f
+                        row[pFloat + 2] = c0
+                        val dstOrd1 = pFloat + 4
+                        row[dstOrd1 + cmp] = c1
+                        if (hasQuad) {
+                            val dstOrd2 = pFloat + 12
+                            row[dstOrd2 + cmp] = c2
+                        }
                         continue
                     }
                     row[pFloat + 0] = 1f
@@ -1285,7 +1344,10 @@ class DoviRpuSessionParser {
         val sourceMaxPq: Int,
         val sceneMinPq: Int,
         val sceneMaxPq: Int,
-        val sceneAvgPq: Int
+        val sceneAvgPq: Int,
+        val l6MaxMasteringNits: Float = 0f,
+        val l6MaxCllNits: Float = 0f,
+        val l6MaxFallNits: Float = 0f
     )
 
     private fun parseDmMetadata(br: RbspBitReader, compressed: Boolean): DmParsedData? {
@@ -1364,6 +1426,9 @@ class DoviRpuSessionParser {
         var l1Min = if (compressed) prev.sceneMinPq else sourceMinPq
         var l1Max = if (compressed) prev.sceneMaxPq else sourceMaxPq
         var l1Avg = if (compressed) prev.sceneAvgPq else 2048
+        var l6MaxMastering = prev.l6MaxMasteringNits
+        var l6MaxCll = prev.l6MaxCllNits
+        var l6MaxFall = prev.l6MaxFallNits
 
         if (br.bitsRemaining() >= 8) {
             val numExtBlocks = br.readUe().coerceAtMost(32)
@@ -1382,6 +1447,19 @@ class DoviRpuSessionParser {
                     l1Max = br.readBits(12)
                     l1Avg = br.readBits(12)
                     val remainingExtBits = (extBitsTotal - 36).coerceAtLeast(0)
+                    for (skip in 0 until remainingExtBits) {
+                        if (br.bitsRemaining() <= 0) break
+                        br.readBit()
+                    }
+                } else if (extLevel == 6 && extLengthBytes >= 8 && br.bitsRemaining() >= 64) {
+                    val maxMdcv = br.readBits(16)
+                    br.readBits(16) // min_display_mastering_luminance
+                    val maxCll = br.readBits(16)
+                    val maxFall = br.readBits(16)
+                    if (maxMdcv in 100..10000) l6MaxMastering = maxMdcv.toFloat()
+                    if (maxCll in 100..10000) l6MaxCll = maxCll.toFloat()
+                    if (maxFall in 10..10000) l6MaxFall = maxFall.toFloat()
+                    val remainingExtBits = (extBitsTotal - 64).coerceAtLeast(0)
                     for (skip in 0 until remainingExtBits) {
                         if (br.bitsRemaining() <= 0) break
                         br.readBit()
@@ -1405,7 +1483,10 @@ class DoviRpuSessionParser {
             sourceMaxPq = sourceMaxPq,
             sceneMinPq = l1Min,
             sceneMaxPq = l1Max,
-            sceneAvgPq = l1Avg
+            sceneAvgPq = l1Avg,
+            l6MaxMasteringNits = l6MaxMastering,
+            l6MaxCllNits = l6MaxCll,
+            l6MaxFallNits = l6MaxFall
         )
     }
 }

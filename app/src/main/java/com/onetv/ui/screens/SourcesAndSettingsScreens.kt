@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -38,6 +39,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -63,8 +65,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.onetv.core.update.UpdateStatus
 import com.onetv.model.AudioPassthroughMode
+import com.onetv.model.AutoFrameRateMode
 import com.onetv.model.MediaServerConfig
 import com.onetv.model.PlayerSettings
 import com.onetv.model.ServerType
@@ -76,6 +80,7 @@ import com.onetv.ui.common.UiPresets
 import com.onetv.ui.components.SpecBadgePill
 import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.TvFocusableBox
+import com.onetv.ui.components.tvHorizontalScrollEdgeFade
 import com.onetv.ui.theme.OneTvColors
 import java.util.UUID
 
@@ -88,9 +93,11 @@ import java.util.UUID
 fun SourcesManagementScreen(
     viewModel: MainViewModel,
     topNavFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    topNavHasFocus: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     val servers by viewModel.settingsStore.servers.collectAsState()
     val latencies by viewModel.serverLatenciesMs.collectAsState()
     val localEntryFocus = remember { FocusRequester() }
@@ -113,9 +120,18 @@ fun SourcesManagementScreen(
     val narrow = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 900
     var editorOpen by remember { mutableStateOf(false) }
     val firstRightEditorFocus = if (narrow && editorOpen) entryFocus else localEditorFocus
-    val sourceListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val sourceListState = rememberLazyListState()
+    val editorListState = rememberLazyListState()
     val restoreServer = remember { FocusRequester() }
     var restoreLeft by remember { mutableStateOf(false) }
+    BackHandler(enabled = !topNavHasFocus && topNavFocusRequester != null) {
+        coroutineScope.launch {
+            runCatching { sourceListState.scrollToItem(0, 0) }
+            runCatching { editorListState.scrollToItem(0, 0) }
+            withFrameNanos { }
+            requestFocusSafely(topNavFocusRequester)
+        }
+    }
     BackHandler(enabled = narrow && editorOpen) { editorOpen = false; restoreLeft = true }
     LaunchedEffect(narrow, editorOpen) {
         if (narrow && editorOpen) requestFocusSafely(firstRightEditorFocus)
@@ -210,6 +226,7 @@ fun SourcesManagementScreen(
             LazyColumn(
                 state = sourceListState,
                 modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (servers.isEmpty()) {
@@ -337,6 +354,7 @@ fun SourcesManagementScreen(
 
         // Right Column: Server Editor / Creator + Direct Stream Launcher
         if (!narrow || editorOpen) LazyColumn(
+            state = editorListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
@@ -628,9 +646,12 @@ private enum class SettingsSection(val title: String, val subtitle: String) {
 fun DecoderSettingsScreen(
     viewModel: MainViewModel,
     topNavFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    topNavHasFocus: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val settingsListState = rememberLazyListState()
     val settings by viewModel.settingsStore.settings.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val hwCaps by viewModel.playerController.hardwareCapsFlow.collectAsState()
@@ -649,6 +670,13 @@ fun DecoderSettingsScreen(
     var restoreCategory by remember { mutableStateOf(false) }
     var advanced by remember { mutableStateOf(false) }
     val panelBack = activeCategoryFocus
+    BackHandler(enabled = !topNavHasFocus && topNavFocusRequester != null) {
+        coroutineScope.launch {
+            runCatching { settingsListState.scrollToItem(0, 0) }
+            withFrameNanos { }
+            requestFocusSafely(topNavFocusRequester)
+        }
+    }
     BackHandler(enabled = narrow && panelOpen) { panelOpen = false; restoreCategory = true }
     LaunchedEffect(narrow, panelOpen) {
         if (narrow && panelOpen) requestFocusSafely(panelBack)
@@ -730,13 +758,13 @@ fun DecoderSettingsScreen(
 
         // Right Structured Settings List
         if (!narrow || panelOpen) LazyColumn(
+            state = settingsListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color(0xFF121216))
                 .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(18.dp))
-                .padding(26.dp)
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionLeft) {
                         if (!focusManager.moveFocus(FocusDirection.Left)) {
@@ -745,6 +773,7 @@ fun DecoderSettingsScreen(
                         true
                     } else false
                 },
+            contentPadding = PaddingValues(26.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             if (narrow) item { TvActionButton("返回分类", focusRequester = panelBack, onClick = { panelOpen = false; restoreCategory = true }) }
@@ -768,7 +797,15 @@ fun DecoderSettingsScreen(
                             title = "杜比视界与 HDR 模式",
                             description = "当前：${settings.dvColorMode.label}"
                         ) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 itemsIndexed(visibleModes, key = { _, (mode, _) -> mode.name }) { idx, (mode, label) ->
                                     val isSelected = settings.dvColorMode == mode
                                     TvActionButton(
@@ -798,7 +835,8 @@ fun DecoderSettingsScreen(
                                         tonemapCurve = defaults.tonemapCurve,
                                         toneExposureGain = defaults.toneExposureGain,
                                         sdrTargetPeakNits = defaults.sdrTargetPeakNits,
-                                        detailEnhancement = defaults.detailEnhancement
+                                        detailEnhancement = defaults.detailEnhancement,
+                                        autoFrameRateMode = defaults.autoFrameRateMode
                                     )
                                 }
                             })
@@ -806,7 +844,15 @@ fun DecoderSettingsScreen(
                     }
                     if (advanced) item {
                         SettingGroupBlock("色调映射曲线", "GPU 映射") {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(TonemapCurve.entries, key = { it.name }) { curve ->
                                     TvActionButton(
                                         curve.label,
@@ -820,7 +866,15 @@ fun DecoderSettingsScreen(
                     }
                     if (advanced) item {
                         SettingGroupBlock("SDR 目标峰值亮度", "当前 ${settings.sdrTargetPeakNits.toInt()} nits") {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(UiPresets.SDR_TARGET_NITS_PRESETS, key = { it.toInt() }) { nits ->
                                     TvActionButton(
                                         "${nits.toInt()} nits",
@@ -837,7 +891,15 @@ fun DecoderSettingsScreen(
                             title = "GPU 映射画面曝光",
                             description = "仅在使用 SDR 映射或无杜比授权盒子播放 P5 时生效；原生直通画质由电视原厂校准"
                         ) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(UiPresets.EXPOSURE_PRESETS_DETAILED, key = { it.second }) { (gain, label) ->
                                     TvActionButton(
                                         text = label,
@@ -852,12 +914,48 @@ fun DecoderSettingsScreen(
                         }
                     }
 
+                    if (advanced) item {
+                        SettingGroupBlock(
+                            title = "刷新率匹配 (AFR / 高刷适配)",
+                            description = "自动将 24/25/50/60fps 片源匹配到电视整倍刷新率（如 120Hz/100Hz/50Hz/24Hz）；「自动无缝」零黑屏，「强制匹配」适合 HDMI 2.0 电视消除 25fps/24fps 拉帧抖动"
+                        ) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                items(AutoFrameRateMode.entries, key = { it.name }) { mode ->
+                                    TvActionButton(
+                                        text = mode.label,
+                                        compact = true,
+                                        isSelected = settings.autoFrameRateMode == mode,
+                                        onClick = {
+                                            viewModel.updatePlayerSettings { it.copy(autoFrameRateMode = mode) }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         SettingGroupBlock(
                             title = "音频输出",
                             description = "默认「电视扬声器」全电视通用防静音；连回音壁/功放选源码直通，连接蓝牙耳机或异常时自动安全回落立体声"
                         ) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(UiPresets.CORE_AUDIO_MODES, key = { it.name }) { mode ->
                                     val selected = settings.audioOutputMode == mode ||
                                         (mode == AudioPassthroughMode.AUTO_HDMI && settings.audioOutputMode == AudioPassthroughMode.FORCE_PASSTHROUGH)
@@ -881,7 +979,15 @@ fun DecoderSettingsScreen(
                             title = "画面边缘安全区（防电视过扫描裁切）",
                             description = "若电视右上角时间或边缘文字被屏幕边框裁切，调至 2%–4% 即可完整收入可视区（不影响视频全屏）"
                         ) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val rowState = rememberLazyListState()
+                            LazyRow(
+                                state = rowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 14.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 items(UiPresets.OVERSCAN_OPTIONS, key = { it.first }) { (pct, label) ->
                                     TvActionButton(
                                         text = label,

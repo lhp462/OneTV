@@ -5,7 +5,6 @@ plugins {
     id("com.android.application")
     kotlin("android")
     id("org.jetbrains.kotlin.plugin.compose")
-    id("org.jetbrains.compose")
     kotlin("plugin.serialization")
 }
 
@@ -18,8 +17,8 @@ android {
         applicationId = "com.onetv.player"
         minSdk = 26
         targetSdk = 36
-        versionCode = 244
-        versionName = "2.4.4"
+        versionCode = 245
+        versionName = "2.4.5"
 
         // Package only real Android TV ARM ABIs matching libonetv_dovi.so (strips ~2.95 MB unused x86/x86_64 FFmpeg .so)
         ndk {
@@ -111,10 +110,13 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
 
-    implementation(compose.ui)
-    implementation(compose.foundation)
-    implementation(compose.material3)
-    implementation(compose.runtime)
+    // AndroidX Compose BOM 2025.02.00 -> Compose UI/Foundation 1.7.8 (fixes LazyLayoutBeyondBounds / TwoDimensionalFocusSearch isAttached crash!)
+    val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.runtime:runtime")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

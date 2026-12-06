@@ -21,8 +21,12 @@ data class ActiveDvTelemetry(
     val hdr10MaxCllNits: Float = 0f,
     val hdr10MaxFallNits: Float = 0f,
     val hdr10MasteringMaxNits: Float = 0f,
+    val displayRefreshRateHz: Float = 0f,
+    val displaySameResModeCount: Int = 1,
     val glExtYuvTargetActive: Boolean = false,
     val gl10BitHdrSurfaceActive: Boolean = false,
+    val glLutFormatTag: String = "RGB10_A2",
+    val hdr10DynamicPeakActive: Boolean = false,
     val rustNativeCoreActive: Boolean = NativeDoviBridge.isNativeAvailable,
     val videoMimeIn: String = "",
     val videoMimeOut: String = "",
@@ -81,10 +85,13 @@ class DoviSessionBridge(
             settings = playerSettings,
             frameRate = hintFrameRate
         )
+        val prev = _telemetry.value
         _telemetry.value = ActiveDvTelemetry(
             streamDetectedRange = hintRange,
             detectedDvProfile = hintDvProfile,
-            activeStrategy = initialStrategy
+            activeStrategy = initialStrategy,
+            displayRefreshRateHz = prev.displayRefreshRateHz,
+            displaySameResModeCount = prev.displaySameResModeCount
         )
     }
 
@@ -104,16 +111,24 @@ class DoviSessionBridge(
     @Volatile
     private var lastDisplayedLumReportMs: Long = 0L
 
-    fun reportDisplayedSceneLuminance(maxNits: Float, avgNits: Float) {
+    fun reportDisplayedSceneLuminance(
+        maxNits: Float,
+        avgNits: Float,
+        fromGpuPeakDetector: Boolean = false
+    ) {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastDisplayedLumReportMs < 500L) return
         lastDisplayedLumReportMs = now
         val cur = _telemetry.value
-        if (abs(cur.currentSceneMaxNits - maxNits) >= 1f || abs(cur.currentSceneAvgNits - avgNits) >= 1f) {
+        if (abs(cur.currentSceneMaxNits - maxNits) >= 1f ||
+            abs(cur.currentSceneAvgNits - avgNits) >= 1f ||
+            cur.hdr10DynamicPeakActive != fromGpuPeakDetector
+        ) {
             updateTelemetry {
                 it.copy(
                     currentSceneMaxNits = maxNits,
-                    currentSceneAvgNits = avgNits
+                    currentSceneAvgNits = avgNits,
+                    hdr10DynamicPeakActive = fromGpuPeakDetector
                 )
             }
         }
@@ -141,6 +156,17 @@ class DoviSessionBridge(
             ringBuffer[ringWriteIdx] = metadata
             ringWriteIdx = (ringWriteIdx + 1) and (ringCapacity - 1)
             if (ringPopulatedCount < ringCapacity) ringPopulatedCount++
+        }
+        if ((metadata.l6MaxMasteringNits > 0f || metadata.l6MaxCllNits > 0f) &&
+            (hdr10StaticMeta == null || hdr10StaticMeta?.maxCllNits == 0f)
+        ) {
+            updateHdr10StaticMetadata(
+                Hdr10StaticMetadata(
+                    maxMasteringNits = metadata.l6MaxMasteringNits,
+                    maxCllNits = metadata.l6MaxCllNits,
+                    maxFallNits = metadata.l6MaxFallNits
+                )
+            )
         }
         if (totalParsedCount == 1L || totalParsedCount % 48L == 0L) {
             updateTelemetry { cur ->

@@ -331,8 +331,15 @@ enum class GpuSamplerMode(val label: String) {
 @Serializable
 enum class DetailEnhancementLevel(val label: String, val casStrength: Float) {
     OFF("关闭", 0.0f),
-    STANDARD("标准", 0.115f),
-    VIVID("清晰", 0.150f)
+    STANDARD("标准", 0.060f),
+    VIVID("清晰", 0.095f)
+}
+
+@Serializable
+enum class AutoFrameRateMode(val label: String) {
+    SEAMLESS("自动无缝"),
+    ALWAYS("强制匹配"),
+    OFF("关闭")
 }
 
 @Immutable
@@ -344,13 +351,14 @@ data class PlayerSettings(
     val gpuSamplerMode: GpuSamplerMode = GpuSamplerMode.AUTO,
     val swapUvChroma: Boolean = false,
     val maliPerformanceCap1080p: Boolean = true,
-    val pictureBrightnessBoost: Float = 1.25f,
     val toneExposureGain: Float = 1.00f,
     val sdrTargetPeakNits: Float = 203f,
-    val hdrTargetPeakNits: Float = 1000f,
+    /** 0f = 自动跟随显示面板 EDID 峰值（钳位至 400..4000 nits，无上报时默认 1000 nits） */
+    val hdrTargetPeakNits: Float = 0f,
     val saturation: Float = 1.0f,
     val contrast: Float = 1.0f,
     val detailEnhancement: DetailEnhancementLevel = DetailEnhancementLevel.STANDARD,
+    val autoFrameRateMode: AutoFrameRateMode = AutoFrameRateMode.SEAMLESS,
     val preferHardwareDecode: Boolean = true,
     val audioOutputMode: AudioPassthroughMode = AudioPassthroughMode.PCM_DECODE,
     val audioBoostPercent: Int = 100,

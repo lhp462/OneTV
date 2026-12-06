@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -42,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,13 +54,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -137,7 +143,7 @@ fun TvFocusableBox(
     var lastReportedFocus by remember { mutableStateOf(false) }
 
     val borderStroke = when {
-        isFocused && focusedBorderWidth > 0.dp -> BorderStroke(focusedBorderWidth, focusedBorderColor)
+        isFocused -> if (focusedBorderWidth > 0.dp) BorderStroke(focusedBorderWidth, focusedBorderColor) else null
         unfocusedBorderColor.alpha > 0f && unfocusedBorderWidth > 0.dp -> BorderStroke(unfocusedBorderWidth, unfocusedBorderColor)
         else -> null
     }
@@ -216,29 +222,31 @@ fun TvFocusableBox(
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-private fun Modifier.bringCardIntoViewOnFocus(
+fun Modifier.bringCardIntoViewOnFocus(
     cardFocused: Boolean,
-    extraTopDp: Dp,
-    extraBottomDp: Dp
+    extraTopDp: Dp = 10.dp,
+    extraBottomDp: Dp = 16.dp,
+    extraHorizontalDp: Dp = 34.dp
 ): Modifier = composed {
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     var cardSize by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current
     val extraTopPx = with(density) { extraTopDp.toPx() }
     val extraBottomPx = with(density) { extraBottomDp.toPx() }
+    val extraHorizontalPx = with(density) { extraHorizontalDp.toPx() }
 
     LaunchedEffect(cardFocused) {
         if (cardFocused) {
             withFrameNanos { }
             val rect = if (cardSize.width > 0 && cardSize.height > 0) {
                 Rect(
-                    left = 0f,
+                    left = -extraHorizontalPx,
                     top = -extraTopPx,
-                    right = cardSize.width.toFloat(),
+                    right = cardSize.width.toFloat() + extraHorizontalPx,
                     bottom = cardSize.height.toFloat() + extraBottomPx
                 )
             } else null
-            bringIntoViewRequester.bringIntoView(rect)
+            runCatching { bringIntoViewRequester.bringIntoView(rect) }
         }
     }
 
@@ -248,9 +256,130 @@ private fun Modifier.bringCardIntoViewOnFocus(
 }
 
 /**
+ * Smoothly fades the start/end edges of a horizontal LazyRow ONLY when more items exist
+ * in that direction, eliminating hard clip cuts while keeping focused edge items 100% crisp.
+ */
+fun Modifier.tvHorizontalScrollEdgeFade(
+    listState: LazyListState,
+    fadeWidth: Dp = 22.dp
+): Modifier = composed {
+    val showStartFade by remember(listState) {
+        derivedStateOf { listState.canScrollBackward }
+    }
+    val showEndFade by remember(listState) {
+        derivedStateOf { listState.canScrollForward }
+    }
+    val startAlphaState = animateFloatAsState(
+        targetValue = if (showStartFade) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "tv_h_edge_fade_start"
+    )
+    val endAlphaState = animateFloatAsState(
+        targetValue = if (showEndFade) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "tv_h_edge_fade_end"
+    )
+
+    this
+        .graphicsLayer {
+            compositingStrategy = if (startAlphaState.value > 0.005f || endAlphaState.value > 0.005f) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+        }
+        .drawWithContent {
+            drawContent()
+            val startAlpha = startAlphaState.value
+            val endAlpha = endAlphaState.value
+            val fadePx = fadeWidth.toPx().coerceAtMost(size.width * 0.2f)
+            if (fadePx > 1f) {
+                if (startAlpha > 0.005f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Black.copy(alpha = 1f - startAlpha),
+                                Color.Black
+                            ),
+                            startX = 0f,
+                            endX = fadePx
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(fadePx, size.height),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+                if (endAlpha > 0.005f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Black,
+                                Color.Black.copy(alpha = 1f - endAlpha)
+                            ),
+                            startX = size.width - fadePx,
+                            endX = size.width
+                        ),
+                        topLeft = Offset(size.width - fadePx, 0f),
+                        size = Size(fadePx, size.height),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+            }
+        }
+}
+
+/**
+ * Smoothly fades the top edge of a vertical LazyColumn beneath the floating top nav bar
+ * once scrolled downward, preventing section titles and cards from being sliced harshly.
+ */
+fun Modifier.tvTopScrollEdgeFade(
+    listState: LazyListState,
+    fadeHeight: Dp = 28.dp
+): Modifier = composed {
+    val showTopFade by remember(listState) {
+        derivedStateOf { listState.canScrollBackward }
+    }
+    val topAlphaState = animateFloatAsState(
+        targetValue = if (showTopFade) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "tv_v_edge_fade_top"
+    )
+
+    this
+        .graphicsLayer {
+            compositingStrategy = if (topAlphaState.value > 0.005f) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+        }
+        .drawWithContent {
+            drawContent()
+            val topAlpha = topAlphaState.value
+            val fadePx = fadeHeight.toPx().coerceAtMost(size.height * 0.15f)
+            if (topAlpha > 0.005f && fadePx > 1f) {
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Black.copy(alpha = 1f - topAlpha),
+                            Color.Black
+                        ),
+                        startY = 0f,
+                        endY = fadePx
+                    ),
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, fadePx),
+                    blendMode = BlendMode.DstIn
+                )
+            }
+        }
+}
+
+/**
  * Apple tvOS / Infuse style action pill:
- * - Focused: Crisp Solid White (#F4F4F5) fill with Deep Ink (#09090B) text.
- * - Primary (unfocused): Translucent warm ivory fill so primary CTA stands out softly.
+ * - Focused: Crisp Solid White (#F4F4F5) fill with Deep Ink (#09090B) text (EXCLUSIVE to actual focus!).
+ * - Primary (unfocused): Warm cinema-amber frosted glass pill with subtle gold rim so primary CTA
+ *   stands out clearly without EVER mimicking the solid-white focused state.
  * - Selected (unfocused): Frosted charcoal pill with subtle ring.
  * - Idle: Quiet smoked glass pill.
  */
@@ -266,25 +395,34 @@ fun TvActionButton(
     compact: Boolean = false
 ) {
     val bg = when {
-        isPrimary -> Color(0xE8F4F4F5)
+        isPrimary -> Color(0x28F59E0B)
         isSelected -> Color(0x2EFFFFFF)
         else -> Color(0x16FFFFFF)
     }
     val unfocusedBorder = when {
-        isPrimary -> Color.Transparent
+        isPrimary -> Color(0x8CF59E0B)
         isSelected -> Color(0x52FFFFFF)
         else -> Color(0x14FFFFFF)
     }
 
+    var btnFocused by remember { mutableStateOf(false) }
+
     TvFocusableBox(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.bringCardIntoViewOnFocus(
+            cardFocused = btnFocused,
+            extraTopDp = 4.dp,
+            extraBottomDp = 4.dp,
+            extraHorizontalDp = 18.dp
+        ),
         focusRequester = focusRequester,
+        onFocusStateChanged = { btnFocused = it },
         shape = RoundedCornerShape(50),
         focusScale = 1.04f,
         backgroundColor = bg,
         focusedBackgroundColor = OneTvColors.FocusFill,
         unfocusedBorderColor = unfocusedBorder,
+        unfocusedBorderWidth = if (isPrimary) 1.2.dp else 1.dp,
         focusedBorderColor = Color.White,
         focusedBorderWidth = 0.dp,
         contentPadding = if (compact) {
@@ -294,7 +432,8 @@ fun TvActionButton(
         }
     ) { isFocused ->
         val contentTint = when {
-            isFocused || isPrimary -> OneTvColors.FocusInk
+            isFocused -> OneTvColors.FocusInk
+            isPrimary -> Color(0xFFFEF3C7)
             isSelected -> Color.White
             else -> Color(0xFFE4E4E7)
         }
@@ -419,7 +558,12 @@ fun TvPosterCard(
     Column(
         modifier = modifier
             .width(width)
-            .bringCardIntoViewOnFocus(cardFocused, extraTopDp = 12.dp, extraBottomDp = 20.dp)
+            .bringCardIntoViewOnFocus(
+                cardFocused = cardFocused,
+                extraTopDp = 12.dp,
+                extraBottomDp = 20.dp,
+                extraHorizontalDp = 34.dp
+            )
             .padding(vertical = 6.dp)
     ) {
         TvFocusableBox(
@@ -620,7 +764,12 @@ fun TvLandscapeCard(
     Column(
         modifier = Modifier
             .width(width)
-            .bringCardIntoViewOnFocus(cardFocused, extraTopDp = 10.dp, extraBottomDp = 18.dp)
+            .bringCardIntoViewOnFocus(
+                cardFocused = cardFocused,
+                extraTopDp = 10.dp,
+                extraBottomDp = 18.dp,
+                extraHorizontalDp = 34.dp
+            )
             .padding(vertical = 6.dp)
     ) {
         TvFocusableBox(
@@ -892,21 +1041,31 @@ fun TvLibraryCoverCard(
 ) {
     var focused by remember { mutableStateOf(false) }
 
-    TvFocusableBox(
-        onClick = onClick,
-        focusRequester = focusRequester,
-        onFocusStateChanged = { focused = it },
-        shape = RoundedCornerShape(14.dp),
-        focusScale = 1.05f,
-        backgroundColor = Color(0xFF16161A),
-        focusedBackgroundColor = Color(0xFF202026),
-        unfocusedBorderColor = Color(0x16FFFFFF),
-        focusedBorderColor = Color.White,
-        focusedBorderWidth = 2.dp,
+    Box(
         modifier = Modifier
-            .width(width)
-            .aspectRatio(16f / 9f)
-    ) { _ ->
+            .bringCardIntoViewOnFocus(
+                cardFocused = focused,
+                extraTopDp = 10.dp,
+                extraBottomDp = 12.dp,
+                extraHorizontalDp = 34.dp
+            )
+            .padding(vertical = 4.dp)
+    ) {
+        TvFocusableBox(
+            onClick = onClick,
+            focusRequester = focusRequester,
+            onFocusStateChanged = { focused = it },
+            shape = RoundedCornerShape(14.dp),
+            focusScale = 1.05f,
+            backgroundColor = Color(0xFF16161A),
+            focusedBackgroundColor = Color(0xFF202026),
+            unfocusedBorderColor = Color(0x16FFFFFF),
+            focusedBorderColor = Color.White,
+            focusedBorderWidth = 2.dp,
+            modifier = Modifier
+                .width(width)
+                .aspectRatio(16f / 9f)
+        ) { _ ->
         Box(modifier = Modifier.fillMaxSize()) {
             val cover = library.imageUrl ?: library.backdropUrl
             if (!cover.isNullOrBlank()) {
@@ -1006,6 +1165,7 @@ fun TvLibraryCoverCard(
                 )
             }
         }
+    }
     }
 }
 

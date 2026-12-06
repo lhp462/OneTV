@@ -47,13 +47,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -101,9 +104,12 @@ import com.onetv.ui.components.TvLandscapeCard
 import com.onetv.ui.components.TvLibraryCoverCard
 import com.onetv.ui.components.TvPosterCard
 import com.onetv.ui.components.TvShimmerBlock
+import com.onetv.ui.components.tvHorizontalScrollEdgeFade
+import com.onetv.ui.components.tvTopScrollEdgeFade
 import com.onetv.ui.theme.OneTvColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 fun Modifier.escapeUpToTopNav(
     focusManager: FocusManager,
@@ -143,13 +149,15 @@ fun OneTvTopNavBar(
     onRefresh: () -> Unit,
     hasAppUpdate: Boolean = false,
     activeTabFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    onFocusPresenceChanged: ((Boolean) -> Unit)? = null
 ) {
     val focusManager = LocalFocusManager.current
     val compactNav = LocalConfiguration.current.screenWidthDp < 960
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .onFocusChanged { onFocusPresenceChanged?.invoke(it.hasFocus) }
             .background(
                 Brush.verticalGradient(
                     0.0f to Color(0xCC09090B),
@@ -413,14 +421,17 @@ fun HomeDashboardScreen(
     dashboard: HomeDashboardData,
     isLoading: Boolean,
     topNavFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    topNavHasFocus: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     val servers by viewModel.settingsStore.servers.collectAsState()
     val isMultiServer = servers.size > 1
     var ambientBackdropUrl by remember { mutableStateOf<String?>(null) }
     var heroIndex by remember { mutableIntStateOf(0) }
     var heroManualTick by remember { mutableIntStateOf(0) }
+    var resetToTopTick by remember { mutableIntStateOf(0) }
     val localPlayFocus = remember { FocusRequester() }
     val initialPlayFocus = contentEntryFocusRequester ?: localPlayFocus
     val savedItemFocus = remember { FocusRequester() }
@@ -431,6 +442,20 @@ fun HomeDashboardScreen(
         initialFirstVisibleItemIndex = viewModel.savedHomeScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.savedHomeScrollOffset
     )
+
+    BackHandler(enabled = !topNavHasFocus && topNavFocusRequester != null) {
+        ambientBackdropUrl = null
+        viewModel.savedHomeScrollIndex = 0
+        viewModel.savedHomeScrollOffset = 0
+        viewModel.savedHomeFocusKey = null
+        viewModel.savedHomeRowScrolls.clear()
+        resetToTopTick += 1
+        coroutineScope.launch {
+            runCatching { homeListState.scrollToItem(0, 0) }
+            withFrameNanos { }
+            requestFocusSafely(topNavFocusRequester)
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -489,7 +514,8 @@ fun HomeDashboardScreen(
                 state = homeListState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 74.dp),
+                    .padding(top = 74.dp)
+                    .tvTopScrollEdgeFade(homeListState, fadeHeight = 28.dp),
                 contentPadding = PaddingValues(top = 12.dp, bottom = 56.dp),
                 verticalArrangement = Arrangement.spacedBy(30.dp)
             ) {
@@ -529,10 +555,18 @@ fun HomeDashboardScreen(
                         val rowKey = "resume_shelf"
                         val savedPos = viewModel.savedHomeRowScrolls[rowKey]
                         val rowState = rememberLazyListState(savedPos?.first ?: 0, savedPos?.second ?: 0)
+                        LaunchedEffect(resetToTopTick) {
+                            if (resetToTopTick > 0) runCatching { rowState.scrollToItem(0, 0) }
+                        }
                         DisposableEffect(rowKey) {
                             onDispose {
-                                viewModel.savedHomeRowScrolls[rowKey] =
-                                    rowState.firstVisibleItemIndex to rowState.firstVisibleItemScrollOffset
+                                val saveIdx = rowState.firstVisibleItemIndex
+                                val saveOff = if (saveIdx == 0 && rowState.firstVisibleItemScrollOffset < 20) {
+                                    0
+                                } else {
+                                    rowState.firstVisibleItemScrollOffset
+                                }
+                                viewModel.savedHomeRowScrolls[rowKey] = saveIdx to saveOff
                             }
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -543,7 +577,11 @@ fun HomeDashboardScreen(
                             )
                             LazyRow(
                                 state = rowState,
-                                contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 38.dp)
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 22.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
                                 rowItemsIndexed(
@@ -579,17 +617,29 @@ fun HomeDashboardScreen(
                         val rowKey = "next_up_shelf"
                         val savedPos = viewModel.savedHomeRowScrolls[rowKey]
                         val rowState = rememberLazyListState(savedPos?.first ?: 0, savedPos?.second ?: 0)
+                        LaunchedEffect(resetToTopTick) {
+                            if (resetToTopTick > 0) runCatching { rowState.scrollToItem(0, 0) }
+                        }
                         DisposableEffect(rowKey) {
                             onDispose {
-                                viewModel.savedHomeRowScrolls[rowKey] =
-                                    rowState.firstVisibleItemIndex to rowState.firstVisibleItemScrollOffset
+                                val saveIdx = rowState.firstVisibleItemIndex
+                                val saveOff = if (saveIdx == 0 && rowState.firstVisibleItemScrollOffset < 20) {
+                                    0
+                                } else {
+                                    rowState.firstVisibleItemScrollOffset
+                                }
+                                viewModel.savedHomeRowScrolls[rowKey] = saveIdx to saveOff
                             }
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             SectionHeader(title = "待看新集")
                             LazyRow(
                                 state = rowState,
-                                contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 38.dp)
+                                    .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 22.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
                                 items(
@@ -623,10 +673,18 @@ fun HomeDashboardScreen(
                     val rowKey = "row_${row.library.serverId}_${row.library.id}"
                     val savedPos = viewModel.savedHomeRowScrolls[rowKey]
                     val rowState = rememberLazyListState(savedPos?.first ?: 0, savedPos?.second ?: 0)
+                    LaunchedEffect(resetToTopTick) {
+                        if (resetToTopTick > 0) runCatching { rowState.scrollToItem(0, 0) }
+                    }
                     DisposableEffect(rowKey) {
                         onDispose {
-                            viewModel.savedHomeRowScrolls[rowKey] =
-                                rowState.firstVisibleItemIndex to rowState.firstVisibleItemScrollOffset
+                            val saveIdx = rowState.firstVisibleItemIndex
+                            val saveOff = if (saveIdx == 0 && rowState.firstVisibleItemScrollOffset < 20) {
+                                0
+                            } else {
+                                rowState.firstVisibleItemScrollOffset
+                            }
+                            viewModel.savedHomeRowScrolls[rowKey] = saveIdx to saveOff
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -643,7 +701,11 @@ fun HomeDashboardScreen(
 
                         LazyRow(
                             state = rowState,
-                            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 38.dp)
+                                .tvHorizontalScrollEdgeFade(rowState, fadeWidth = 22.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
                             val isFirstShelf = attachEntryToFirstRow && dashboard.libraryRows.firstOrNull()?.library?.id == row.library.id
@@ -967,15 +1029,18 @@ fun LibrariesOverviewScreen(
     viewModel: MainViewModel,
     dashboard: HomeDashboardData,
     topNavFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    topNavHasFocus: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     val servers by viewModel.settingsStore.servers.collectAsState()
     val filterServerId by viewModel.resourceServerFilterId.collectAsState()
     val watchHistory by viewModel.resourceWatchHistory.collectAsState()
     val latencies by viewModel.serverLatenciesMs.collectAsState()
     val fallbackEntryFocus = remember { FocusRequester() }
     val entryFocus = contentEntryFocusRequester ?: fallbackEntryFocus
+    var resetToTopTick by remember { mutableIntStateOf(0) }
 
     val displayedGroups = remember(dashboard.serverGroups, filterServerId) {
         if (filterServerId == null) {
@@ -993,11 +1058,24 @@ fun LibrariesOverviewScreen(
     val entryOnEmptyScanBtn = !entryOnHistory && !entryOnFirstLibrary && servers.isEmpty()
     val entryOnAddServerBtn = !entryOnHistory && !entryOnFirstLibrary && servers.isNotEmpty()
 
+    val librariesListState = rememberLazyListState()
+
+    BackHandler(enabled = !topNavHasFocus && topNavFocusRequester != null) {
+        resetToTopTick += 1
+        coroutineScope.launch {
+            runCatching { librariesListState.scrollToItem(0, 0) }
+            withFrameNanos { }
+            requestFocusSafely(topNavFocusRequester)
+        }
+    }
+
     LazyColumn(
+        state = librariesListState,
         modifier = Modifier
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
             .padding(top = 74.dp)
+            .tvTopScrollEdgeFade(librariesListState, fadeHeight = 26.dp)
             .escapeUpToTopNav(focusManager, topNavFocusRequester),
         contentPadding = PaddingValues(top = 14.dp, bottom = 56.dp),
         verticalArrangement = Arrangement.spacedBy(28.dp)
@@ -1007,7 +1085,10 @@ fun LibrariesOverviewScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 48.dp)
+                    .padding(
+                        start = if (servers.size > 1) 42.dp else 48.dp,
+                        end = 48.dp
+                    )
                     .onKeyEvent { event ->
                         if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
                             if (!focusManager.moveFocus(FocusDirection.Down)) {
@@ -1020,10 +1101,14 @@ fun LibrariesOverviewScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (servers.size > 1) {
+                    val serverFilterRowState = rememberLazyListState()
                     LazyRow(
+                        state = serverFilterRowState,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(end = 14.dp),
+                            .padding(end = 14.dp)
+                            .tvHorizontalScrollEdgeFade(serverFilterRowState, fadeWidth = 14.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         item {
@@ -1100,8 +1185,17 @@ fun LibrariesOverviewScreen(
                         )
                     }
                 } else {
+                    val historyRowState = rememberLazyListState()
+                    LaunchedEffect(resetToTopTick) {
+                        if (resetToTopTick > 0) runCatching { historyRowState.scrollToItem(0, 0) }
+                    }
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                        state = historyRowState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 38.dp)
+                            .tvHorizontalScrollEdgeFade(historyRowState, fadeWidth = 22.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
                         rowItemsIndexed(
@@ -1221,8 +1315,17 @@ fun LibrariesOverviewScreen(
                         )
                     } else {
                         val isEntryGroup = entryOnFirstLibrary && group.server.id == firstNonEmptyLibGroupId
+                        val libRowState = rememberLazyListState()
+                        LaunchedEffect(resetToTopTick) {
+                            if (resetToTopTick > 0) runCatching { libRowState.scrollToItem(0, 0) }
+                        }
                         LazyRow(
-                            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 4.dp),
+                            state = libRowState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 38.dp)
+                                .tvHorizontalScrollEdgeFade(libRowState, fadeWidth = 22.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(18.dp)
                         ) {
                             rowItemsIndexed(group.libraries, key = { _, it -> "${group.server.id}_${it.id}" }) { idx, lib ->
@@ -1247,9 +1350,11 @@ fun LibraryCatalogGridScreen(
     library: MediaLibraryView,
     topBarPadding: Dp = 84.dp,
     topNavFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    topNavHasFocus: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     val items by viewModel.libraryCatalogItems.collectAsState()
     val totalCount by viewModel.libraryCatalogTotalCount.collectAsState()
     val hasMore by viewModel.libraryCatalogHasMore.collectAsState()
@@ -1274,6 +1379,24 @@ fun LibraryCatalogGridScreen(
         initialFirstVisibleItemIndex = viewModel.savedCatalogScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.savedCatalogScrollOffset
     )
+    val isCatalogScrolled by remember(gridState) {
+        derivedStateOf {
+            gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0
+        }
+    }
+
+    // When scrolled down in a long catalog grid, 1st Back jumps straight to Top Nav Bar and resets scroll to top!
+    BackHandler(enabled = !topNavHasFocus && isCatalogScrolled && topNavFocusRequester != null) {
+        pendingRestoreFocusKey = null
+        viewModel.savedCatalogScrollIndex = 0
+        viewModel.savedCatalogScrollOffset = 0
+        viewModel.savedCatalogFocusKey = null
+        coroutineScope.launch {
+            runCatching { gridState.scrollToItem(0, 0) }
+            withFrameNanos { }
+            requestFocusSafely(topNavFocusRequester)
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1332,13 +1455,13 @@ fun LibraryCatalogGridScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
-            .padding(top = topBarPadding, start = 48.dp, end = 48.dp)
+            .padding(top = topBarPadding)
             .escapeUpToTopNav(focusManager, topNavFocusRequester)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 6.dp)
+                .padding(start = 48.dp, end = 40.dp, top = 6.dp, bottom = 6.dp)
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
                         if (!focusManager.moveFocus(FocusDirection.Down)) {
@@ -1386,8 +1509,13 @@ fun LibraryCatalogGridScreen(
             }
 
             val isAsc = activeSortOrder == CatalogSortHelper.ORDER_ASC
+            val sortRowState = rememberLazyListState()
             LazyRow(
-                modifier = Modifier.weight(1f, fill = false),
+                state = sortRowState,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .tvHorizontalScrollEdgeFade(sortRowState, fadeWidth = 14.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 items(CatalogSortOption.entries, key = { it.queryKey }) { option ->
@@ -1426,7 +1554,7 @@ fun LibraryCatalogGridScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 6.dp)
+                    .padding(start = 48.dp, end = 48.dp, bottom = 6.dp)
                     .onKeyEvent { event ->
                         if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
                             if (!focusManager.moveFocus(FocusDirection.Down) && items.isNotEmpty()) {
@@ -1474,10 +1602,12 @@ fun LibraryCatalogGridScreen(
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = 148.dp),
-                contentPadding = PaddingValues(top = 10.dp, bottom = 84.dp),
+                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 84.dp),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 38.dp)
             ) {
                 itemsIndexed(
                     items = items,
@@ -1532,9 +1662,11 @@ fun LibraryCatalogGridScreen(
 fun GlobalSearchScreen(
     viewModel: MainViewModel,
     topNavFocusRequester: FocusRequester? = null,
-    contentEntryFocusRequester: FocusRequester? = null
+    contentEntryFocusRequester: FocusRequester? = null,
+    topNavHasFocus: Boolean = false
 ) {
     val focusManager = LocalFocusManager.current
+    val coroutineScope = rememberCoroutineScope()
     val query by viewModel.searchQuery.collectAsState()
     val serverFilterId by viewModel.searchServerFilterId.collectAsState()
     val servers by viewModel.settingsStore.servers.collectAsState()
@@ -1553,6 +1685,24 @@ fun GlobalSearchScreen(
     var resultsOpen by remember { mutableStateOf(pendingSearchRestoreKey != null || query.isNotBlank()) }
     var restorePad by remember { mutableStateOf(false) }
     val backToPad = keyAFocus
+
+    val searchGridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = viewModel.savedSearchScrollIndex,
+        initialFirstVisibleItemScrollOffset = viewModel.savedSearchScrollOffset
+    )
+
+    BackHandler(enabled = !topNavHasFocus && topNavFocusRequester != null) {
+        pendingSearchRestoreKey = null
+        viewModel.savedSearchScrollIndex = 0
+        viewModel.savedSearchScrollOffset = 0
+        viewModel.savedSearchFocusKey = null
+        coroutineScope.launch {
+            runCatching { searchGridState.scrollToItem(0, 0) }
+            withFrameNanos { }
+            requestFocusSafely(topNavFocusRequester)
+        }
+    }
+
     BackHandler(enabled = narrow && resultsOpen) { resultsOpen = false; restorePad = true }
     LaunchedEffect(narrow, resultsOpen) {
         if (narrow && resultsOpen) requestFocusSafely(backToPad)
@@ -1570,11 +1720,6 @@ fun GlobalSearchScreen(
             requestFocusSafely(systemInputFocus)
         }
     }
-
-    val searchGridState = rememberLazyGridState(
-        initialFirstVisibleItemIndex = viewModel.savedSearchScrollIndex,
-        initialFirstVisibleItemScrollOffset = viewModel.savedSearchScrollOffset
-    )
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1606,9 +1751,14 @@ fun GlobalSearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
-            .padding(top = 84.dp, start = 48.dp, end = 48.dp, bottom = 12.dp)
+            .padding(
+                top = 84.dp,
+                start = if (narrow) 38.dp else 48.dp,
+                end = 38.dp,
+                bottom = 12.dp
+            )
             .escapeUpToTopNav(focusManager, topNavFocusRequester),
-        horizontalArrangement = Arrangement.spacedBy(32.dp)
+        horizontalArrangement = Arrangement.spacedBy(22.dp)
     ) {
         // Left: Clean TV Remote Alphanumeric Pad
         if (!narrow || !resultsOpen) Column(
@@ -1746,9 +1896,19 @@ fun GlobalSearchScreen(
                     } else false
                 }
         ) {
-            if (narrow) TvActionButton("返回搜索", compact = true, focusRequester = backToPad, onClick = { resultsOpen = false; restorePad = true })
+            if (narrow) {
+                TvActionButton(
+                    text = "返回搜索",
+                    compact = true,
+                    focusRequester = backToPad,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    onClick = { resultsOpen = false; restorePad = true }
+                )
+            }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1760,7 +1920,13 @@ fun GlobalSearchScreen(
                 )
 
                 if (servers.size > 1) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val searchServerRowState = rememberLazyListState()
+                    LazyRow(
+                        state = searchServerRowState,
+                        modifier = Modifier.tvHorizontalScrollEdgeFade(searchServerRowState, fadeWidth = 12.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         item {
                             TvActionButton(
                                 text = "全部",
@@ -1789,6 +1955,7 @@ fun GlobalSearchScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
                     Row(
+                        modifier = Modifier.padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -1812,7 +1979,9 @@ fun GlobalSearchScreen(
                     if (recentSearches.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -1839,7 +2008,15 @@ fun GlobalSearchScreen(
                                     onClick = { viewModel.clearRecentSearches() }
                                 )
                             }
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val recentRowState = rememberLazyListState()
+                            LazyRow(
+                                state = recentRowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(recentRowState, fadeWidth = 16.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 rowItemsIndexed(recentSearches, key = { _, term -> "recent_$term" }) { idx, term ->
                                     TvActionButton(
                                         text = term,
@@ -1854,6 +2031,7 @@ fun GlobalSearchScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .padding(horizontal = 10.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(Color(0x10FFFFFF))
                                 .padding(24.dp)
@@ -1875,7 +2053,7 @@ fun GlobalSearchScreen(
                 LazyVerticalGrid(
                     state = searchGridState,
                     columns = GridCells.Adaptive(minSize = 146.dp),
-                    contentPadding = PaddingValues(top = 10.dp, bottom = 84.dp),
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 84.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     modifier = Modifier.fillMaxSize()

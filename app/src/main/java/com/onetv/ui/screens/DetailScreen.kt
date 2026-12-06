@@ -74,7 +74,9 @@ import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.TvFocusableBox
 import com.onetv.ui.components.TvLandscapeCard
 import com.onetv.ui.components.TvShimmerBlock
+import com.onetv.ui.components.bringCardIntoViewOnFocus
 import com.onetv.ui.components.formatDurationMs
+import com.onetv.ui.components.tvHorizontalScrollEdgeFade
 import com.onetv.ui.theme.OneTvColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -199,12 +201,14 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 28.dp),
+            contentPadding = PaddingValues(vertical = 28.dp),
             verticalArrangement = Arrangement.spacedBy(26.dp)
         ) {
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 48.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -243,8 +247,10 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(34.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 48.dp, end = 40.dp),
+                    horizontalArrangement = Arrangement.spacedBy(26.dp),
                     verticalAlignment = Alignment.Top
                 ) {
                     Box(
@@ -276,6 +282,12 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                         if (!item.logoUrl.isNullOrBlank()) {
                             val logoReq = remember(item.logoUrl) {
                                 ImageRequest.Builder(appCtx)
@@ -561,10 +573,19 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 onClick = { showSkipEditor = !showSkipEditor }
                             )
                         }
+                        }
 
                         if (item.mediaSources.size > 1) {
                             Spacer(Modifier.height(4.dp))
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val sourceRowState = rememberLazyListState()
+                            LazyRow(
+                                state = sourceRowState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .tvHorizontalScrollEdgeFade(sourceRowState, fadeWidth = 18.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 itemsIndexed(item.mediaSources, key = { idx, src -> "${idx}_${src.id}" }) { idx, src ->
                                     val sizeGb = if (src.sizeBytes > 0) {
                                         String.format(" · %.1f GB", src.sizeBytes / 1_073_741_824.0)
@@ -587,6 +608,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
                             Row(
                                 modifier = Modifier
+                                    .padding(horizontal = 8.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(Color(0xFF16161A))
                                     .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(12.dp))
@@ -620,8 +642,14 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
             if (item.type == MediaItemType.SERIES) {
                 if (state.seasons.isNotEmpty()) {
                     item {
+                        val seasonRowState = rememberLazyListState()
                         LazyRow(
-                            contentPadding = PaddingValues(vertical = 2.dp),
+                            state = seasonRowState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 40.dp)
+                                .tvHorizontalScrollEdgeFade(seasonRowState, fadeWidth = 18.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(state.seasons, key = { it.id }) { season ->
@@ -667,7 +695,9 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 48.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -735,7 +765,11 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             }
                             LazyRow(
                                 state = episodeListState,
-                                contentPadding = PaddingValues(vertical = 4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 38.dp)
+                                    .tvHorizontalScrollEdgeFade(episodeListState, fadeWidth = 22.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp)
                             ) {
                                 items(state.episodes, key = { it.id }, contentType = { "episode_card" }) { ep ->
@@ -782,14 +816,21 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
+                            modifier = Modifier.padding(horizontal = 48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text("演职员", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                             Text("点击任意影人可查看其参演作品", color = OneTvColors.TextMuted, fontSize = 12.sp)
                         }
+                        val castRowState = rememberLazyListState()
                         LazyRow(
-                            contentPadding = PaddingValues(vertical = 4.dp),
+                            state = castRowState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 38.dp)
+                                .tvHorizontalScrollEdgeFade(castRowState, fadeWidth = 22.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             itemsIndexed(
@@ -797,15 +838,24 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 key = { idx, p -> "${idx}_${p.id}_${p.type}" },
                                 contentType = { _, _ -> "cast_member" }
                             ) { _, person ->
+                                var castFocused by remember { mutableStateOf(false) }
                                 TvFocusableBox(
                                     onClick = { viewModel.searchByPerson(person.name, person.id, item.serverId) },
+                                    onFocusStateChanged = { castFocused = it },
                                     shape = RoundedCornerShape(14.dp),
                                     backgroundColor = Color(0x10FFFFFF),
                                     focusedBackgroundColor = Color(0x24FFFFFF),
                                     unfocusedBorderColor = Color.Transparent,
                                     focusedBorderColor = Color.White,
                                     contentPadding = PaddingValues(12.dp),
-                                    modifier = Modifier.width(120.dp)
+                                    modifier = Modifier
+                                        .width(120.dp)
+                                        .bringCardIntoViewOnFocus(
+                                            cardFocused = castFocused,
+                                            extraTopDp = 8.dp,
+                                            extraBottomDp = 8.dp,
+                                            extraHorizontalDp = 34.dp
+                                        )
                                 ) { isFocused ->
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,

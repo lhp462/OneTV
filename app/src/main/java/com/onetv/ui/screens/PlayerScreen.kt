@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -92,10 +93,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.text.Cue
 import com.onetv.core.player.AdaptivePlayerController
+import com.onetv.core.player.DisplayRefreshRateMatcher
 import com.onetv.core.player.PlaybackUiState
 import com.onetv.core.player.dv.AdaptiveDvGlSurfaceView
 import com.onetv.core.player.dv.DvPipelineStrategy
 import com.onetv.model.AudioPassthroughMode
+import com.onetv.model.AutoFrameRateMode
 import com.onetv.model.DetailEnhancementLevel
 import com.onetv.model.DvColorMode
 import com.onetv.model.DynamicRangeType
@@ -111,6 +114,7 @@ import com.onetv.ui.components.LiveWallClockText
 import com.onetv.ui.components.SpecBadgePill
 import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.formatDurationMs
+import com.onetv.ui.components.tvHorizontalScrollEdgeFade
 import com.onetv.ui.theme.OneTvColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -651,9 +655,11 @@ fun AdaptiveVideoPlayerScreen(
                     )
                 }
 
-                LaunchedEffect(uiState.frameRate, glSurfaceRef) {
-                    if (uiState.frameRate > 0f) {
-                        glSurfaceRef?.setVideoFrameRate(uiState.frameRate)
+                LaunchedEffect(uiState.frameRate, settings.autoFrameRateMode, glSurfaceRef) {
+                    val effectiveFps = uiState.frameRate.takeIf { it > 0f }
+                        ?: route.selectedSource.videoSpec.frameRate
+                    if (effectiveFps > 0f) {
+                        glSurfaceRef?.setVideoFrameRate(effectiveFps, settings.autoFrameRateMode)
                     }
                 }
 
@@ -728,9 +734,36 @@ fun AdaptiveVideoPlayerScreen(
                     }
                 }
 
+                var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+                LaunchedEffect(uiState.frameRate, settings.autoFrameRateMode, surfaceViewRef) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                        val surf = surfaceViewRef?.holder?.surface
+                        if (surf != null && surf.isValid) {
+                            val effectiveFps = uiState.frameRate.takeIf { it > 0f }
+                                ?: route.selectedSource.videoSpec.frameRate
+                            runCatching {
+                                if (settings.autoFrameRateMode == AutoFrameRateMode.ALWAYS && effectiveFps in 15f..240f) {
+                                    surf.setFrameRate(
+                                        effectiveFps,
+                                        android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                        android.view.Surface.CHANGE_FRAME_RATE_ALWAYS
+                                    )
+                                } else if (settings.autoFrameRateMode == AutoFrameRateMode.OFF) {
+                                    surf.setFrameRate(
+                                        0f,
+                                        android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                        android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 AndroidView(
                     factory = { ctx ->
                         SurfaceView(ctx).apply {
+                            surfaceViewRef = this
                             holder.addCallback(object : SurfaceHolder.Callback {
                                 override fun surfaceCreated(holder: SurfaceHolder) {
                                     controller.setGlFramePtsListener(null)
@@ -1140,8 +1173,13 @@ fun AdaptiveVideoPlayerScreen(
 
                     val isSeriesEpisode = route.episodePlaylist.size > 1 && route.currentEpisodeIndex >= 0
 
+                    val dockRowState = rememberLazyListState()
                     LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
+                        state = dockRowState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .tvHorizontalScrollEdgeFade(dockRowState, fadeWidth = 16.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -1604,7 +1642,13 @@ private fun DoviColorDrawerContent(
             )
         }
 
+        val colorModeRowState = rememberLazyListState()
         LazyRow(
+            state = colorModeRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(colorModeRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1629,7 +1673,13 @@ private fun DoviColorDrawerContent(
         }
 
         if (isGpuPipeline) {
+            val expRowState = rememberLazyListState()
             LazyRow(
+                state = expRowState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvHorizontalScrollEdgeFade(expRowState, fadeWidth = 16.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1666,7 +1716,13 @@ private fun DoviColorDrawerContent(
                 }
             }
 
+            val casRowState = rememberLazyListState()
             LazyRow(
+                state = casRowState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvHorizontalScrollEdgeFade(casRowState, fadeWidth = 16.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1708,7 +1764,15 @@ private fun AudioDrawerContent(
         if (uiState.audioTracks.isEmpty()) {
             Text("当前片源仅包含默认音轨", color = OneTvColors.TextMuted, fontSize = 13.sp)
         } else {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val audioTrackRowState = rememberLazyListState()
+            LazyRow(
+                state = audioTrackRowState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvHorizontalScrollEdgeFade(audioTrackRowState, fadeWidth = 16.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 itemsIndexed(
                     items = uiState.audioTracks,
                     key = { _, it -> "${it.groupIndex}_${it.trackIndex}_${it.id}" }
@@ -1724,7 +1788,13 @@ private fun AudioDrawerContent(
             }
         }
 
+        val audioOutRowState = rememberLazyListState()
         LazyRow(
+            state = audioOutRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(audioOutRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1748,7 +1818,13 @@ private fun AudioDrawerContent(
             }
         }
 
+        val audioSyncRowState = rememberLazyListState()
         LazyRow(
+            state = audioSyncRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(audioSyncRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1807,7 +1883,15 @@ private fun SubtitleDrawerContent(
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("字幕选择与同步调节", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         TvActionButton("扫码空投字幕", compact = true, onClick = { viewModel.setQrModalVisible(true) })
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val subTrackRowState = rememberLazyListState()
+        LazyRow(
+            state = subTrackRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(subTrackRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             item(key = "sub_off") {
                 TvActionButton(
                     text = "关闭字幕",
@@ -1831,7 +1915,13 @@ private fun SubtitleDrawerContent(
             }
         }
 
+        val subStyleRowState = rememberLazyListState()
         LazyRow(
+            state = subStyleRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(subStyleRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1905,9 +1995,16 @@ private fun SpeedAndAspectDrawerContent(
 ) {
     val controller = viewModel.playerController
     val uiState by controller.uiState.collectAsState()
+    val settings by viewModel.settingsStore.settings.collectAsState()
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val speedRowState = rememberLazyListState()
         LazyRow(
+            state = speedRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(speedRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1925,7 +2022,13 @@ private fun SpeedAndAspectDrawerContent(
             }
         }
 
+        val arRowState = rememberLazyListState()
         LazyRow(
+            state = arRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(arRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1941,6 +2044,31 @@ private fun SpeedAndAspectDrawerContent(
                 )
             }
         }
+
+        val afrRowState = rememberLazyListState()
+        LazyRow(
+            state = afrRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(afrRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item(key = "afr_label") {
+                Text("刷新率匹配", color = OneTvColors.TextMuted, fontSize = 12.sp)
+            }
+            itemsIndexed(AutoFrameRateMode.entries, key = { _, m -> m.name }) { _, mode ->
+                TvActionButton(
+                    text = mode.label,
+                    compact = true,
+                    isSelected = settings.autoFrameRateMode == mode,
+                    onClick = {
+                        viewModel.updatePlayerSettings { it.copy(autoFrameRateMode = mode) }
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -1952,7 +2080,15 @@ private fun ChaptersDrawerContent(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("章节快速跳转", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val chapterRowState = rememberLazyListState()
+        LazyRow(
+            state = chapterRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(chapterRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             itemsIndexed(
                 items = route.item.chapters,
                 key = { idx, ch -> "${idx}_${ch.startPositionMs}" }
@@ -1978,7 +2114,15 @@ private fun VersionsDrawerContent(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("切换片源版本", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val versionRowState = rememberLazyListState()
+        LazyRow(
+            state = versionRowState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(versionRowState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             itemsIndexed(
                 items = route.item.mediaSources,
                 key = { idx, src -> "${idx}_${src.id}" }
@@ -2049,6 +2193,10 @@ private fun EpisodesDrawerContent(
         }
         LazyRow(
             state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvHorizontalScrollEdgeFade(listState, fadeWidth = 16.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             itemsIndexed(route.episodePlaylist, key = { _, it -> it.id }) { idx, ep ->
@@ -2359,7 +2507,9 @@ private fun PlayerDiagnosticsOverlay(
             "渲染输出",
             if (useGlRenderer) {
                 val casTag = controller.sessionBridge.playerSettings.detailEnhancement.label
-                "GLES30 64×32 3D-LUT (EXT_YUV=${telemetry.glExtYuvTargetActive} · CAS=$casTag)"
+                val samplerTag = if (telemetry.glExtYuvTargetActive) "EXT_YUV" else "OES逆矩阵(画质降级)"
+                val lutTag = if (telemetry.glLutFormatTag == "8bit") "8bit(降级)" else telemetry.glLutFormatTag
+                "GLES30 65×33 3D-LUT ($lutTag · $samplerTag · CAS=$casTag)"
             } else {
                 "Hardware Overlay (SurfaceView 直通)"
             }
@@ -2371,7 +2521,13 @@ private fun PlayerDiagnosticsOverlay(
         if (telemetry.parsedRpuFrames > 0L) {
             DiagLine(
                 "RPU 动态元数据",
-                "${telemetry.parsedRpuFrames} 帧 | L1 Max=${telemetry.currentSceneMaxNits.toInt()} nits"
+                "${telemetry.parsedRpuFrames} 帧 | L1 Max=${telemetry.currentSceneMaxNits.toInt()} · Avg=${telemetry.currentSceneAvgNits.toInt()} nits"
+            )
+        } else if (telemetry.hdr10DynamicPeakActive && telemetry.currentSceneMaxNits > 0f) {
+            val cllSuffix = if (telemetry.hdr10MaxCllNits > 0f) " | MaxCLL=${telemetry.hdr10MaxCllNits.toInt()}" else ""
+            DiagLine(
+                "HDR10 动态峰值",
+                "GPU P99.5=${telemetry.currentSceneMaxNits.toInt()} · APL=${telemetry.currentSceneAvgNits.toInt()} nits$cllSuffix"
             )
         } else if (telemetry.hdr10MaxCllNits > 0f || telemetry.hdr10MasteringMaxNits > 0f) {
             val cllStr = if (telemetry.hdr10MaxCllNits > 0f) "${telemetry.hdr10MaxCllNits.toInt()}" else "-"
@@ -2391,10 +2547,22 @@ private fun PlayerDiagnosticsOverlay(
             String.format("%.1f Mbps", uiState.videoBitrateBps / 1_000_000.0)
         } else "自适应"
         val speedSuffix = if (netSpeed.isNotEmpty()) " | 网速 $netSpeed" else ""
+        val effectiveFps = uiState.frameRate.takeIf { it > 0f } ?: controller.sessionBridge.mediaHintFrameRate
         DiagLine(
             "视频流统计",
-            "${uiState.videoWidth}x${uiState.videoHeight} @ ${String.format("%.2f", uiState.frameRate)}fps | $mbps | 丢帧 $droppedFrames$speedSuffix"
+            "${uiState.videoWidth}x${uiState.videoHeight} @ ${String.format("%.2f", effectiveFps)}fps | $mbps | 丢帧 $droppedFrames$speedSuffix"
         )
+        if (telemetry.displayRefreshRateHz > 0f) {
+            DiagLine(
+                "屏幕刷新率",
+                DisplayRefreshRateMatcher.formatHudSummary(
+                    videoFps = effectiveFps,
+                    displayHz = telemetry.displayRefreshRateHz,
+                    sameResModeCount = telemetry.displaySameResModeCount,
+                    afrMode = controller.sessionBridge.playerSettings.autoFrameRateMode
+                )
+            )
+        }
         DiagLine("首帧 / 播放中缓冲", "${startupMs?.let { "${it} ms" } ?: "等待首帧"} · $rebuffers 次")
     }
 }

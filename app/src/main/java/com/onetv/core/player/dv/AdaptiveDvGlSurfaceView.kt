@@ -12,9 +12,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
+import com.onetv.model.AutoFrameRateMode
 import com.onetv.model.DynamicRangeType
 import com.onetv.model.GpuSamplerMode
 import com.onetv.model.VideoAspectMode
@@ -29,6 +31,7 @@ import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.egl.EGLSurface
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 
 class AdaptiveDvGlSurfaceView(
@@ -151,12 +154,14 @@ class AdaptiveDvGlSurfaceView(
     }
 
     private var lastAppliedFrameRate: Float = -1f
+    private var lastAppliedAfrMode: AutoFrameRateMode? = null
     private var pendingFrameRate: Float = 0f
+    private var pendingAfrMode: AutoFrameRateMode = AutoFrameRateMode.SEAMLESS
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         super.surfaceCreated(holder)
         if (pendingFrameRate > 0f) {
-            applyFrameRateToSurface(pendingFrameRate)
+            applyFrameRateToSurface(pendingFrameRate, pendingAfrMode)
         }
     }
 
@@ -165,19 +170,29 @@ class AdaptiveDvGlSurfaceView(
     }
 
     /**
-     * Automatically hints Android 11+ TV panels to switch seamlessly (no HDMI black screen)
-     * to a matching integer multiple of the video frame rate (23.976 / 24 / 25 / 50 / 59.94Hz).
+     * Hints Android 11+ TV & high-refresh-rate panels to match the video frame rate
+     * (23.976 / 24 / 25 / 50 / 59.94 / 60 / 120Hz) according to [afrMode].
      */
-    fun setVideoFrameRate(fps: Float) {
+    fun setVideoFrameRate(fps: Float, afrMode: AutoFrameRateMode = AutoFrameRateMode.SEAMLESS) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        val normalized = if (fps in 15f..120f) fps else 0f
+        val normalized = if (afrMode == AutoFrameRateMode.OFF) {
+            0f
+        } else if (fps in 15f..240f) {
+            fps
+        } else {
+            0f
+        }
         pendingFrameRate = normalized
-        applyFrameRateToSurface(normalized)
+        pendingAfrMode = afrMode
+        applyFrameRateToSurface(normalized, afrMode)
     }
 
-    private fun applyFrameRateToSurface(normalized: Float) {
+    private fun applyFrameRateToSurface(normalized: Float, afrMode: AutoFrameRateMode) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        if (lastAppliedFrameRate >= 0f && abs(normalized - lastAppliedFrameRate) < 0.05f) return
+        if (lastAppliedFrameRate >= 0f &&
+            lastAppliedAfrMode == afrMode &&
+            abs(normalized - lastAppliedFrameRate) < 0.05f
+        ) return
         runCatching {
             val surf = holder.surface ?: return
             if (!surf.isValid) return
@@ -187,11 +202,17 @@ class AdaptiveDvGlSurfaceView(
                 Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                surf.setFrameRate(normalized, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                val changeStrategy = if (afrMode == AutoFrameRateMode.ALWAYS && normalized > 0f) {
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                } else {
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                }
+                surf.setFrameRate(normalized, compat, changeStrategy)
             } else {
                 surf.setFrameRate(normalized, compat)
             }
             lastAppliedFrameRate = normalized
+            lastAppliedAfrMode = afrMode
         }
     }
 
@@ -202,7 +223,7 @@ class AdaptiveDvGlSurfaceView(
 
     override fun onDetachedFromWindow() {
         isDetached = true
-        setVideoFrameRate(0f)
+        setVideoFrameRate(0f, AutoFrameRateMode.OFF)
         mainHandler.removeCallbacksAndMessages(null)
         val detachedPair = glRenderer.takeOwnedSurfaceForRelease()
         val oldSurface = detachedPair.first
@@ -302,8 +323,8 @@ private class BakeShaderHandles(val programId: Int) {
     val uNonlinearMatLoc = GLES30.glGetUniformLocation(programId, "uNonlinearMat")
     val uLinearMatLoc = GLES30.glGetUniformLocation(programId, "uLinearMat")
     val uLmsToBt2020MatLoc = GLES30.glGetUniformLocation(programId, "uLmsToBt2020Mat")
-    val uBt2020ToBt709MatLoc = GLES30.glGetUniformLocation(programId, "uBt2020ToBt709Mat")
     val uSourceMaxNitsLoc = GLES30.glGetUniformLocation(programId, "uSourceMaxNits")
+    val uSceneAvgNitsLoc = GLES30.glGetUniformLocation(programId, "uSceneAvgNits")
     val uTargetPeakNitsLoc = GLES30.glGetUniformLocation(programId, "uTargetPeakNits")
     val uBrightnessBoostLoc = GLES30.glGetUniformLocation(programId, "uBrightnessBoost")
     val uSaturationLoc = GLES30.glGetUniformLocation(programId, "uSaturation")
@@ -321,8 +342,20 @@ private class VideoFastShaderHandles(
     val uPipelineModeLoc = GLES30.glGetUniformLocation(programId, "uPipelineMode")
     val uSwapChromaLoc = GLES30.glGetUniformLocation(programId, "uSwapChroma")
     val uDitherScaleLoc = GLES30.glGetUniformLocation(programId, "uDitherScale")
+    val uDitherOffsetLoc = GLES30.glGetUniformLocation(programId, "uDitherOffset")
     val uTexelStepLoc = GLES30.glGetUniformLocation(programId, "uTexelStep")
     val uCasSharpnessLoc = GLES30.glGetUniformLocation(programId, "uCasSharpness")
+}
+
+private class PeakProbeShaderHandles(
+    val programId: Int,
+    val isExtYuv: Boolean
+) {
+    val uTexMatrixLoc = GLES30.glGetUniformLocation(programId, "uTexMatrix")
+    val uScaleLoc = GLES30.glGetUniformLocation(programId, "uScale")
+    val uFrameTexLoc = GLES30.glGetUniformLocation(programId, "uFrameTex")
+    val uSwapChromaLoc = GLES30.glGetUniformLocation(programId, "uSwapChroma")
+    val uProbeStepLoc = GLES30.glGetUniformLocation(programId, "uProbeStep")
 }
 
 private class DoviGlShaderRenderer(
@@ -343,7 +376,25 @@ private class DoviGlShaderRenderer(
     private var videoQuadVboId: Int = 0
     private var bakeQuadVboId: Int = 0
     private var bakeFboReady: Boolean = false
+    private var supportsHalfFloatFbo: Boolean = false
+    private var activeLutFormatTag: String = "10bit"
     private val aspectScaleOut = floatArrayOf(1f, 1f)
+
+    // Async double-buffered PBO GPU peak & APL detector for static HDR10 streams (no RPU)
+    private var probeFboId: Int = 0
+    private var probeTexId: Int = 0
+    private val probePboIds = IntArray(2)
+    private val probePboHasData = BooleanArray(2)
+    private var probeWriteSlot: Int = 0
+    private var probeFrameCounter: Int = 0
+    private var probeReady: Boolean = false
+    private var probeMeasuredPeakNits: Float = 0f
+    private var probeMeasuredAvgNits: Float = 0f
+    private var probePrevAvgPq: Float = -1f
+    private var probeSceneCutPending: Boolean = false
+    private val probeHist = IntArray(256)
+    private var probeExtYuvProgram: PeakProbeShaderHandles? = null
+    private var probeOesProgram: PeakProbeShaderHandles? = null
 
     private var surfaceTexture: SurfaceTexture? = null
     private var decoderSurface: Surface? = null
@@ -363,6 +414,9 @@ private class DoviGlShaderRenderer(
     private var latchedPtsUs: Long = -1L
     private var cachedRpuMeta: DoviFrameMetadata? = null
     private var smoothedPeakNits: Float = 0f
+    private var smoothedAvgNits: Float = 0f
+    private var lastSmoothTimeNs: Long = 0L
+    private var ditherFrameCounter: Int = 0
 
     // Exact releaseTimeNs / mediaPtsNs -> (presentationTimeUs, releaseTimeNs) mapping table
     private val ptsMapCapacity = 64
@@ -385,7 +439,7 @@ private class DoviGlShaderRenderer(
     private var lastUploadedLutRef: FloatArray? = null
     private var lastUploadedMmrRef: FloatArray? = null
 
-    // Dirty-tracking state for 64x32x32 FBO-baked 3D LUT (re-baked ONLY on RPU / settings changes!)
+    // Dirty-tracking state for 65x33x33 FBO-baked 3D LUT (re-baked ONLY on RPU / peak / settings changes!)
     private var lutNeedsBake: Boolean = true
     private var bakedPipelineMode: Int = -1
     private var bakedLutRef: FloatArray? = null
@@ -396,6 +450,7 @@ private class DoviGlShaderRenderer(
     private var bakedOffset1: Float = Float.NaN
     private var bakedOffset2: Float = Float.NaN
     private var bakedPeakNits: Float = -100f
+    private var bakedAvgNits: Float = -100f
     private var bakedTargetNits: Float = -100f
     private var bakedBrightnessBoost: Float = -1f
     private var bakedTonemapCurve: Int = -1
@@ -446,7 +501,6 @@ private class DoviGlShaderRenderer(
         }
 
     private val lmsToBt2020ColMajor = DoviColorMatrices.toColumnMajor(DoviColorMatrices.LMS_HPE_TO_BT2020)
-    private val bt2020ToBt709ColMajor = DoviColorMatrices.toColumnMajor(DoviColorMatrices.BT2020_TO_BT709)
 
     fun notifyIncomingFramePts(ptsUs: Long, releaseTimeNs: Long) {
         latestFallbackPtsUs.set(ptsUs)
@@ -530,14 +584,20 @@ private class DoviGlShaderRenderer(
 
         val extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS).orEmpty()
         val extSupported = extensions.contains("GL_EXT_YUV_target")
+        supportsHalfFloatFbo = extensions.contains("GL_EXT_color_buffer_float") ||
+            extensions.contains("GL_EXT_color_buffer_half_float")
 
         // Release prior GL programs if onSurfaceCreated is re-invoked on an existing EGL context
         bakeProgram?.let { GLES30.glDeleteProgram(it.programId) }
         fastExtYuvProgram?.let { GLES30.glDeleteProgram(it.programId) }
         fastOesFallbackProgram?.let { GLES30.glDeleteProgram(it.programId) }
+        probeExtYuvProgram?.let { GLES30.glDeleteProgram(it.programId) }
+        probeOesProgram?.let { GLES30.glDeleteProgram(it.programId) }
         bakeProgram = null
         fastExtYuvProgram = null
         fastOesFallbackProgram = null
+        probeExtYuvProgram = null
+        probeOesProgram = null
 
         val bakePid = buildProgram(BAKE_VERTEX_SHADER, BAKE_FRAGMENT_SHADER)
         bakeProgram = if (bakePid != 0) BakeShaderHandles(bakePid) else null
@@ -547,11 +607,20 @@ private class DoviGlShaderRenderer(
             if (pid != 0) {
                 fastExtYuvProgram = VideoFastShaderHandles(pid, isExtYuv = true)
             }
+            val probePid = buildProgram(VIDEO_VERTEX_SHADER, PROBE_FRAGMENT_SHADER_EXT_YUV)
+            if (probePid != 0) {
+                probeExtYuvProgram = PeakProbeShaderHandles(probePid, isExtYuv = true)
+            }
         }
 
         val fallbackPid = buildProgram(VIDEO_VERTEX_SHADER, VIDEO_FRAGMENT_SHADER_OES_FALLBACK)
         fastOesFallbackProgram = if (fallbackPid != 0) {
             VideoFastShaderHandles(fallbackPid, isExtYuv = false)
+        } else null
+
+        val probeFallbackPid = buildProgram(VIDEO_VERTEX_SHADER, PROBE_FRAGMENT_SHADER_OES_FALLBACK)
+        probeOesProgram = if (probeFallbackPid != 0) {
+            PeakProbeShaderHandles(probeFallbackPid, isExtYuv = false)
         } else null
 
         sessionBridge.updateTelemetry {
@@ -664,53 +733,134 @@ private class DoviGlShaderRenderer(
             lutNeedsBake = true
         }
 
-        val hasLiveRpu = telemetry.parsedRpuFrames > 0L
-        val desiredPeakNits = rpuMeta.stabilizedTonemapPeakNits
-        if (smoothedPeakNits <= 0f || newFrameLatched) {
-            smoothedPeakNits = when {
-                smoothedPeakNits <= 0f || rpuMeta.sceneRefreshFlag || abs(desiredPeakNits - smoothedPeakNits) < 5f ->
-                    desiredPeakNits
-                else -> smoothedPeakNits + (desiredPeakNits - smoothedPeakNits) * 0.08f
-            }
-            if (newFrameLatched && (pipelineMode == 0 || hasLiveRpu)) {
-                sessionBridge.reportDisplayedSceneLuminance(rpuMeta.effectiveMaxNits, rpuMeta.effectiveAvgNits)
-            }
-        }
-
         val outputHdr10 = if (
             isHdrSurfaceActiveProvider() &&
             strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10
         ) 1 else 0
 
+        val caps = sessionBridge.hardwareCaps
         val targetPeak = if (outputHdr10 == 1) {
-            settings.hdrTargetPeakNits.coerceIn(200f, 4000f)
+            val manual = settings.hdrTargetPeakNits
+            when {
+                manual > 50f -> manual.coerceIn(200f, 4000f)
+                caps.displayMaxLuminanceReported -> caps.displayMaxLuminanceNits.coerceIn(400f, 4000f)
+                else -> 1000f
+            }
         } else {
             settings.sdrTargetPeakNits.coerceIn(100f, 400f)
         }
 
-        val useLutFlag = if (pipelineMode == 0 && !rpuMeta.hasIdentityLut) 1 else 0
-        val brightnessBoost = settings.toneExposureGain.coerceIn(0.70f, 1.60f)
-        val hdr10StaticPeak = sessionBridge.hdr10StaticMeta?.effectiveTonemapPeakNits()
-            ?: Hdr10StaticMetadata.DEFAULT_FALLBACK_PEAK_NITS
-        val effectiveSourcePeak = when {
-            pipelineMode == 2 -> if (outputHdr10 == 1) 1000f else 650f
-            hasLiveRpu -> smoothedPeakNits
-            else -> hdr10StaticPeak
+        val hasLiveRpu = telemetry.parsedRpuFrames > 0L
+        val isHighFpsAmlogic = sessionBridge.mediaHintFrameRate > 45f && caps.isAmlogicSoC
+        val useDynamicHdr10Probe = pipelineMode == 1 && !hasLiveRpu && !isHighFpsAmlogic && probeReady
+        var shouldKickProbe = false
+        if (newFrameLatched) {
+            ditherFrameCounter = (ditherFrameCounter + 1) and 0x3F
+            if (useDynamicHdr10Probe) {
+                probeFrameCounter++
+                if (probeFrameCounter == 1 || probeFrameCounter % PROBE_INTERVAL_FRAMES == 0) {
+                    tryReadCompletedPeakPbo()
+                    shouldKickProbe = true
+                }
+            }
         }
 
-        // Pass 1 (ONLY when RPU / HDR10 metadata / user settings actually changed!):
-        // Bakes the entire DoVi / HDR10 / HLG color & gamut pipeline into a 64x32x32 RGB10_A2 3D LUT!
+        val hdr10Static = sessionBridge.hdr10StaticMeta
+        val hdr10StaticPeak = hdr10Static?.effectiveTonemapPeakNits()
+            ?: Hdr10StaticMetadata.DEFAULT_FALLBACK_PEAK_NITS
+        val hdr10StaticAvg = hdr10Static?.maxFallNits?.takeIf { it in 10f..1000f }?.let { (it * 0.35f).coerceIn(12f, 90f) }
+            ?: 28f
+
+        val curveId = settings.tonemapCurve.shaderId
+        val usingGpuMeasuredPeak = useDynamicHdr10Probe && probeMeasuredPeakNits > 0f
+        val desiredPeakNits = when {
+            pipelineMode == 2 -> 1000f
+            hasLiveRpu -> rpuMeta.stabilizedPeakForPipeline(
+                tonemapCurveId = curveId,
+                targetPeakNits = targetPeak,
+                outputHdr10 = outputHdr10 == 1
+            )
+            usingGpuMeasuredPeak -> {
+                val ceilPeak = hdr10Static?.maxCllNits?.takeIf { it in 250f..10000f }
+                    ?.let { max(it * 1.15f, 1000f) } ?: 4000f
+                val floorPeak = if (curveId == 0) max(targetPeak * 1.5f, 350f) else 480f
+                probeMeasuredPeakNits.coerceIn(floorPeak, ceilPeak)
+            }
+            else -> hdr10StaticPeak
+        }
+        val desiredAvgNits = when {
+            pipelineMode == 2 -> 35f
+            hasLiveRpu -> rpuMeta.effectiveAvgNits
+            usingGpuMeasuredPeak && probeMeasuredAvgNits > 0f -> probeMeasuredAvgNits
+            else -> hdr10StaticAvg
+        }
+
+        if (smoothedPeakNits <= 0f || smoothedAvgNits <= 0f || newFrameLatched) {
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val dtSec = if (lastSmoothTimeNs > 0L) {
+                ((nowNs - lastSmoothTimeNs) * 1e-9f).coerceIn(0.004f, 0.25f)
+            } else {
+                1f / 24f
+            }
+            lastSmoothTimeNs = nowNs
+
+            val suddenRatio = if (smoothedPeakNits > 1f) desiredPeakNits / smoothedPeakNits else 1f
+            val isSceneCut = smoothedPeakNits <= 0f ||
+                (hasLiveRpu && rpuMeta.sceneRefreshFlag) ||
+                probeSceneCutPending ||
+                suddenRatio > 1.8f ||
+                suddenRatio < 0.55f
+            probeSceneCutPending = false
+
+            if (isSceneCut) {
+                smoothedPeakNits = desiredPeakNits
+                smoothedAvgNits = desiredAvgNits
+            } else {
+                // Frame-rate-independent asymmetric temporal smoothing (fast attack, smooth release)
+                val tauPeak = if (desiredPeakNits > smoothedPeakNits) 0.12f else 0.65f
+                val alphaPeak = (1f - exp(-dtSec / tauPeak)).coerceIn(0.01f, 1f)
+                smoothedPeakNits += (desiredPeakNits - smoothedPeakNits) * alphaPeak
+
+                val alphaAvg = (1f - exp(-dtSec / 0.45f)).coerceIn(0.01f, 1f)
+                smoothedAvgNits += (desiredAvgNits - smoothedAvgNits) * alphaAvg
+            }
+            if (newFrameLatched) {
+                if (pipelineMode == 0 || hasLiveRpu) {
+                    sessionBridge.reportDisplayedSceneLuminance(
+                        maxNits = rpuMeta.effectiveMaxNits,
+                        avgNits = rpuMeta.effectiveAvgNits,
+                        fromGpuPeakDetector = false
+                    )
+                } else if (usingGpuMeasuredPeak) {
+                    sessionBridge.reportDisplayedSceneLuminance(
+                        maxNits = probeMeasuredPeakNits,
+                        avgNits = probeMeasuredAvgNits,
+                        fromGpuPeakDetector = true
+                    )
+                }
+            }
+        }
+
+        val useLutFlag = if (pipelineMode == 0 && !rpuMeta.hasIdentityLut) 1 else 0
+        val brightnessBoost = settings.toneExposureGain.coerceIn(0.70f, 1.60f)
+        val effectiveSourcePeak = if (pipelineMode == 2) 1000f else smoothedPeakNits
+        val effectiveSceneAvg = smoothedAvgNits.coerceIn(2f, 4000f)
+
+        // Pass 1 (ONLY when RPU / dynamic peak / user settings actually changed!):
+        // Bakes the entire DoVi / HDR10 / HLG + Oklab gamut pipeline into a 65x33x33 3D LUT!
         bake3dLutIfNeeded(
             pipelineMode = pipelineMode,
             useLut = useLutFlag,
             rpuMeta = rpuMeta,
             sourcePeakNits = effectiveSourcePeak,
+            sceneAvgNits = effectiveSceneAvg,
             targetPeakNits = targetPeak,
             brightnessBoost = brightnessBoost,
-            tonemapCurveOrdinal = settings.tonemapCurve.shaderId,
+            tonemapCurveOrdinal = curveId,
             outputHdr10 = outputHdr10,
             saturation = settings.saturation,
-            contrast = settings.contrast
+            contrast = settings.contrast,
+            isHighFpsAmlogic = isHighFpsAmlogic
         )
 
         // Pass 2 (Fast 1080p video frame draw on Mali-G31; single hardware trilinear GL_TEXTURE_3D lookup
@@ -735,6 +885,8 @@ private class DoviGlShaderRenderer(
         GLES30.glUniform1i(videoHandles.uPipelineModeLoc, pipelineMode)
         GLES30.glUniform1i(videoHandles.uSwapChromaLoc, if (settings.swapUvChroma) 1 else 0)
         GLES30.glUniform1f(videoHandles.uDitherScaleLoc, if (outputHdr10 == 1) 1f / 1023f else 1f / 255f)
+        val ditherPhase = ditherFrameCounter * 5.588238f
+        GLES30.glUniform2f(videoHandles.uDitherOffsetLoc, ditherPhase, ditherPhase)
         val scaleU = kotlin.math.hypot(texMatrix[0].toDouble(), texMatrix[1].toDouble()).toFloat()
             .takeIf { it > 0.05f } ?: 1.0f
         val scaleV = kotlin.math.hypot(texMatrix[4].toDouble(), texMatrix[5].toDouble()).toFloat()
@@ -742,27 +894,19 @@ private class DoviGlShaderRenderer(
         val sampleW = minOf(videoWidth.coerceAtLeast(640).toFloat(), viewWidth.coerceAtLeast(640) * 1.25f)
         val sampleH = minOf(videoHeight.coerceAtLeast(360).toFloat(), viewHeight.coerceAtLeast(360) * 1.25f)
         GLES30.glUniform2f(videoHandles.uTexelStepLoc, scaleU / sampleW, scaleV / sampleH)
-        val bypassCasForHighFps = sessionBridge.mediaHintFrameRate > 45f &&
-            sessionBridge.hardwareCaps.isAmlogicSoC
-        val effectiveCas = if (bypassCasForHighFps) 0f else settings.detailEnhancement.casStrength
+        val effectiveCas = if (isHighFpsAmlogic) 0f else settings.detailEnhancement.casStrength
         GLES30.glUniform1f(videoHandles.uCasSharpnessLoc, effectiveCas)
 
-        if (videoQuadVboId != 0) {
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, videoQuadVboId)
-            GLES30.glEnableVertexAttribArray(0)
-            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
-            GLES30.glEnableVertexAttribArray(1)
-            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-        } else {
-            quadVertices.position(0)
-            GLES30.glEnableVertexAttribArray(0)
-            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
-            quadVertices.position(2)
-            GLES30.glEnableVertexAttribArray(1)
-            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        drawVideoQuad()
+
+        // Optional Pass 3 (async 64x36 PBO capture every 4 frames on static HDR10 streams — zero pipeline stall)
+        if (shouldKickProbe) {
+            enqueueAsyncPeakProbe(
+                useExtYuv = videoHandles.isExtYuv,
+                swapChroma = settings.swapUvChroma,
+                scaleU = scaleU,
+                scaleV = scaleV
+            )
         }
 
         // Stamp SurfaceFlinger with ExoPlayer's exact VSync-aligned release timestamp for silky 3:2 pulldown!
@@ -785,6 +929,143 @@ private class DoviGlShaderRenderer(
         }
     }
 
+    private fun drawVideoQuad() {
+        if (videoQuadVboId != 0) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, videoQuadVboId)
+            GLES30.glEnableVertexAttribArray(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+            GLES30.glEnableVertexAttribArray(1)
+            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        } else {
+            quadVertices.position(0)
+            GLES30.glEnableVertexAttribArray(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+            quadVertices.position(2)
+            GLES30.glEnableVertexAttribArray(1)
+            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        }
+    }
+
+    private fun tryReadCompletedPeakPbo() {
+        val readSlot = 1 - probeWriteSlot
+        if (!probePboHasData[readSlot] || probePboIds[readSlot] == 0) return
+        probePboHasData[readSlot] = false
+        try {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePboIds[readSlot])
+            val mapped = GLES30.glMapBufferRange(
+                GLES30.GL_PIXEL_PACK_BUFFER,
+                0,
+                PROBE_BYTES,
+                GLES30.GL_MAP_READ_BIT
+            ) as? ByteBuffer ?: return
+            try {
+                probeHist.fill(0)
+                var totalSamples = 0
+                var activeSamples = 0
+                var activeAvgPqSum = 0L
+                // Skip 2-pixel border on all sides to ignore decoder stride padding
+                for (y in 2 until PROBE_H - 2) {
+                    val rowOff = y * PROBE_W * 4
+                    for (x in 2 until PROBE_W - 2) {
+                        val pxOff = rowOff + x * 4
+                        val maxByte = mapped.get(pxOff).toInt() and 0xFF
+                        val avgByte = mapped.get(pxOff + 1).toInt() and 0xFF
+                        probeHist[maxByte]++
+                        totalSamples++
+                        if (maxByte > 3) {
+                            activeSamples++
+                            activeAvgPqSum += avgByte.toLong()
+                        }
+                    }
+                }
+                if (totalSamples > 0) {
+                    // P99.5 peak bin ignores single-pixel hot artifacts while capturing real specular highlights
+                    val p995Rank = ((totalSamples * 995) / 1000).coerceIn(1, totalSamples)
+                    var acc = 0
+                    var p995Bin = 0
+                    for (bin in 0 until 256) {
+                        acc += probeHist[bin]
+                        if (acc >= p995Rank) {
+                            p995Bin = bin
+                            break
+                        }
+                    }
+                    val avgPqNorm = if (activeSamples > 16) {
+                        (activeAvgPqSum.toFloat() / activeSamples.toFloat()) / 255f
+                    } else {
+                        0f
+                    }
+                    val avgBin = (avgPqNorm * 255f).toInt().coerceIn(0, 255)
+                    probeMeasuredPeakNits = PQ_8BIT_TO_NITS_LUT[p995Bin]
+                    probeMeasuredAvgNits = PQ_8BIT_TO_NITS_LUT[avgBin].coerceIn(2f, 1000f)
+                    if (probePrevAvgPq >= 0f && abs(avgPqNorm - probePrevAvgPq) > 0.08f) {
+                        probeSceneCutPending = true
+                    }
+                    probePrevAvgPq = avgPqNorm
+                }
+            } finally {
+                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+            }
+        } catch (_: Throwable) {
+            // Silently ignore PBO map failure on non-compliant drivers and keep static HDR10 metadata
+        } finally {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+    }
+
+    private fun enqueueAsyncPeakProbe(
+        useExtYuv: Boolean,
+        swapChroma: Boolean,
+        scaleU: Float,
+        scaleV: Float
+    ) {
+        val probeHandles = if (useExtYuv) {
+            probeExtYuvProgram ?: probeOesProgram
+        } else {
+            probeOesProgram ?: probeExtYuvProgram
+        } ?: return
+        val writePbo = probePboIds[probeWriteSlot]
+        if (!probeReady || probeFboId == 0 || writePbo == 0) return
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFboId)
+        GLES30.glViewport(0, 0, PROBE_W, PROBE_H)
+        GLES30.glUseProgram(probeHandles.programId)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glUniform1i(probeHandles.uFrameTexLoc, 0)
+        GLES30.glUniformMatrix4fv(probeHandles.uTexMatrixLoc, 1, false, texMatrix, 0)
+        GLES30.glUniform2f(probeHandles.uScaleLoc, 1f, 1f)
+        GLES30.glUniform1i(probeHandles.uSwapChromaLoc, if (swapChroma) 1 else 0)
+        GLES30.glUniform2f(
+            probeHandles.uProbeStepLoc,
+            scaleU * (0.25f / PROBE_W.toFloat()),
+            scaleV * (0.25f / PROBE_H.toFloat())
+        )
+
+        drawVideoQuad()
+
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, writePbo)
+        GLES30.glReadPixels(
+            0,
+            0,
+            PROBE_W,
+            PROBE_H,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            0
+        )
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewWidth, viewHeight)
+
+        probePboHasData[probeWriteSlot] = true
+        probeWriteSlot = 1 - probeWriteSlot
+    }
+
     private fun mat3AlmostEquals(a: FloatArray?, b: FloatArray): Boolean {
         if (a === b) return true
         if (a == null || a.size < 9 || b.size < 9) return false
@@ -799,18 +1080,25 @@ private class DoviGlShaderRenderer(
         useLut: Int,
         rpuMeta: DoviFrameMetadata,
         sourcePeakNits: Float,
+        sceneAvgNits: Float,
         targetPeakNits: Float,
         brightnessBoost: Float,
         tonemapCurveOrdinal: Int,
         outputHdr10: Int,
         saturation: Float,
-        contrast: Float
+        contrast: Float,
+        isHighFpsAmlogic: Boolean
     ) {
         val bakeHandles = bakeProgram ?: return
         if (!bakeFboReady) return
 
         val nlOff = rpuMeta.nonlinearOffset
-        val peakThreshold = max(18.0f, bakedPeakNits * 0.03f)
+        val peakThreshold = if (isHighFpsAmlogic) {
+            max(15.0f, bakedPeakNits * 0.025f)
+        } else {
+            max(8.0f, bakedPeakNits * 0.012f)
+        }
+        val avgThreshold = max(2.5f, bakedAvgNits * 0.08f)
         val changed = lutNeedsBake ||
             bakedPipelineMode != pipelineMode ||
             bakedLutRef !== rpuMeta.lutRgbInterleaved ||
@@ -821,6 +1109,7 @@ private class DoviGlShaderRenderer(
             abs(bakedOffset1 - nlOff[1]) > 1e-4f ||
             abs(bakedOffset2 - nlOff[2]) > 1e-4f ||
             abs(sourcePeakNits - bakedPeakNits) >= peakThreshold ||
+            (outputHdr10 == 0 && abs(sceneAvgNits - bakedAvgNits) >= avgThreshold) ||
             abs(targetPeakNits - bakedTargetNits) >= 1.0f ||
             abs(brightnessBoost - bakedBrightnessBoost) >= 0.005f ||
             bakedTonemapCurve != tonemapCurveOrdinal ||
@@ -852,8 +1141,8 @@ private class DoviGlShaderRenderer(
         GLES30.glUniformMatrix3fv(bakeHandles.uNonlinearMatLoc, 1, false, rpuMeta.nonlinearColMajor, 0)
         GLES30.glUniformMatrix3fv(bakeHandles.uLinearMatLoc, 1, false, rpuMeta.linearColMajor, 0)
         GLES30.glUniformMatrix3fv(bakeHandles.uLmsToBt2020MatLoc, 1, false, lmsToBt2020ColMajor, 0)
-        GLES30.glUniformMatrix3fv(bakeHandles.uBt2020ToBt709MatLoc, 1, false, bt2020ToBt709ColMajor, 0)
         GLES30.glUniform1f(bakeHandles.uSourceMaxNitsLoc, sourcePeakNits)
+        GLES30.glUniform1f(bakeHandles.uSceneAvgNitsLoc, sceneAvgNits)
         GLES30.glUniform1f(bakeHandles.uTargetPeakNitsLoc, targetPeakNits)
         GLES30.glUniform1f(bakeHandles.uBrightnessBoostLoc, brightnessBoost)
         GLES30.glUniform1f(bakeHandles.uSaturationLoc, saturation)
@@ -898,6 +1187,7 @@ private class DoviGlShaderRenderer(
         bakedOffset1 = nlOff[1]
         bakedOffset2 = nlOff[2]
         bakedPeakNits = sourcePeakNits
+        bakedAvgNits = sceneAvgNits
         bakedTargetNits = targetPeakNits
         bakedBrightnessBoost = brightnessBoost
         bakedTonemapCurve = tonemapCurveOrdinal
@@ -944,30 +1234,40 @@ private class DoviGlShaderRenderer(
         runCatching { prevSurfaceTex?.setOnFrameAvailableListener(null) }
 
         // Release previously allocated GL objects if onSurfaceCreated is re-invoked on the same EGL context.
-        val oldVbos = intArrayOf(videoQuadVboId, bakeQuadVboId).filter { it != 0 }.toIntArray()
+        val oldVbos = intArrayOf(videoQuadVboId, bakeQuadVboId, probePboIds[0], probePboIds[1])
+            .filter { it != 0 }.toIntArray()
         if (oldVbos.isNotEmpty()) {
             GLES30.glDeleteBuffers(oldVbos.size, oldVbos, 0)
             videoQuadVboId = 0
             bakeQuadVboId = 0
+            probePboIds[0] = 0
+            probePboIds[1] = 0
         }
-        val oldTexs = intArrayOf(oesTexId, lutTexId, mmrTexId, bakedLutTexId).filter { it != 0 }.toIntArray()
+        val oldTexs = intArrayOf(oesTexId, lutTexId, mmrTexId, bakedLutTexId, probeTexId)
+            .filter { it != 0 }.toIntArray()
         if (oldTexs.isNotEmpty()) {
             GLES30.glDeleteTextures(oldTexs.size, oldTexs, 0)
             oesTexId = 0
             lutTexId = 0
             mmrTexId = 0
             bakedLutTexId = 0
+            probeTexId = 0
         }
-        if (bakeFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(bakeFboId), 0)
+        val oldFbos = intArrayOf(bakeFboId, probeFboId).filter { it != 0 }.toIntArray()
+        if (oldFbos.isNotEmpty()) {
+            GLES30.glDeleteFramebuffers(oldFbos.size, oldFbos, 0)
             bakeFboId = 0
+            probeFboId = 0
             bakeFboReady = false
+            probeReady = false
         }
 
-        val vboIds = IntArray(2)
-        GLES30.glGenBuffers(2, vboIds, 0)
+        val vboIds = IntArray(4)
+        GLES30.glGenBuffers(4, vboIds, 0)
         videoQuadVboId = vboIds[0]
         bakeQuadVboId = vboIds[1]
+        probePboIds[0] = vboIds[2]
+        probePboIds[1] = vboIds[3]
         if (videoQuadVboId != 0) {
             quadVertices.position(0)
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, videoQuadVboId)
@@ -980,12 +1280,21 @@ private class DoviGlShaderRenderer(
         }
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
 
-        val texIds = IntArray(4)
-        GLES30.glGenTextures(4, texIds, 0)
+        for (i in 0..1) {
+            if (probePboIds[i] != 0) {
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, probePboIds[i])
+                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, PROBE_BYTES, null, GLES30.GL_STREAM_READ)
+            }
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+
+        val texIds = IntArray(5)
+        GLES30.glGenTextures(5, texIds, 0)
         oesTexId = texIds[0]
         lutTexId = texIds[1]
         mmrTexId = texIds[2]
         bakedLutTexId = texIds[3]
+        probeTexId = texIds[4]
 
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -1042,9 +1351,9 @@ private class DoviGlShaderRenderer(
             mmrUploadBuffer
         )
 
-        // Core GLES 3.0 native 64x32x32 GL_TEXTURE_3D 10-bit RGB10_A2 LUT:
-        // 2x luminance resolution (64 steps along Y/I PQ axis) eliminates dark-shadow micro-contrast
-        // quantization while staying at 256 KB VRAM with 1 hardware trilinear fetch per pixel!
+        // Core GLES 3.0 native odd-sized 65x33x33 GL_TEXTURE_3D LUT:
+        // Odd dimensions place neutral chroma (0.5 -> slice 16/32) AND 10-bit limited black (64/1024 -> 4/64)
+        // dead-on exact grid nodes, eliminating neutral-grey color tint & black lift at zero per-frame cost!
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, bakedLutTexId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -1052,42 +1361,46 @@ private class DoviGlShaderRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
-        val fboIds = IntArray(1)
-        GLES30.glGenFramebuffers(1, fboIds, 0)
+        val fboIds = IntArray(2)
+        GLES30.glGenFramebuffers(2, fboIds, 0)
         bakeFboId = fboIds[0]
+        probeFboId = fboIds[1]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bakeFboId)
 
-        GLES30.glTexImage3D(
-            GLES30.GL_TEXTURE_3D,
-            0,
-            GLES30.GL_RGB10_A2,
-            LUT3D_Y_DIM,
-            LUT3D_C_DIM,
-            LUT3D_C_DIM,
-            0,
-            GLES30.GL_RGBA,
-            GLES30.GL_UNSIGNED_INT_2_10_10_10_REV,
-            null
-        )
-        GLES30.glFramebufferTextureLayer(
-            GLES30.GL_FRAMEBUFFER,
-            GLES30.GL_COLOR_ATTACHMENT0,
-            bakedLutTexId,
-            0,
-            0
-        )
-        var status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+        // Hardware-aware precision tiering:
+        // - HDR10 10-bit output or non-Amlogic GPUs with FP16 FBO support: prefer GL_RGBA16F -> RGB10_A2 -> RGBA8
+        // - Amlogic Mali-G31 SDR: prefer GL_RGB10_A2 (2x L2 cache hit rate, half bandwidth) -> FP16 -> RGBA8
+        val preferHalfFloat = supportsHalfFloatFbo &&
+            (isHdrSurfaceActiveProvider() || !sessionBridge.hardwareCaps.isAmlogicSoC)
+        val formatCandidates = if (preferHalfFloat) {
+            listOf(
+                Triple(GLES30.GL_RGBA16F, GLES30.GL_HALF_FLOAT, "FP16"),
+                Triple(GLES30.GL_RGB10_A2, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, "10bit"),
+                Triple(GLES30.GL_RGBA8, GLES30.GL_UNSIGNED_BYTE, "8bit")
+            )
+        } else {
+            buildList {
+                add(Triple(GLES30.GL_RGB10_A2, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, "10bit"))
+                if (supportsHalfFloatFbo) {
+                    add(Triple(GLES30.GL_RGBA16F, GLES30.GL_HALF_FLOAT, "FP16"))
+                }
+                add(Triple(GLES30.GL_RGBA8, GLES30.GL_UNSIGNED_BYTE, "8bit"))
+            }
+        }
+        var fboOk = false
+        var chosenFormatTag = "10bit"
+        for ((internalFmt, pixelType, tag) in formatCandidates) {
+            while (GLES30.glGetError() != GLES30.GL_NO_ERROR) { /* clear stale error */ }
             GLES30.glTexImage3D(
                 GLES30.GL_TEXTURE_3D,
                 0,
-                GLES30.GL_RGBA8,
+                internalFmt,
                 LUT3D_Y_DIM,
                 LUT3D_C_DIM,
                 LUT3D_C_DIM,
                 0,
                 GLES30.GL_RGBA,
-                GLES30.GL_UNSIGNED_BYTE,
+                pixelType,
                 null
             )
             GLES30.glFramebufferTextureLayer(
@@ -1097,9 +1410,45 @@ private class DoviGlShaderRenderer(
                 0,
                 0
             )
-            status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            val err = GLES30.glGetError()
+            val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            if (err == GLES30.GL_NO_ERROR && status == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                fboOk = true
+                chosenFormatTag = tag
+                break
+            }
         }
-        bakeFboReady = (status == GLES30.GL_FRAMEBUFFER_COMPLETE)
+        bakeFboReady = fboOk
+        activeLutFormatTag = chosenFormatTag
+        sessionBridge.updateTelemetry { it.copy(glLutFormatTag = chosenFormatTag) }
+
+        // Setup 64x36 RGBA8 offscreen FBO for async double-buffered PBO HDR10 dynamic peak detection
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, probeTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            PROBE_W,
+            PROBE_H,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            null
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, probeFboId)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER,
+            GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D,
+            probeTexId,
+            0
+        )
+        probeReady = (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) &&
+            probePboIds[0] != 0 && probePboIds[1] != 0
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         lastUploadedLutRef = DoviColorMatrices.IDENTITY_LUT
@@ -1110,6 +1459,16 @@ private class DoviGlShaderRenderer(
         latchedPtsUs = -1L
         cachedRpuMeta = null
         smoothedPeakNits = 0f
+        smoothedAvgNits = 0f
+        lastSmoothTimeNs = 0L
+        probePboHasData[0] = false
+        probePboHasData[1] = false
+        probeWriteSlot = 0
+        probeFrameCounter = 0
+        probeMeasuredPeakNits = 0f
+        probeMeasuredAvgNits = 0f
+        probePrevAvgPq = -1f
+        probeSceneCutPending = false
 
         android.opengl.Matrix.setIdentityM(texMatrix, 0)
         val st = SurfaceTexture(oesTexId)
@@ -1232,8 +1591,17 @@ private class DoviGlShaderRenderer(
     }
 
     companion object {
-        private const val LUT3D_Y_DIM = 64
-        private const val LUT3D_C_DIM = 32
+        private const val LUT3D_Y_DIM = 65
+        private const val LUT3D_C_DIM = 33
+
+        private const val PROBE_W = 64
+        private const val PROBE_H = 36
+        private const val PROBE_BYTES = PROBE_W * PROBE_H * 4
+        private const val PROBE_INTERVAL_FRAMES = 4
+
+        private val PQ_8BIT_TO_NITS_LUT: FloatArray = FloatArray(256) { bin ->
+            DoviColorMatrices.pqEotf(bin / 255f) * 10000f
+        }
 
         private const val BAKE_VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec2 aPosition;
@@ -1271,8 +1639,8 @@ uniform vec3 uNonlinearOffset;
 uniform mat3 uNonlinearMat;
 uniform mat3 uLinearMat;
 uniform mat3 uLmsToBt2020Mat;
-uniform mat3 uBt2020ToBt709Mat;
 uniform float uSourceMaxNits;
+uniform float uSceneAvgNits;
 uniform float uTargetPeakNits;
 uniform float uBrightnessBoost;
 uniform float uSaturation;
@@ -1280,6 +1648,209 @@ uniform float uContrast;
 
 const float LUT_SCALE = 1023.0 / 1024.0;
 const float LUT_BIAS = 0.5 / 1024.0;
+
+// Exact Oklab transform matrices (column-major GLSL; all BT2020_TO_OKLAB_LMS entries > 0, row sums = 1.0)
+const mat3 BT2020_TO_OKLAB_LMS = mat3(
+    0.6167557, 0.2651331, 0.1001027,
+    0.3601984, 0.6358394, 0.2039065,
+    0.0230458, 0.0990276, 0.6959908
+);
+
+const mat3 OKLAB_LMS_TO_BT2020 = mat3(
+     2.1399070, -0.8847360, -0.0485738,
+    -1.2463898,  2.1632311, -0.4545031,
+     0.1064828, -0.2784951,  1.5030769
+);
+
+const mat3 OKLAB_LMS_TO_SRGB = mat3(
+     4.0767417, -1.2684380, -0.0041961,
+    -3.3077116,  2.6097574, -0.7034186,
+     0.2309699, -0.3413194,  1.7076147
+);
+
+const mat3 OKLAB_LMS_CBRT_TO_LAB = mat3(
+     0.21045426,  1.97799850,  0.02590404,
+     0.79361779, -2.42859221,  0.78277177,
+    -0.00407205,  0.45059371, -0.80867577
+);
+
+const mat3 OKLAB_LAB_TO_LMS_CBRT = mat3(
+    1.0,         1.0,         1.0,
+    0.39633778, -0.10556135, -0.08948418,
+    0.21580376, -0.06385417, -1.29148555
+);
+
+float cbrtSafe(float x) {
+    return (x > 1e-12) ? pow(x, 1.0 / 3.0) : 0.0;
+}
+
+vec3 bt2020ToOklab(vec3 rgb2020) {
+    vec3 lms = BT2020_TO_OKLAB_LMS * max(rgb2020, vec3(0.0));
+    vec3 lmsCbrt = vec3(cbrtSafe(lms.x), cbrtSafe(lms.y), cbrtSafe(lms.z));
+    return OKLAB_LMS_CBRT_TO_LAB * lmsCbrt;
+}
+
+vec3 oklabToSrgb(vec3 lab) {
+    vec3 c = OKLAB_LAB_TO_LMS_CBRT * lab;
+    vec3 lms = c * c * c;
+    return OKLAB_LMS_TO_SRGB * lms;
+}
+
+vec3 oklabToBt2020(vec3 lab) {
+    vec3 c = OKLAB_LAB_TO_LMS_CBRT * lab;
+    vec3 lms = c * c * c;
+    return OKLAB_LMS_TO_BT2020 * lms;
+}
+
+// Björn Ottosson closed-form max saturation S = C/L for sRGB/BT.709 in Oklab (zero loops)
+float computeSrgbMaxSaturation(float a, float b) {
+    float k0, k1, k2, k3, k4;
+    float wl, wm, ws;
+    if (-1.88170328 * a - 0.80936493 * b > 1.0) {
+        k0 = +1.19086277; k1 = +1.76576728; k2 = +0.59662641; k3 = +0.75515197; k4 = +0.56771245;
+        wl = +4.07674166; wm = -3.30771159; ws = +0.23096993;
+    } else if (1.81444104 * a - 1.19445276 * b > 1.0) {
+        k0 = +0.73956515; k1 = -0.45954404; k2 = +0.08285427; k3 = +0.12541070; k4 = +0.14503204;
+        wl = -1.26843800; wm = +2.60975740; ws = -0.34131940;
+    } else {
+        k0 = +1.35733652; k1 = -0.00915799; k2 = -1.15130210; k3 = -0.50559606; k4 = +0.00692167;
+        wl = -0.00419609; wm = -0.70341861; ws = +1.70761470;
+    }
+    float S = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b;
+    float kl = +0.39633778 * a + 0.21580376 * b;
+    float km = -0.10556135 * a - 0.06385417 * b;
+    float ks = -0.08948418 * a - 1.29148555 * b;
+    float l_ = 1.0 + S * kl;
+    float m_ = 1.0 + S * km;
+    float s_ = 1.0 + S * ks;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    float l1 = 3.0 * kl * l_ * l_;
+    float m1 = 3.0 * km * m_ * m_;
+    float s1 = 3.0 * ks * s_ * s_;
+    float l2 = 6.0 * kl * kl * l_;
+    float m2 = 6.0 * km * km * m_;
+    float s2 = 6.0 * ks * ks * s_;
+    float f  = wl * l  + wm * m  + ws * s;
+    float f1 = wl * l1 + wm * m1 + ws * s1;
+    float f2 = wl * l2 + wm * m2 + ws * s2;
+    float den = f1 * f1 - 0.5 * f * f2;
+    if (abs(den) > 1e-7) {
+        S -= f * f1 / den;
+    }
+    return max(S, 1e-4);
+}
+
+vec2 findSrgbCusp(float a, float b) {
+    float sCusp = computeSrgbMaxSaturation(a, b);
+    vec3 rgbAtMax = oklabToSrgb(vec3(1.0, sCusp * a, sCusp * b));
+    float maxCh = max(max(rgbAtMax.r, rgbAtMax.g), max(rgbAtMax.b, 1e-5));
+    float lc = cbrtSafe(1.0 / maxCh);
+    return vec2(lc, lc * sCusp);
+}
+
+float findSrgbGamutIntersection(float a, float b, float L1, float C1, float L0, float Lc, float Cc) {
+    float t;
+    if (((L1 - L0) * Cc - (Lc - L0) * C1) <= 0.0) {
+        t = Cc * L0 / max(C1 * Lc + Cc * (L0 - L1), 1e-6);
+    } else {
+        t = Cc * (L0 - 1.0) / min(C1 * (Lc - 1.0) + Cc * (L0 - L1), -1e-6);
+        float dL = L1 - L0;
+        float dC = C1;
+        float kl = +0.39633778 * a + 0.21580376 * b;
+        float km = -0.10556135 * a - 0.06385417 * b;
+        float ks = -0.08948418 * a - 1.29148555 * b;
+        float l_dt = dL + dC * kl;
+        float m_dt = dL + dC * km;
+        float s_dt = dL + dC * ks;
+        float L = L0 * (1.0 - t) + t * L1;
+        float C = t * C1;
+        float l_ = L + C * kl;
+        float m_ = L + C * km;
+        float s_ = L + C * ks;
+        float l = l_ * l_ * l_;
+        float m = m_ * m_ * m_;
+        float s = s_ * s_ * s_;
+        float ldt = 3.0 * l_dt * l_ * l_;
+        float mdt = 3.0 * m_dt * m_ * m_;
+        float sdt = 3.0 * s_dt * s_ * s_;
+        float ldt2 = 6.0 * l_dt * l_dt * l_;
+        float mdt2 = 6.0 * m_dt * m_dt * m_;
+        float sdt2 = 6.0 * s_dt * s_dt * s_;
+
+        float r  = +4.07674166 * l    - 3.30771159 * m    + 0.23096993 * s - 1.0;
+        float r1 = +4.07674166 * ldt  - 3.30771159 * mdt  + 0.23096993 * sdt;
+        float r2 = +4.07674166 * ldt2 - 3.30771159 * mdt2 + 0.23096993 * sdt2;
+        float dr = r1 * r1 - 0.5 * r * r2;
+        float ur = (abs(dr) > 1e-7) ? (r1 / dr) : -1.0;
+        float tr = (ur >= 0.0) ? (-r * ur) : 1e6;
+
+        float g  = -1.26843800 * l    + 2.60975740 * m    - 0.34131940 * s - 1.0;
+        float g1 = -1.26843800 * ldt  + 2.60975740 * mdt  - 0.34131940 * sdt;
+        float g2 = -1.26843800 * ldt2 + 2.60975740 * mdt2 - 0.34131940 * sdt2;
+        float dg = g1 * g1 - 0.5 * g * g2;
+        float ug = (abs(dg) > 1e-7) ? (g1 / dg) : -1.0;
+        float tg = (ug >= 0.0) ? (-g * ug) : 1e6;
+
+        float bl = -0.00419609 * l    - 0.70341861 * m    + 1.70761470 * s - 1.0;
+        float b1 = -0.00419609 * ldt  - 0.70341861 * mdt  + 1.70761470 * sdt;
+        float b2 = -0.00419609 * ldt2 - 0.70341861 * mdt2 + 1.70761470 * sdt2;
+        float db = b1 * b1 - 0.5 * bl * b2;
+        float ub = (abs(db) > 1e-7) ? (b1 / db) : -1.0;
+        float tb = (ub >= 0.0) ? (-bl * ub) : 1e6;
+
+        float stepT = min(tr, min(tg, tb));
+        if (stepT < 1e5) {
+            t += stepT;
+        }
+    }
+    return clamp(t, 1e-5, 100.0);
+}
+
+// Perceptual hue-preserving soft gamut mapping (BT.2020/Oklab -> BT.709 linear):
+// - Inside 90% of BT.709 gamut (all skin tones & normal cinema colors): 100% untouched.
+// - Outside 90% (wide-gamut DCI-P3 / BT.2020 colors): C-infinity tanh compression along an
+//   adaptive cusp-aware Oklab projection ray -> exact 0.00 deg Oklab hue preservation, no blue->purple shift!
+vec3 gamutMapOklabToBt709(vec3 lab) {
+    float L = clamp(lab.x, 0.0, 1.0);
+    float a = lab.y;
+    float b = lab.z;
+    float C = sqrt(a * a + b * b);
+    if (C < 1e-5 || L <= 1e-5 || L >= 1.0 - 1e-5) {
+        float g = L * L * L;
+        return vec3(g);
+    }
+    float ca = a / C;
+    float cb = b / C;
+    vec2 cusp = findSrgbCusp(ca, cb);
+    float L0 = mix(L, cusp.x, 0.45);
+    float tBound = findSrgbGamutIntersection(ca, cb, L, C, L0, cusp.x, cusp.y);
+    float ratio = 1.0 / tBound;
+    const float knee = 0.90;
+    if (ratio <= knee) {
+        return clamp(oklabToSrgb(vec3(L, a, b)), 0.0, 1.0);
+    }
+    float ex = clamp((ratio - knee) / (1.0 - knee), 0.0, 10.0);
+    float comp = knee + (1.0 - knee) * tanh(ex);
+    float s = clamp(comp * tBound, 0.0, 1.0);
+    float Lout = mix(L0, L, s);
+    float Cout = s * C;
+    return clamp(oklabToSrgb(vec3(Lout, Cout * ca, Cout * cb)), 0.0, 1.0);
+}
+
+// Black-and-white-pinned C1-continuous contrast S-curve pivoted at 18% linear gray (Oklab L = 0.565)
+float applyOklabContrast(float L, float c) {
+    if (abs(c - 1.0) <= 1e-4) return L;
+    float x = clamp(L, 0.0, 1.0);
+    const float p = 0.565;
+    if (x <= 1e-6) return 0.0;
+    if (x >= 1.0 - 1e-6) return 1.0;
+    if (x <= p) {
+        return p * pow(max(x / p, 1e-6), c);
+    }
+    return 1.0 - (1.0 - p) * pow(max((1.0 - x) / (1.0 - p), 1e-6), c);
+}
 
 float pqScalarEotf(float e) {
     float ep = clamp(e, 0.0, 1.0);
@@ -1334,21 +1905,18 @@ vec3 hlgEotfTo10kNorm(vec3 rgbHlg) {
         hlgInvOetfScalar(rgbHlg.g),
         hlgInvOetfScalar(rgbHlg.b)
     );
-    if (uOutputHdr10 == 1) {
-        float ys = max(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
-        float ootfGain = pow(ys, 0.2); // gamma = 1.2 for 1000-nit HLG reference display
-        return scene * (ootfGain * (1000.0 / 10000.0));
-    }
-    // For ~203-nit SDR displays, ITU-R BT.2100 system gamma ≈ 1.0: avoid double 1000-nit OOTF darkening
-    // so HLG 75% diffuse white stays crisp & natural while BT.2390 smoothly compresses 75%..100% speculars.
-    return scene * (650.0 / 10000.0);
+    // Standard ITU-R BT.2100 / BT.2408 1000-nit HLG reference OOTF (gamma = 1.2):
+    // Places 75% HLG diffuse white at exact 203.1 nits while maintaining deep, cinema-accurate shadows.
+    float ys = max(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+    float ootfGain = pow(ys, 0.2);
+    return scene * (ootfGain * (1000.0 / 10000.0));
 }
 
 float bt2390EetfPq(float ePq, float srcMaxPq, float dstMaxPq) {
-    if (srcMaxPq <= dstMaxPq + 0.005) return min(ePq, dstMaxPq);
+    if (srcMaxPq <= dstMaxPq + 0.002) return min(ePq, dstMaxPq);
     float e1 = clamp(ePq / srcMaxPq, 0.0, 1.0);
     float maxLum = clamp(dstMaxPq / srcMaxPq, 0.05, 1.0);
-    // Earlier soft-shoulder knee (~75 nits) prevents highlight clipping & facial washout
+    // Soft-shoulder knee preserves highlight roll-off without midtone washout
     float ks = max(1.25 * maxLum - 0.35, 0.0);
     float e2 = e1;
     if (e1 > ks) {
@@ -1374,30 +1942,40 @@ float hableCurve(float x) {
 }
 
 float evalTonemapScalar(float valNits, float effectiveSrcMax) {
+    float target = max(uTargetPeakNits, 100.0);
+    // Exact 1:1 passthrough whenever content peak already fits inside target display peak
+    if (effectiveSrcMax <= target + 1.0) {
+        return min(valNits, target);
+    }
     if (uTonemapCurve == 0) {
         float eIn = pqScalarOetf(valNits / 10000.0);
-        float srcMaxPq = pqScalarOetf(clamp(effectiveSrcMax, 400.0, 10000.0) / 10000.0);
-        float dstMaxPq = pqScalarOetf(clamp(uTargetPeakNits, 100.0, 4000.0) / 10000.0);
+        float srcMaxPq = pqScalarOetf(clamp(effectiveSrcMax, 100.0, 10000.0) / 10000.0);
+        float dstMaxPq = pqScalarOetf(clamp(target, 100.0, 4000.0) / 10000.0);
         float eOut = bt2390EetfPq(eIn, srcMaxPq, dstMaxPq);
         return pqScalarEotf(eOut) * 10000.0;
     } else if (uTonemapCurve == 1) {
-        float normIn = valNits / max(uTargetPeakNits, 100.0);
-        float whiteScale = 1.0 / max(hableCurve(max(effectiveSrcMax / uTargetPeakNits, 1.5)), 1e-4);
-        return hableCurve(normIn) * whiteScale * uTargetPeakNits;
+        // Calibrated exposure bias (3.2) matches BT.2390 midtone brightness while keeping Hable's filmic shoulder
+        const float bias = 3.2;
+        float x = valNits / target;
+        float rMax = max(effectiveSrcMax / target, 1.05);
+        float whiteScale = 1.0 / max(hableCurve(rMax * bias), 1e-4);
+        return min(hableCurve(x * bias) * whiteScale, 1.0) * target;
     } else if (uTonemapCurve == 2) {
-        float rMax = max(effectiveSrcMax / max(uTargetPeakNits, 100.0), 1.2);
-        float x = valNits / max(uTargetPeakNits, 100.0);
+        float rMax = max(effectiveSrcMax / target, 1.05);
+        float x = valNits / target;
         float j = 0.72;
         if (x <= j) {
-            return x * uTargetPeakNits;
+            return x * target;
         }
         float a = -j * j * (rMax - 1.0) / (j * j - 2.0 * j + rMax);
         float b = (j * j - 2.0 * j * rMax + rMax) / max(rMax - 1.0, 1e-4);
-        return ((b * b + 2.0 * b * j + j * j) / max(b - a, 1e-4)) * ((x + a) / (x + b)) * uTargetPeakNits;
+        return min(((b * b + 2.0 * b * j + j * j) / max(b - a, 1e-4)) * ((x + a) / (x + b)), 1.0) * target;
     } else {
-        float x = valNits / max(uTargetPeakNits, 100.0);
-        float lWhite = max(effectiveSrcMax / uTargetPeakNits, 1.5);
-        return (x * (1.0 + x / (lWhite * lWhite)) / (1.0 + x)) * uTargetPeakNits;
+        // Contrast-calibrated normalized Reinhard (maps 0 -> 0 and effectiveSrcMax -> target exactly, zero clipping!)
+        float x = valNits / target;
+        float rMax = max(effectiveSrcMax / target, 1.05);
+        float whiteNorm = rMax / (rMax + 1.0);
+        return min((x / (x + 1.0)) / max(whiteNorm, 1e-4), 1.0) * target;
     }
 }
 
@@ -1405,26 +1983,30 @@ vec3 applyDynamicTonemap(vec3 rgbBt2020Linear) {
     vec3 rawNits = max(rgbBt2020Linear * 10000.0, vec3(0.0));
     float lumaIn = dot(rawNits, vec3(0.2627, 0.6780, 0.0593));
 
-    // Studio adaptive exposure curve for GPU SDR tonemapping:
-    // - True black (< 0.5 nit): anchored crisp to zero (eliminates LCD milky haze)
-    // - Dark shadows (2–30 nits): smooth lift so cave/night robes & hair stay rich & readable
-    // - Midtones (30–80 nits): clean, vibrant skin & cloth luminance
-    // - Highlights (> 70 nits): smoothly tapers to 1.02x to preserve specular detail
+    // Scene-APL-adaptive exposure for SDR living-room viewing (decoupled from display gamma):
+    // - Near-black (< 1.5 nits): protected by blackGuard so compression noise/macroblocks are never lifted
+    // - Dark scenes (low uSceneAvgNits): gentle midtone lift keeps indoor/night faces clear
+    // - Bright scenes (high uSceneAvgNits): settles near 1.0x to keep daylight crisp & punchy
+    // - Highlights (> 180 nits): tapers cleanly to exact 1.00x
     float exposureMul;
     if (uOutputHdr10 == 1) {
         exposureMul = uBrightnessBoost;
     } else {
-        float shadowWeight = 1.0 / (1.0 + lumaIn / 20.0);
-        float blackAnchor = smoothstep(0.15, 2.5, lumaIn);
-        float highlightTaper = smoothstep(70.0, 240.0, lumaIn);
-        float baseGain = mix(1.16, 1.02, highlightTaper);
-        exposureMul = (baseGain + 0.28 * shadowWeight * blackAnchor) * uBrightnessBoost;
+        float avgClamped = clamp(uSceneAvgNits, 4.0, 160.0);
+        float darkSceneFactor = 1.0 - smoothstep(12.0, 65.0, avgClamped);
+        float blackGuard = smoothstep(0.3, 4.0, lumaIn);
+        float shadowBand = blackGuard / (1.0 + lumaIn / 26.0);
+        float highlightTaper = smoothstep(70.0, 180.0, lumaIn);
+        float midGain = mix(1.0, 1.04 + 0.10 * darkSceneFactor, blackGuard * (1.0 - highlightTaper));
+        float shadowLift = (0.06 + 0.14 * darkSceneFactor) * shadowBand * (1.0 - highlightTaper);
+        exposureMul = (midGain + shadowLift) * uBrightnessBoost;
     }
 
     vec3 nits = rawNits * exposureMul;
     float lumaScaled = max(dot(nits, vec3(0.2627, 0.6780, 0.0593)), 1e-4);
     float peakIn = max(max(nits.r, nits.g), max(nits.b, 1e-4));
-    float effectiveSrcMax = max(uSourceMaxNits * (1.06 * uBrightnessBoost), uTargetPeakNits * 1.45);
+    float target = max(uTargetPeakNits, 100.0);
+    float effectiveSrcMax = uSourceMaxNits * uBrightnessBoost;
 
     float mappedLuma = evalTonemapScalar(lumaScaled, effectiveSrcMax);
     float mappedPeak = evalTonemapScalar(peakIn, effectiveSrcMax);
@@ -1435,83 +2017,41 @@ vec3 applyDynamicTonemap(vec3 rgbBt2020Linear) {
     if (uOutputHdr10 == 1) {
         mappedNits = nits * peakGain;
     } else {
-        // Hybrid Luminance + MaxRGB mapping (libplacebo / BT.2390 perceptual style):
-        // Keeps vivid cyan/azure/gold HDR anime lighting bright & glowing instead of over-darkening
-        // saturated channels, then smoothly converges to peakGain in extreme highlights to prevent
-        // channel clipping and hue skew.
-        float peakBlend = smoothstep(0.45 * uTargetPeakNits, 1.35 * uTargetPeakNits, peakIn);
-        float hybridGain = mix(mix(lumaGain, peakGain, 0.32), peakGain, peakBlend);
-        float safeMaxGain = (uTargetPeakNits * 1.12) / peakIn;
+        // Hybrid Luminance + MaxRGB mapping preserves vivid cyan/azure/gold HDR highlights
+        // while strictly bounding peak channel at uTargetPeakNits (no hard white clipping).
+        float peakBlend = smoothstep(0.35 * target, 0.90 * target, peakIn);
+        float hybridGain = mix(mix(peakGain, lumaGain, 0.28), peakGain, peakBlend);
+        float safeMaxGain = target / peakIn;
         mappedNits = nits * min(hybridGain, safeMaxGain);
     }
 
-    // Filmic specular roll-off ONLY for extreme >88% highlight cores (natural glow to pure white)
-    float lumaNits = dot(mappedNits, vec3(0.2627, 0.6780, 0.0593));
+    // Perceptual highlight roll-off desaturation factor: active ONLY when highlights are actually compressed
+    float compFactor = clamp((effectiveSrcMax - target) / target, 0.0, 1.0);
     float mappedMax = max(max(mappedNits.r, mappedNits.g), mappedNits.b);
-    float hiRatio = smoothstep(0.88 * uTargetPeakNits, 1.12 * uTargetPeakNits, mappedMax);
-    mappedNits = mix(mappedNits, vec3(min(lumaNits, uTargetPeakNits)), hiRatio * 0.20);
+    float hiDesat = smoothstep(0.86 * target, target, mappedMax) * 0.14 * compFactor;
 
     if (uOutputHdr10 == 1) {
-        return pqOetf(clamp(mappedNits / 10000.0, 0.0, 1.0));
+        // Bit-exact HDR10 PQ passthrough when no highlight compression or contrast/saturation edit is active
+        if (hiDesat <= 1e-4 && abs(uContrast - 1.0) <= 1e-4 && abs(uSaturation - 1.0) <= 1e-4) {
+            return pqOetf(clamp(mappedNits / 10000.0, 0.0, 1.0));
+        }
+        vec3 hdrNorm2020 = clamp(mappedNits / target, 0.0, 1.0);
+        vec3 lab = bt2020ToOklab(hdrNorm2020);
+        lab.x = applyOklabContrast(lab.x, uContrast);
+        lab.yz *= max(uSaturation, 0.0) * (1.0 - hiDesat);
+        vec3 adj2020 = clamp(oklabToBt2020(lab), 0.0, 1.0);
+        return pqOetf(clamp(adj2020 * (target / 10000.0), 0.0, 1.0));
     } else {
-        vec3 sdrLinear2020 = mappedNits / max(uTargetPeakNits, 100.0);
-        vec3 sdrLinear709 = uBt2020ToBt709Mat * sdrLinear2020;
+        vec3 sdrLinear2020 = clamp(mappedNits / target, 0.0, 1.0);
+        vec3 lab = bt2020ToOklab(sdrLinear2020);
+        lab.x = applyOklabContrast(lab.x, uContrast);
+        lab.yz *= max(uSaturation, 0.0) * (1.0 - hiDesat);
+        vec3 sdrLinear709 = gamutMapOklabToBt709(lab);
 
-        // C1-continuous perceptual soft-clip gamut compression (BT.2020 -> BT.709):
-        // - Inside 80% of BT.709 gamut (all natural skin tones & everyday colors): 100% untouched.
-        // - Outside 80% (ultra-vivid BT.2020 cyan/jade/fire VFX): smoothly compressed along constant
-        //   luminance into [0.80 .. 1.00] so color gradients stay silky instead of flat-clipped!
-        float y709 = clamp(dot(sdrLinear709, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-        if (y709 > 1e-5) {
-            vec3 d = sdrLinear709 - vec3(y709);
-            float maxRatio = 0.0;
-            if (d.r < 0.0) maxRatio = max(maxRatio, -d.r / y709);
-            if (d.g < 0.0) maxRatio = max(maxRatio, -d.g / y709);
-            if (d.b < 0.0) maxRatio = max(maxRatio, -d.b / y709);
-            float head = max(1.0 - y709, 1e-4);
-            if (d.r > 0.0) maxRatio = max(maxRatio, d.r / head);
-            if (d.g > 0.0) maxRatio = max(maxRatio, d.g / head);
-            if (d.b > 0.0) maxRatio = max(maxRatio, d.b / head);
-
-            const float knee = 0.80;
-            if (maxRatio > knee) {
-                float excess = (maxRatio - knee) / (1.0 - knee);
-                float compressed = knee + (1.0 - knee) * (excess / (1.0 + excess));
-                sdrLinear709 = vec3(y709) + d * (compressed / maxRatio);
-            }
-        }
-
-        // Exact C0-continuous Rec.709 / BT.1886 OETF with crisp black floor
-        vec3 safeSdr = clamp(sdrLinear709, 0.0, 1.0);
-        float gammaExp = clamp(1.0 / (2.26 + 0.12 * clamp(uBrightnessBoost - 1.0, -0.25, 0.80)), 0.39, 0.49);
-        float toeVal = 1.099 * pow(0.018, gammaExp) - 0.099;
-        float toeSlope = toeVal / 0.018;
-        vec3 encoded = mix(
-            safeSdr * toeSlope,
-            1.099 * pow(max(safeSdr, vec3(0.018)), vec3(gammaExp)) - 0.099,
-            step(vec3(0.018), safeSdr)
-        );
-        encoded = clamp(encoded, 0.0, 1.0);
-
-        // Subtle perceptual S-curve micro-contrast (10% Hermite blend, black/white anchored at 0 & 1)
-        float encLuma0 = dot(encoded, vec3(0.2126, 0.7152, 0.0722));
-        if (encLuma0 > 1e-4 && encLuma0 < 0.9999) {
-            float sCurve = encLuma0 * encLuma0 * (3.0 - 2.0 * encLuma0);
-            float lumaCrisp = mix(encLuma0, sCurve, 0.10);
-            encoded = clamp(encoded * (lumaCrisp / encLuma0), 0.0, 1.0);
-        }
-
-        encoded = clamp((encoded - 0.5) * uContrast + 0.5, 0.0, 1.0);
-
-        // Adaptive Natural Vibrance: gentle +7% boost on low/mid chroma (jade/azure/foliage pop),
-        // smoothly tapering to 0% on high-chroma skin & reds so faces never oversaturate.
-        float encLuma = dot(encoded, vec3(0.2126, 0.7152, 0.0722));
-        float cMax = max(max(encoded.r, encoded.g), encoded.b);
-        float cMin = min(min(encoded.r, encoded.g), encoded.b);
-        float chroma = cMax - cMin;
-        float vibranceBoost = 1.0 + 0.07 * (1.0 - smoothstep(0.18, 0.62, chroma));
-        encoded = clamp(mix(vec3(encLuma), encoded, uSaturation * vibranceBoost), 0.0, 1.0);
-        return encoded;
+        // Pure Display Inverse-EOTF (BT.1886 / gamma 2.22, strictly decoupled from uBrightnessBoost)
+        const float gammaExp = 1.0 / 2.22;
+        vec3 safeSdr = max(clamp(sdrLinear709, 0.0, 1.0), vec3(1e-7));
+        return pow(safeSdr, vec3(gammaExp)) * step(vec3(1e-6), sdrLinear709);
     }
 }
 
@@ -1573,9 +2113,9 @@ vec3 sampleReshapedIpt(vec3 ch) {
 void main() {
     ivec2 pix = ivec2(gl_FragCoord.xy);
     vec3 gridIpt = vec3(
-        float(pix.x) * (1.0 / 63.0),
-        float(pix.y) * (1.0 / 31.0),
-        float(uSliceZ) * (1.0 / 31.0)
+        float(pix.x) * (1.0 / 64.0),
+        float(pix.y) * (1.0 / 32.0),
+        float(uSliceZ) * (1.0 / 32.0)
     );
 
     vec3 outRgb;
@@ -1619,6 +2159,7 @@ uniform mediump sampler3D uBakedLutTex;
 uniform int uPipelineMode;
 uniform int uSwapChroma;
 uniform mediump float uDitherScale;
+uniform highp vec2 uDitherOffset;
 uniform highp vec2 uTexelStep;
 uniform mediump float uCasSharpness;
 
@@ -1643,13 +2184,79 @@ mediump float applyCasLuma(
 }
 
 mediump vec3 sampleBaked3dLut(mediump vec3 rawYuv) {
-    mediump vec3 ch = clamp((uSwapChroma == 1) ? vec3(rawYuv.r, rawYuv.b, rawYuv.g) : rawYuv, 0.0, 1.0);
-    mediump vec3 uvw = ch * vec3(63.0 / 64.0, 31.0 / 32.0, 31.0 / 32.0)
-                     + vec3(0.5 / 64.0, 0.5 / 32.0, 0.5 / 32.0);
+    highp vec3 ch = clamp((uSwapChroma == 1) ? vec3(rawYuv.r, rawYuv.b, rawYuv.g) : rawYuv, 0.0, 1.0);
+    highp vec3 uvw = ch * vec3(64.0 / 65.0, 32.0 / 33.0, 32.0 / 33.0)
+                     + vec3(0.5 / 65.0, 0.5 / 33.0, 0.5 / 33.0);
     mediump vec3 rgb = texture(uBakedLutTex, uvw).rgb;
-    highp float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    mediump float dither = (ign - 0.5) * uDitherScale;
-    return clamp(rgb + dither, 0.0, 1.0);
+    highp float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + uDitherOffset, vec2(0.06711056, 0.00583715))));
+    highp float tpdf = (ign < 0.5)
+        ? (sqrt(max(2.0 * ign, 0.0)) - 1.0)
+        : (1.0 - sqrt(max(2.0 - 2.0 * ign, 0.0)));
+    mediump float dither = tpdf * uDitherScale;
+    mediump vec3 ditherMask = step(vec3(0.0005), rgb);
+    return clamp(rgb + dither * ditherMask, 0.0, 1.0);
+}
+"""
+
+        private const val PROBE_FRAGMENT_SHADER_EXT_YUV = """#version 300 es
+#extension GL_EXT_YUV_target : require
+precision mediump float;
+
+in highp vec2 vTexCoord;
+layout(location = 0) out mediump vec4 fragColor;
+uniform __samplerExternal2DY2YEXT uFrameTex;
+uniform int uSwapChroma;
+uniform highp vec2 uProbeStep;
+
+mediump vec2 samplePqPeakAndLuma(highp vec2 uv) {
+    mediump vec3 raw = texture(uFrameTex, uv).rgb;
+    mediump vec3 yuv = (uSwapChroma == 1) ? vec3(raw.r, raw.b, raw.g) : raw;
+    mediump float y = clamp((yuv.r - 64.0 / 1023.0) * (1023.0 / 876.0), 0.0, 1.0);
+    mediump float cb = (yuv.g - 0.5) * (1023.0 / 896.0);
+    mediump float cr = (yuv.b - 0.5) * (1023.0 / 896.0);
+    mediump float r = y + 1.4746 * cr;
+    mediump float g = y - 0.164553 * cb - 0.571353 * cr;
+    mediump float b = y + 1.8814 * cb;
+    mediump float mx = clamp(max(r, max(g, b)), 0.0, 1.0);
+    return vec2(mx, y);
+}
+
+void main() {
+    mediump vec2 s0 = samplePqPeakAndLuma(vTexCoord + vec2(-uProbeStep.x, -uProbeStep.y));
+    mediump vec2 s1 = samplePqPeakAndLuma(vTexCoord + vec2( uProbeStep.x, -uProbeStep.y));
+    mediump vec2 s2 = samplePqPeakAndLuma(vTexCoord + vec2(-uProbeStep.x,  uProbeStep.y));
+    mediump vec2 s3 = samplePqPeakAndLuma(vTexCoord + vec2( uProbeStep.x,  uProbeStep.y));
+    mediump float maxPq = max(max(s0.x, s1.x), max(s2.x, s3.x));
+    mediump float avgPq = 0.25 * (s0.y + s1.y + s2.y + s3.y);
+    fragColor = vec4(maxPq, avgPq, 0.0, 1.0);
+}
+"""
+
+        private const val PROBE_FRAGMENT_SHADER_OES_FALLBACK = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+
+in highp vec2 vTexCoord;
+layout(location = 0) out mediump vec4 fragColor;
+uniform samplerExternalOES uFrameTex;
+uniform int uSwapChroma;
+uniform highp vec2 uProbeStep;
+
+mediump vec2 samplePqPeakAndLuma(highp vec2 uv) {
+    mediump vec3 rgb = clamp(texture(uFrameTex, uv).rgb, 0.0, 1.0);
+    mediump float mx = max(rgb.r, max(rgb.g, rgb.b));
+    mediump float luma = dot(rgb, vec3(0.2627, 0.6780, 0.0593));
+    return vec2(mx, luma);
+}
+
+void main() {
+    mediump vec2 s0 = samplePqPeakAndLuma(vTexCoord + vec2(-uProbeStep.x, -uProbeStep.y));
+    mediump vec2 s1 = samplePqPeakAndLuma(vTexCoord + vec2( uProbeStep.x, -uProbeStep.y));
+    mediump vec2 s2 = samplePqPeakAndLuma(vTexCoord + vec2(-uProbeStep.x,  uProbeStep.y));
+    mediump vec2 s3 = samplePqPeakAndLuma(vTexCoord + vec2( uProbeStep.x,  uProbeStep.y));
+    mediump float maxPq = max(max(s0.x, s1.x), max(s2.x, s3.x));
+    mediump float avgPq = 0.25 * (s0.y + s1.y + s2.y + s3.y);
+    fragColor = vec4(maxPq, avgPq, 0.0, 1.0);
 }
 """
 

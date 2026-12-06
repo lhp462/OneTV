@@ -57,6 +57,7 @@ import com.onetv.core.player.dv.DoviAdaptiveExtractorsFactory
 import com.onetv.core.player.dv.DoviSessionBridge
 import com.onetv.core.player.dv.HardwareCapabilities
 import com.onetv.model.AudioPassthroughMode
+import com.onetv.model.AutoFrameRateMode
 import com.onetv.model.ChapterMarker
 import com.onetv.model.DvColorMode
 import com.onetv.model.DynamicRangeType
@@ -323,6 +324,14 @@ class AdaptivePlayerController(
         audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             ?.any { isBluetoothOutputDevice(it) } == true
     }.getOrDefault(false)
+
+    private fun toExoFrameRateStrategy(mode: AutoFrameRateMode): Int {
+        return when (mode) {
+            AutoFrameRateMode.OFF -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+            AutoFrameRateMode.SEAMLESS,
+            AutoFrameRateMode.ALWAYS -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        }
+    }
 
     private fun resolveEffectiveSettings(base: PlayerSettings = userSavedSettings): PlayerSettings {
         val btSafeAudio = if (sessionForceStereoPcmForBt &&
@@ -618,7 +627,7 @@ class AdaptivePlayerController(
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setLooper(Looper.getMainLooper())
             .setLoadControl(loadControl)
-            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+            .setVideoChangeFrameRateStrategy(toExoFrameRateStrategy(settings.autoFrameRateMode))
             .setHandleAudioBecomingNoisy(true)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -1046,6 +1055,8 @@ class AdaptivePlayerController(
 
             _uiState.update {
                 it.copy(
+                    frameRate = hintFrameRate.takeIf { f -> f > 0f } ?: 0f,
+                    videoBitrateBps = 0L,
                     errorMessage = null,
                     activeIntroPromptEndMs = null
                 )
@@ -1261,6 +1272,7 @@ class AdaptivePlayerController(
 
             val effective = resolveEffectiveSettings(newSettings)
             sessionBridge.playerSettings = effective
+            exoPlayer?.videoChangeFrameRateStrategy = toExoFrameRateStrategy(effective.autoFrameRateMode)
             exoPlayer?.audioSessionId?.let { applyAudioBoost(it, effective.audioBoostPercent) }
 
             val pipelineChanged = pipelineKey != effective.pipelineKey()

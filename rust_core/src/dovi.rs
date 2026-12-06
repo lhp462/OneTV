@@ -411,6 +411,9 @@ struct RpuSessionState {
     last_scene_min_pq: f32,
     last_scene_max_pq: f32,
     last_scene_avg_pq: f32,
+    last_l6_max_mdcv: f32,
+    last_l6_max_cll: f32,
+    last_l6_max_fall: f32,
 }
 
 impl RpuSessionState {
@@ -444,6 +447,9 @@ impl RpuSessionState {
             last_scene_min_pq: 62.0,
             last_scene_max_pq: 3079.0,
             last_scene_avg_pq: 2048.0,
+            last_l6_max_mdcv: 0.0,
+            last_l6_max_cll: 0.0,
+            last_l6_max_fall: 0.0,
         }
     }
 
@@ -513,10 +519,14 @@ pub fn parse_rpu_direct(
     raw_rpu: &[u8],
     lut_rgb_out: &mut [f32], // len >= 1024 * 3
     mmr_row_out: &mut [f32], // len >= 256 * 4
-    meta_out: &mut [f32; 28],
+    meta_out: &mut [f32],    // len >= 28 (optional 31 for Level 6 MDCV/MaxCLL/MaxFALL)
     flags_out: &mut [i32],   // len >= 8 (optional 12 for seq header sync)
 ) -> i32 {
-    if lut_rgb_out.len() < LUT_SIZE * 3 || mmr_row_out.len() < MMR_FLOATS || flags_out.len() < 8 {
+    if lut_rgb_out.len() < LUT_SIZE * 3
+        || mmr_row_out.len() < MMR_FLOATS
+        || meta_out.len() < 28
+        || flags_out.len() < 8
+    {
         return -1;
     }
     parse_rpu_with_callback_for_session(0, raw_rpu, meta_out, flags_out, |lut_rgb, mmr_opt| {
@@ -531,7 +541,7 @@ pub fn parse_rpu_direct(
 /// Backward-compatible wrapper using default session handle = 0.
 pub fn parse_rpu_with_callback<F>(
     raw_rpu: &[u8],
-    meta_out: &mut [f32; 28],
+    meta_out: &mut [f32],
     flags_out: &mut [i32],
     on_lut_changed: F,
 ) -> i32
@@ -547,14 +557,14 @@ where
 pub fn parse_rpu_with_callback_for_session<F>(
     session_handle: i64,
     raw_rpu: &[u8],
-    meta_out: &mut [f32; 28],
+    meta_out: &mut [f32],
     flags_out: &mut [i32],
     on_lut_changed: F,
 ) -> i32
 where
     F: FnOnce(&[f32], Option<&[f32]>) -> bool,
 {
-    if raw_rpu.len() < 4 || flags_out.len() < 8 {
+    if raw_rpu.len() < 4 || meta_out.len() < 28 || flags_out.len() < 8 {
         return -1;
     }
 
@@ -697,6 +707,22 @@ where
             state.last_scene_max_pq = l1.max_pq as f32;
             state.last_scene_avg_pq = l1.avg_pq as f32;
         }
+        if let Some(ExtMetadataBlock::Level6(l6)) = dm.get_block(6) {
+            if (100..=10000).contains(&l6.max_display_mastering_luminance) {
+                state.last_l6_max_mdcv = l6.max_display_mastering_luminance as f32;
+            }
+            if (100..=10000).contains(&l6.max_content_light_level) {
+                state.last_l6_max_cll = l6.max_content_light_level as f32;
+            }
+            if (10..=10000).contains(&l6.max_frame_average_light_level) {
+                state.last_l6_max_fall = l6.max_frame_average_light_level as f32;
+            }
+            if !state.last_dm_valid && l6.max_display_mastering_luminance > 0 {
+                let (s_min, s_max) = l6.source_meta_from_l6();
+                state.last_source_min_pq = s_min as f32;
+                state.last_source_max_pq = s_max as f32;
+            }
+        }
     }
 
     meta_out[0..3].copy_from_slice(&state.last_offset);
@@ -709,6 +735,11 @@ where
     meta_out[25] = state.last_scene_avg_pq;
     meta_out[26] = bl_depth as f32;
     meta_out[27] = state.last_color_space as f32;
+    if meta_out.len() >= 31 {
+        meta_out[28] = state.last_l6_max_mdcv;
+        meta_out[29] = state.last_l6_max_cll;
+        meta_out[30] = state.last_l6_max_fall;
+    }
 
     flags_out[0] = rpu.dovi_profile as i32;
     flags_out[1] = scene_refresh;
@@ -874,9 +905,10 @@ fn build_mapping_curve(
         for i in 0..LUT_SIZE {
             let x = i as f32 / (LUT_SIZE - 1) as f32;
             let base = i * 3;
-            if (lut_rgb[base] - x).abs() > 0.004
-                || (lut_rgb[base + 1] - x).abs() > 0.004
-                || (lut_rgb[base + 2] - x).abs() > 0.004
+            // Strict < 0.5 of a 10-bit code step (0.0004) so subtle RPU reshaping curves are never skipped
+            if (lut_rgb[base] - x).abs() > 0.0004
+                || (lut_rgb[base + 1] - x).abs() > 0.0004
+                || (lut_rgb[base + 2] - x).abs() > 0.0004
             {
                 is_identity = false;
                 break;

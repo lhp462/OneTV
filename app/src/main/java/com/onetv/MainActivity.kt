@@ -1,8 +1,14 @@
 package com.onetv
 
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
+import android.view.KeyEvent
 import android.view.WindowManager
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -43,6 +49,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.onetv.core.player.DisplayRefreshRateManager
 import com.onetv.ui.MainViewModel
 import com.onetv.ui.NavTab
 import com.onetv.ui.ScreenRoute
@@ -69,6 +76,29 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+
+    private var displayListenerRegistered = false
+    private val displayRefreshListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                publishCurrentDisplayRefreshTelemetry()
+            }
+        }
+    }
+
+    private fun publishCurrentDisplayRefreshTelemetry() {
+        val fps = viewModel.playerController.uiState.value.frameRate
+            .takeIf { it > 0f } ?: viewModel.playerController.sessionBridge.mediaHintFrameRate
+        val status = DisplayRefreshRateManager.queryCurrentStatus(this, fps)
+        viewModel.playerController.sessionBridge.updateTelemetry {
+            it.copy(
+                displayRefreshRateHz = status.activeRefreshRateHz,
+                displaySameResModeCount = status.supportedSameResModeCount
+            )
+        }
+    }
 
     private val videoStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -104,6 +134,33 @@ class MainActivity : ComponentActivity() {
                         videoStoragePermissionLauncher.launch(MainViewModel.requiredLocalVideoPermission())
                     }
                 }
+                launch {
+                    combine(
+                        viewModel.currentRoute,
+                        viewModel.playerController.uiState.map { it.frameRate }.distinctUntilChanged(),
+                        viewModel.settingsStore.settings.map { it.autoFrameRateMode }.distinctUntilChanged()
+                    ) { route, detectedFps, afrMode ->
+                        Triple(route as? ScreenRoute.Player, detectedFps, afrMode)
+                    }.collect { (playerRoute, detectedFps, afrMode) ->
+                        if (playerRoute != null) {
+                            val effectiveFps = detectedFps.takeIf { it > 0f }
+                                ?: playerRoute.selectedSource.videoSpec.frameRate
+                            val status = DisplayRefreshRateManager.applyForPlayback(
+                                activity = this@MainActivity,
+                                videoFps = effectiveFps,
+                                afrMode = afrMode
+                            )
+                            viewModel.playerController.sessionBridge.updateTelemetry {
+                                it.copy(
+                                    displayRefreshRateHz = status.activeRefreshRateHz,
+                                    displaySameResModeCount = status.supportedSameResModeCount
+                                )
+                            }
+                        } else {
+                            DisplayRefreshRateManager.restoreDefault(this@MainActivity)
+                        }
+                    }
+                }
             }
         }
 
@@ -119,6 +176,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        return try {
+            super.dispatchKeyEvent(event)
+        } catch (e: IllegalStateException) {
+            // Belt-and-suspenders TV guard against transient detached LayoutCoordinates during rapid D-pad mashing
+            if (e.message?.contains("isAttached") == true) {
+                Log.w("OneTV", "Ignored transient detached-coordinate focus race on key=${event.keyCode}", e)
+                true
+            } else {
+                throw e
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!displayListenerRegistered) {
+            runCatching {
+                val dm = getSystemService(DISPLAY_SERVICE) as? DisplayManager
+                dm?.registerDisplayListener(displayRefreshListener, Handler(Looper.getMainLooper()))
+                displayListenerRegistered = true
+            }
+        }
+        publishCurrentDisplayRefreshTelemetry()
+    }
+
     override fun onResume() {
         super.onResume()
         applyImmersiveStickyFullscreen()
@@ -127,6 +210,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (displayListenerRegistered) {
+            runCatching {
+                val dm = getSystemService(DISPLAY_SERVICE) as? DisplayManager
+                dm?.unregisterDisplayListener(displayRefreshListener)
+            }
+            displayListenerRegistered = false
+        }
+        DisplayRefreshRateManager.restoreDefault(this)
         viewModel.onAppBackgrounded()
     }
 
@@ -276,13 +367,15 @@ private fun LibraryCatalogHost(
 
     val topNavFocus = remember { FocusRequester() }
     val contentEntryFocus = remember { FocusRequester() }
+    var topNavHasFocus by remember { mutableStateOf(false) }
     Box(modifier = Modifier.fillMaxSize()) {
         LibraryCatalogGridScreen(
             viewModel = viewModel,
             library = library,
             topBarPadding = 84.dp,
             topNavFocusRequester = topNavFocus,
-            contentEntryFocusRequester = contentEntryFocus
+            contentEntryFocusRequester = contentEntryFocus,
+            topNavHasFocus = topNavHasFocus
         )
         OneTvTopNavBar(
             selectedTab = NavTab.LIBRARIES,
@@ -301,7 +394,8 @@ private fun LibraryCatalogHost(
             },
             hasAppUpdate = hasUpdate,
             activeTabFocusRequester = topNavFocus,
-            contentEntryFocusRequester = contentEntryFocus
+            contentEntryFocusRequester = contentEntryFocus,
+            onFocusPresenceChanged = { topNavHasFocus = it }
         )
     }
 }
@@ -319,6 +413,7 @@ private fun MainTabHost(
 
     val topNavFocus = remember { FocusRequester() }
     val contentEntryFocus = remember(tab) { FocusRequester() }
+    var topNavHasFocus by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         when (tab) {
@@ -330,7 +425,8 @@ private fun MainTabHost(
                     dashboard = homeState,
                     isLoading = isHomeLoading,
                     topNavFocusRequester = topNavFocus,
-                    contentEntryFocusRequester = contentEntryFocus
+                    contentEntryFocusRequester = contentEntryFocus,
+                    topNavHasFocus = topNavHasFocus
                 )
             }
             NavTab.LIBRARIES -> {
@@ -339,23 +435,27 @@ private fun MainTabHost(
                     viewModel = viewModel,
                     dashboard = homeState,
                     topNavFocusRequester = topNavFocus,
-                    contentEntryFocusRequester = contentEntryFocus
+                    contentEntryFocusRequester = contentEntryFocus,
+                    topNavHasFocus = topNavHasFocus
                 )
             }
             NavTab.SEARCH -> GlobalSearchScreen(
                 viewModel = viewModel,
                 topNavFocusRequester = topNavFocus,
-                contentEntryFocusRequester = contentEntryFocus
+                contentEntryFocusRequester = contentEntryFocus,
+                topNavHasFocus = topNavHasFocus
             )
             NavTab.SOURCES -> SourcesManagementScreen(
                 viewModel = viewModel,
                 topNavFocusRequester = topNavFocus,
-                contentEntryFocusRequester = contentEntryFocus
+                contentEntryFocusRequester = contentEntryFocus,
+                topNavHasFocus = topNavHasFocus
             )
             NavTab.SETTINGS -> DecoderSettingsScreen(
                 viewModel = viewModel,
                 topNavFocusRequester = topNavFocus,
-                contentEntryFocusRequester = contentEntryFocus
+                contentEntryFocusRequester = contentEntryFocus,
+                topNavHasFocus = topNavHasFocus
             )
         }
 
@@ -369,7 +469,8 @@ private fun MainTabHost(
             onRefresh = { viewModel.refreshHome() },
             hasAppUpdate = hasUpdate,
             activeTabFocusRequester = topNavFocus,
-            contentEntryFocusRequester = contentEntryFocus
+            contentEntryFocusRequester = contentEntryFocus,
+            onFocusPresenceChanged = { topNavHasFocus = it }
         )
     }
 }

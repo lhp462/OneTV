@@ -319,11 +319,11 @@ private class DoviInterceptorTrackOutput(
                 // Parse DoVi RPU metadata for BOTH Profile 5 reshaping AND Profile 7/8 dynamic L1 HDR10->SDR mapping!
                 parseRpuForGl = interceptSamples
                 convertP7ToP81 = false
-                if (!interceptSamples && isHevcBase &&
+                if (isHevcBase &&
                     (mergedStaticHdr == null || mergedStaticHdr.maxCllNits <= 0f || mergedStaticHdr.maxMasteringNits <= 0f)
                 ) {
                     hdr10SeiProbeFramesRemaining = 4
-                    if (seiProbeBuf.isEmpty()) seiProbeBuf = ByteArray(4096)
+                    if (!interceptSamples && seiProbeBuf.isEmpty()) seiProbeBuf = ByteArray(4096)
                 }
                 val cleanInit = format.initializationData.filterNot {
                     DoviBitstreamParser.isDoviConfigInitBlock(it)
@@ -456,6 +456,22 @@ private class DoviInterceptorTrackOutput(
         val actualSampleLen = sampleEnd - sampleStart
 
         if (actualSampleLen > 0) {
+            // Also probe initial intercepted frames (e.g. DoVi P8 MKVs whose RPU lives in BlockAdditions)
+            // for HEVC PREFIX_SEI MDCV/CLLI so HDR10->SDR mapping still gets exact MaxCLL/MDCV!
+            if (hdr10SeiProbeFramesRemaining > 0 && rpuParser.parsedFrameCount == 0L) {
+                val foundSei = Hdr10StaticMetadataParser.parseHevcAccessUnitSei(
+                    stagingBuffer, sampleStart, minOf(actualSampleLen, 4096), nalLengthSize
+                )
+                if (foundSei != null) {
+                    sessionBridge.updateHdr10StaticMetadata(foundSei)
+                }
+                val cur = sessionBridge.hdr10StaticMeta
+                if (cur != null && cur.maxCllNits > 0f && cur.maxMasteringNits > 0f) {
+                    hdr10SeiProbeFramesRemaining = 0
+                } else {
+                    hdr10SeiProbeFramesRemaining = (hdr10SeiProbeFramesRemaining - 1).coerceAtLeast(0)
+                }
+            }
             val filteredLen: Int
             val rpuLen: Int
             val directRpu = if (NativeDoviBridge.isNativeAvailable) {

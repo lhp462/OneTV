@@ -27,6 +27,7 @@ data class HardwareCapabilities(
     val displaySupportsHdr10Plus: Boolean = false,
     val displaySupportsHlg: Boolean = false,
     val displayMaxLuminanceNits: Float = 300f,
+    val displayMaxLuminanceReported: Boolean = false,
     val displayMinLuminanceNits: Float = 0.05f,
     val codecSupportsHwDvP5: Boolean = false,
     val codecSupportsHwDvP7: Boolean = false,
@@ -92,8 +93,14 @@ object DeviceCapabilitiesDetector {
             Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS in hdrTypes
         } else false
 
-        val maxNits = (hdrCaps?.desiredMaxLuminance ?: -1f).let {
-            if (it > 50f) it else if (displaySupportsHdr10 || displaySupportsDv) 800f else 250f
+        val rawMaxNits = hdrCaps?.desiredMaxLuminance ?: -1f
+        val maxNitsReported = rawMaxNits in 100f..10000f
+        val maxNits = if (maxNitsReported) {
+            rawMaxNits
+        } else if (displaySupportsHdr10 || displaySupportsDv) {
+            1000f
+        } else {
+            250f
         }
         val minNits = (hdrCaps?.desiredMinLuminance ?: 0.05f).coerceAtLeast(0.001f)
 
@@ -235,6 +242,7 @@ object DeviceCapabilitiesDetector {
             displaySupportsHdr10Plus = displaySupportsHdr10Plus,
             displaySupportsHlg = displaySupportsHlg,
             displayMaxLuminanceNits = maxNits,
+            displayMaxLuminanceReported = maxNitsReported,
             displayMinLuminanceNits = minNits,
             codecSupportsHwDvP5 = effectiveDvP5,
             codecSupportsHwDvP7 = effectiveDvP7,
@@ -273,8 +281,14 @@ object DeviceCapabilitiesDetector {
             Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS in hdrTypes
         } else false
 
-        val maxNits = (hdrCaps?.desiredMaxLuminance ?: -1f).let {
-            if (it > 50f) it else if (displaySupportsHdr10 || displaySupportsDv) 800f else 250f
+        val rawMaxNits = hdrCaps?.desiredMaxLuminance ?: -1f
+        val maxNitsReported = rawMaxNits in 100f..10000f
+        val maxNits = if (maxNitsReported) {
+            rawMaxNits
+        } else if (displaySupportsHdr10 || displaySupportsDv) {
+            1000f
+        } else {
+            250f
         }
         val minNits = (hdrCaps?.desiredMinLuminance ?: 0.05f).coerceAtLeast(0.001f)
 
@@ -295,6 +309,7 @@ object DeviceCapabilitiesDetector {
             displaySupportsHdr10Plus = displaySupportsHdr10Plus,
             displaySupportsHlg = displaySupportsHlg,
             displayMaxLuminanceNits = maxNits,
+            displayMaxLuminanceReported = maxNitsReported,
             displayMinLuminanceNits = minNits,
             codecSupportsHwDvP5 = if (isUncertifiedAmlogic) false else current.rawCodecSupportsHwDvP5,
             codecSupportsHwDvP7 = if (isUncertifiedAmlogic) false else current.rawCodecSupportsHwDvP7,
