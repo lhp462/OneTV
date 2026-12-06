@@ -797,7 +797,8 @@ fun DecoderSettingsScreen(
                                         dvColorMode = defaults.dvColorMode,
                                         tonemapCurve = defaults.tonemapCurve,
                                         toneExposureGain = defaults.toneExposureGain,
-                                        sdrTargetPeakNits = defaults.sdrTargetPeakNits
+                                        sdrTargetPeakNits = defaults.sdrTargetPeakNits,
+                                        detailEnhancement = defaults.detailEnhancement
                                     )
                                 }
                             })

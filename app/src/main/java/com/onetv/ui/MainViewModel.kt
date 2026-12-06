@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.onetv.BuildConfig
 import com.onetv.OneTvApp
 import com.onetv.core.player.AdaptivePlayerController
+import com.onetv.core.player.MediaSourceSelector
 import com.onetv.core.portal.LanConfigPortalServer
 import com.onetv.core.update.AppUpdateManager
 import com.onetv.core.update.AppUpdateParser
@@ -983,7 +984,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     DetailScreenState(
                         isLoading = false,
                         item = epDetail,
-                        selectedSourceIndex = 0
+                        selectedSourceIndex = pickDefaultSourceIndex(epDetail.mediaSources)
                     )
                 )
                 return
@@ -1051,7 +1052,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 DetailScreenState(
                     isLoading = false,
                     item = detailed,
-                    selectedSourceIndex = 0
+                    selectedSourceIndex = pickDefaultSourceIndex(detailed.mediaSources)
                 )
             )
         }
@@ -1111,9 +1112,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("已保存片头片尾设置")
     }
 
+    fun pickDefaultSourceIndex(sources: List<MediaSourceVersion>): Int {
+        return MediaSourceSelector.pickBestDefaultSourceIndex(
+            sources = sources,
+            caps = playerController.currentHardwareCaps(),
+            settings = settingsStore.settings.value
+        )
+    }
+
     fun startPlayback(
         item: MediaItemModel,
-        sourceIndex: Int = 0,
+        sourceIndex: Int = -1,
         episodePlaylist: List<MediaItemModel> = emptyList(),
         fromBeginning: Boolean = false,
         overrideStartPositionMs: Long? = null
@@ -1170,14 +1179,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: eps.firstOrNull { !it.isPlayed }
                 ?: eps.firstOrNull()
             if (targetEp != null) {
-                startPlaybackInternal(targetEp, 0, eps, fromBeginning)
+                startPlaybackInternal(targetEp, -1, eps, fromBeginning)
             } else {
                 showToast("暂无可播放剧集")
             }
             return
         }
 
-        val rawSource = fullItem.mediaSources.getOrNull(sourceIndex)
+        val resolvedSourceIndex = if (sourceIndex >= 0) {
+            sourceIndex
+        } else {
+            pickDefaultSourceIndex(fullItem.mediaSources)
+        }
+        val rawSource = fullItem.mediaSources.getOrNull(resolvedSourceIndex)
             ?: fullItem.mediaSources.firstOrNull()
             ?: fullItem.directPath?.let { directUrl ->
                 MediaSourceVersion(
@@ -1302,7 +1316,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val epCode = formatEpisodeCode(nextEp, activeEpIdx + 2)
                     val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
                     showToast("本集已播完，正在自动播放下一集：$label")
-                    startPlayback(nextEp, 0, activePlaylist, fromBeginning = true)
+                    startPlayback(nextEp, -1, activePlaylist, fromBeginning = true)
                 }
             }
         }
@@ -1348,7 +1362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val epCode = formatEpisodeCode(prevEp, idx)
         val label = listOf(epCode, prevEp.title).filter { it.isNotBlank() }.joinToString(" ")
         showToast("正在播放上一集：$label")
-        startPlayback(prevEp, 0, current.episodePlaylist, fromBeginning = false)
+        startPlayback(prevEp, -1, current.episodePlaylist, fromBeginning = false)
     }
 
     fun playNextEpisode() {
@@ -1376,7 +1390,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val epCode = formatEpisodeCode(nextEp, idx + 2)
         val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
         showToast("正在播放下一集：$label")
-        startPlayback(nextEp, 0, current.episodePlaylist, fromBeginning = false)
+        startPlayback(nextEp, -1, current.episodePlaylist, fromBeginning = false)
     }
 
     fun selectEpisodeFromPlayer(targetEp: MediaItemModel) {
@@ -1399,7 +1413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val epCode = formatEpisodeCode(targetEp)
         val label = listOf(epCode, targetEp.title).filter { it.isNotBlank() }.joinToString(" ")
         showToast("正在切换剧集：$label")
-        startPlayback(targetEp, 0, current.episodePlaylist, fromBeginning = false)
+        startPlayback(targetEp, -1, current.episodePlaylist, fromBeginning = false)
     }
 
     fun playDirectUrl(title: String, url: String) {

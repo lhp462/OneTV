@@ -83,6 +83,7 @@ import kotlinx.coroutines.launch
 fun ItemDetailScreen(viewModel: MainViewModel) {
     val state by viewModel.detailState.collectAsState()
     val servers by viewModel.settingsStore.servers.collectAsState()
+    val settings by viewModel.settingsStore.settings.collectAsState()
     val skipConfigs by viewModel.settingsStore.skipConfigs.collectAsState()
     val item = state.item
     var showSkipEditor by remember(item?.id) { mutableStateOf(false) }
@@ -133,12 +134,20 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                 ?: state.episodes.firstOrNull()
         } else null
     }
+    val seriesPreferredSource = remember(seriesTargetEp?.id, seriesTargetEp?.mediaSources, settings.dvColorMode) {
+        val epSources = seriesTargetEp?.mediaSources.orEmpty()
+        if (epSources.isEmpty()) null else epSources.getOrNull(viewModel.pickDefaultSourceIndex(epSources))
+    }
     val watchedCountInSeason = remember(state.episodes) { state.episodes.count { it.isPlayed } }
     val epPosInSeason = remember(state.episodes, seriesTargetEp?.id) {
         seriesTargetEp?.id?.let { tid -> state.episodes.indexOfFirst { it.id == tid } } ?: -1
     }
-    val activeVideoSpec = selectedSource?.videoSpec ?: seriesTargetEp?.videoSpec ?: item.videoSpec
+    val activeVideoSpec = selectedSource?.videoSpec
+        ?: seriesPreferredSource?.videoSpec
+        ?: seriesTargetEp?.videoSpec
+        ?: item.videoSpec
     val activeAudioSpec = selectedSource?.audioStreams?.firstOrNull()
+        ?: seriesPreferredSource?.audioStreams?.firstOrNull()
         ?: seriesTargetEp?.primaryAudioSpec
         ?: item.primaryAudioSpec
     val remainingMs = if (seriesTargetEp != null && seriesTargetEp.durationMs > 0L) {
@@ -489,7 +498,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                     if (item.type == MediaItemType.SERIES && seriesTargetEp != null) {
                                         viewModel.startPlayback(
                                             item = seriesTargetEp,
-                                            sourceIndex = state.selectedSourceIndex,
+                                            sourceIndex = -1,
                                             episodePlaylist = state.episodes,
                                             fromBeginning = !hasSeriesMidProgress
                                         )
@@ -510,7 +519,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                     onClick = {
                                         viewModel.startPlayback(
                                             item = seriesTargetEp ?: item,
-                                            sourceIndex = state.selectedSourceIndex,
+                                            sourceIndex = -1,
                                             episodePlaylist = state.episodes,
                                             fromBeginning = true
                                         )
@@ -757,7 +766,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                         onClick = {
                                             viewModel.startPlayback(
                                                 item = ep,
-                                                sourceIndex = 0,
+                                                sourceIndex = -1,
                                                 episodePlaylist = state.episodes
                                             )
                                         }

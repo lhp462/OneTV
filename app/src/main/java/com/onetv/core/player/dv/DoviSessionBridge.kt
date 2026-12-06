@@ -18,6 +18,9 @@ data class ActiveDvTelemetry(
     val parsedRpuFrames: Long = 0L,
     val currentSceneMaxNits: Float = 0f,
     val currentSceneAvgNits: Float = 0f,
+    val hdr10MaxCllNits: Float = 0f,
+    val hdr10MaxFallNits: Float = 0f,
+    val hdr10MasteringMaxNits: Float = 0f,
     val glExtYuvTargetActive: Boolean = false,
     val gl10BitHdrSurfaceActive: Boolean = false,
     val rustNativeCoreActive: Boolean = NativeDoviBridge.isNativeAvailable,
@@ -45,6 +48,9 @@ class DoviSessionBridge(
     @Volatile
     var mediaHintFrameRate: Float = 0f
 
+    @Volatile
+    var hdr10StaticMeta: Hdr10StaticMetadata? = null
+
     private val _telemetry = MutableStateFlow(ActiveDvTelemetry())
     val telemetry: StateFlow<ActiveDvTelemetry> = _telemetry.asStateFlow()
 
@@ -61,6 +67,7 @@ class DoviSessionBridge(
         mediaHintDynamicRange = hintRange
         mediaHintDvProfile = hintDvProfile
         mediaHintFrameRate = hintFrameRate
+        hdr10StaticMeta = null
         synchronized(ringLock) {
             ringBuffer.fill(null)
             ringWriteIdx = 0
@@ -109,6 +116,19 @@ class DoviSessionBridge(
                     currentSceneAvgNits = avgNits
                 )
             }
+        }
+    }
+
+    fun updateHdr10StaticMetadata(meta: Hdr10StaticMetadata?) {
+        if (meta == null || !meta.hasValidData) return
+        val merged = hdr10StaticMeta?.mergeWith(meta) ?: meta
+        hdr10StaticMeta = merged
+        updateTelemetry { cur ->
+            cur.copy(
+                hdr10MaxCllNits = merged.maxCllNits,
+                hdr10MaxFallNits = merged.maxFallNits,
+                hdr10MasteringMaxNits = merged.maxMasteringNits
+            )
         }
     }
 

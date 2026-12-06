@@ -153,6 +153,11 @@ class AdaptivePlayerController(
         }
     }
 
+    fun currentHardwareCaps(): HardwareCapabilities {
+        ensureHardwareCapsLoadedSync()
+        return hardwareCaps
+    }
+
     fun refreshDisplayCapabilitiesAsync() {
         scope.launch(Dispatchers.IO) {
             refreshDisplayCapabilities()

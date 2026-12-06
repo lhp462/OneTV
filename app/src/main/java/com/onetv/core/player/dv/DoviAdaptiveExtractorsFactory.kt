@@ -140,6 +140,9 @@ private class DoviInterceptorTrackOutput(
     private var parseRpuForGl = false
     private var convertP7ToP81 = false
     private var nalLengthSize = 4
+    private var hdr10SeiProbeFramesRemaining = 0
+    private var seiProbeBuf: ByteArray = ByteArray(0)
+    private var seiProbeLen = 0
 
     // Lazily allocated only when sample interception is active -> 0 bytes allocated for plain passthrough streams!
     private var stagingBuffer: ByteArray = ByteArray(0)
@@ -152,6 +155,7 @@ private class DoviInterceptorTrackOutput(
 
     fun onSeek() {
         stagingLen = 0
+        seiProbeLen = 0
     }
 
     fun release() {
@@ -227,6 +231,13 @@ private class DoviInterceptorTrackOutput(
         )
 
         rpuParser.reset()
+        seiProbeLen = 0
+        hdr10SeiProbeFramesRemaining = 0
+
+        val staticFromColor = Hdr10StaticMetadataParser.parseCta861StaticInfo(format.colorInfo?.hdrStaticInfo)
+        val staticFromInit = if (isHevcBase) Hdr10StaticMetadataParser.parseHvccInitData(format.initializationData) else null
+        val mergedStaticHdr = staticFromColor?.mergeWith(staticFromInit) ?: staticFromInit
+        sessionBridge.updateHdr10StaticMetadata(mergedStaticHdr)
 
         val rewrittenFormat: Format = when (strategy) {
             DvPipelineStrategy.STANDARD_PASSTHROUGH,
@@ -305,11 +316,15 @@ private class DoviInterceptorTrackOutput(
                 )
                 stripRpuNal = interceptSamples
                 stripElNal = interceptSamples
-                parseRpuForGl = interceptSamples && (
-                    strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_HDR10 ||
-                        strategy == DvPipelineStrategy.DV_P5_GPU_RESHAPE_TO_SDR
-                )
+                // Parse DoVi RPU metadata for BOTH Profile 5 reshaping AND Profile 7/8 dynamic L1 HDR10->SDR mapping!
+                parseRpuForGl = interceptSamples
                 convertP7ToP81 = false
+                if (!interceptSamples && isHevcBase &&
+                    (mergedStaticHdr == null || mergedStaticHdr.maxCllNits <= 0f || mergedStaticHdr.maxMasteringNits <= 0f)
+                ) {
+                    hdr10SeiProbeFramesRemaining = 4
+                    if (seiProbeBuf.isEmpty()) seiProbeBuf = ByteArray(4096)
+                }
                 val cleanInit = format.initializationData.filterNot {
                     DoviBitstreamParser.isDoviConfigInitBlock(it)
                 }
@@ -358,6 +373,21 @@ private class DoviInterceptorTrackOutput(
         sampleDataPart: Int
     ): Int {
         if (!interceptSamples) {
+            if (hdr10SeiProbeFramesRemaining > 0 && seiProbeLen < seiProbeBuf.size) {
+                val toRead = minOf(length, seiProbeBuf.size - seiProbeLen)
+                val bytesRead = input.read(seiProbeBuf, seiProbeLen, toRead)
+                if (bytesRead == C.RESULT_END_OF_INPUT) {
+                    if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                    throw java.io.EOFException()
+                }
+                if (bytesRead > 0) {
+                    reusableParsable.reset(seiProbeBuf, seiProbeLen + bytesRead)
+                    reusableParsable.position = seiProbeLen
+                    delegate.sampleData(reusableParsable, bytesRead, sampleDataPart)
+                    seiProbeLen += bytesRead
+                }
+                return bytesRead
+            }
             return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
         }
         ensureCapacity(stagingLen + length)
@@ -372,6 +402,13 @@ private class DoviInterceptorTrackOutput(
 
     override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
         if (!interceptSamples) {
+            if (hdr10SeiProbeFramesRemaining > 0 && seiProbeLen < seiProbeBuf.size) {
+                val copyLen = minOf(length, seiProbeBuf.size - seiProbeLen, data.bytesLeft())
+                if (copyLen > 0) {
+                    System.arraycopy(data.data, data.position, seiProbeBuf, seiProbeLen, copyLen)
+                    seiProbeLen += copyLen
+                }
+            }
             delegate.sampleData(data, length, sampleDataPart)
             return
         }
@@ -388,6 +425,23 @@ private class DoviInterceptorTrackOutput(
         cryptoData: TrackOutput.CryptoData?
     ) {
         if (!interceptSamples || cryptoData != null) {
+            if (!interceptSamples && hdr10SeiProbeFramesRemaining > 0) {
+                if (seiProbeLen >= 8) {
+                    val found = Hdr10StaticMetadataParser.parseHevcAccessUnitSei(
+                        seiProbeBuf, 0, seiProbeLen, nalLengthSize
+                    )
+                    if (found != null) {
+                        sessionBridge.updateHdr10StaticMetadata(found)
+                    }
+                }
+                seiProbeLen = 0
+                val cur = sessionBridge.hdr10StaticMeta
+                if (cur != null && cur.maxCllNits > 0f && cur.maxMasteringNits > 0f) {
+                    hdr10SeiProbeFramesRemaining = 0
+                } else {
+                    hdr10SeiProbeFramesRemaining = (hdr10SeiProbeFramesRemaining - 1).coerceAtLeast(0)
+                }
+            }
             if (stagingLen > 0) {
                 reusableParsable.reset(stagingBuffer, stagingLen)
                 delegate.sampleData(reusableParsable, stagingLen)

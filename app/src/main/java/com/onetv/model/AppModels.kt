@@ -328,6 +328,13 @@ enum class GpuSamplerMode(val label: String) {
     OES_INVERSE_CSC("OES 逆矩阵兼容")
 }
 
+@Serializable
+enum class DetailEnhancementLevel(val label: String, val casStrength: Float) {
+    OFF("关闭", 0.0f),
+    STANDARD("标准", 0.115f),
+    VIVID("清晰", 0.150f)
+}
+
 @Immutable
 @Serializable
 data class PlayerSettings(
@@ -343,6 +350,7 @@ data class PlayerSettings(
     val hdrTargetPeakNits: Float = 1000f,
     val saturation: Float = 1.0f,
     val contrast: Float = 1.0f,
+    val detailEnhancement: DetailEnhancementLevel = DetailEnhancementLevel.STANDARD,
     val preferHardwareDecode: Boolean = true,
     val audioOutputMode: AudioPassthroughMode = AudioPassthroughMode.PCM_DECODE,
     val audioBoostPercent: Int = 100,

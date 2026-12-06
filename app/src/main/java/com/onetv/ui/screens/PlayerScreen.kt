@@ -96,6 +96,7 @@ import com.onetv.core.player.PlaybackUiState
 import com.onetv.core.player.dv.AdaptiveDvGlSurfaceView
 import com.onetv.core.player.dv.DvPipelineStrategy
 import com.onetv.model.AudioPassthroughMode
+import com.onetv.model.DetailEnhancementLevel
 import com.onetv.model.DvColorMode
 import com.onetv.model.DynamicRangeType
 import com.onetv.model.MediaItemModel
@@ -661,6 +662,7 @@ fun AdaptiveVideoPlayerScreen(
                     settings.toneExposureGain,
                     settings.tonemapCurve,
                     settings.sdrTargetPeakNits,
+                    settings.detailEnhancement,
                     settings.swapUvChroma,
                     settings.gpuSamplerMode,
                     settings.maliPerformanceCap1080p,
@@ -1663,6 +1665,25 @@ private fun DoviColorDrawerContent(
                     })
                 }
             }
+
+            LazyRow(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item(key = "cas_label") {
+                    Text("细节锐化 (CAS)", color = OneTvColors.TextMuted, fontSize = 12.sp)
+                }
+                itemsIndexed(DetailEnhancementLevel.entries, key = { _, lvl -> lvl.name }) { _, lvl ->
+                    TvActionButton(
+                        text = lvl.label,
+                        compact = true,
+                        isSelected = settings.detailEnhancement == lvl,
+                        onClick = {
+                            viewModel.updatePlayerSettings { it.copy(detailEnhancement = lvl) }
+                        }
+                    )
+                }
+            }
         } else {
             Text(
                 text = "当前为电视原生硬件直通输出，色域与高光由电视原厂引擎自动校准；GPU 采样与 BT.2390 曲线已全自动接管。",
@@ -1962,9 +1983,13 @@ private fun VersionsDrawerContent(
                 items = route.item.mediaSources,
                 key = { idx, src -> "${idx}_${src.id}" }
             ) { idx, src ->
-                val badge = listOf(src.videoSpec.resolutionBadge, src.videoSpec.dynamicRange.badge)
+                val mbpsTag = (src.bitrateBps.takeIf { it > 0L } ?: src.videoSpec.bitrateBps)
+                    .takeIf { it > 0L }
+                    ?.let { String.format("%.1f Mbps", it / 1_000_000.0) }
+                    .orEmpty()
+                val badge = listOf(src.videoSpec.resolutionBadge, src.videoSpec.dynamicRange.badge, mbpsTag)
                     .filter { it.isNotBlank() }
-                    .joinToString(" ")
+                    .joinToString(" · ")
                 val label = if (badge.isNotBlank()) "${src.name} ($badge)" else src.name
                 TvActionButton(
                     text = label,
@@ -2333,7 +2358,8 @@ private fun PlayerDiagnosticsOverlay(
         DiagLine(
             "渲染输出",
             if (useGlRenderer) {
-                "GLES30 3D-LUT (EXT_YUV=${telemetry.glExtYuvTargetActive})"
+                val casTag = controller.sessionBridge.playerSettings.detailEnhancement.label
+                "GLES30 64×32 3D-LUT (EXT_YUV=${telemetry.glExtYuvTargetActive} · CAS=$casTag)"
             } else {
                 "Hardware Overlay (SurfaceView 直通)"
             }
@@ -2342,10 +2368,25 @@ private fun PlayerDiagnosticsOverlay(
             "原生加速引擎",
             if (telemetry.rustNativeCoreActive) "Rust Native (SIMD / RPU / FIR / 拼音)" else "Kotlin 引擎"
         )
-        DiagLine(
-            "RPU 动态元数据",
-            "${telemetry.parsedRpuFrames} 帧 | L1 Max=${telemetry.currentSceneMaxNits.toInt()} nits"
-        )
+        if (telemetry.parsedRpuFrames > 0L) {
+            DiagLine(
+                "RPU 动态元数据",
+                "${telemetry.parsedRpuFrames} 帧 | L1 Max=${telemetry.currentSceneMaxNits.toInt()} nits"
+            )
+        } else if (telemetry.hdr10MaxCllNits > 0f || telemetry.hdr10MasteringMaxNits > 0f) {
+            val cllStr = if (telemetry.hdr10MaxCllNits > 0f) "${telemetry.hdr10MaxCllNits.toInt()}" else "-"
+            val fallStr = if (telemetry.hdr10MaxFallNits > 0f) "${telemetry.hdr10MaxFallNits.toInt()}" else "-"
+            val mdcvStr = if (telemetry.hdr10MasteringMaxNits > 0f) "${telemetry.hdr10MasteringMaxNits.toInt()}" else "-"
+            DiagLine(
+                "HDR10 静态元数据",
+                "MaxCLL $cllStr · MaxFALL $fallStr · MDCV $mdcvStr nits"
+            )
+        } else {
+            DiagLine(
+                "动态/静态元数据",
+                "无 RPU/SEI 元数据（默认 850 nits 曲线）"
+            )
+        }
         val mbps = if (uiState.videoBitrateBps > 0) {
             String.format("%.1f Mbps", uiState.videoBitrateBps / 1_000_000.0)
         } else "自适应"
