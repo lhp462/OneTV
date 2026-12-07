@@ -1,5 +1,6 @@
 package com.onetv
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.os.Bundle
@@ -176,6 +177,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         return try {
             super.dispatchKeyEvent(event)
