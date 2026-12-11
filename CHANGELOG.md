@@ -1,5 +1,20 @@
 # 更新日志
 
+## v2.4.6
+
+### 修复 4K HEVC 拖动进度条/断点续播永久缓冲卡死、进度条缓冲真实展示与搜索清空崩溃
+- **彻底修复 4K HEVC 拖动进度条与断点续播“已缓冲却一直显示缓冲中”的解码死锁**：
+  - 针对 Rockchip 等电视盒子硬解器（如 RK356x `OMX.rk.video_decoder.hevc`）在 `SeekParameters.EXACT` 下连续跳过大量 `decodeOnly` 帧（如 8 帧层级 B 帧金字塔 4K HDR10 片源）触发输出卡死的问题，新增方向感知关键帧对齐快速寻址（`selectFastSeekParameters`）：小幅快进对齐 `NEXT_SYNC`、小幅快退与边缘对齐 `PREVIOUS_SYNC`、长距离拖动对齐 `CLOSEST_SYNC`，将 `decodeOnly` 跳过帧降为 0，大幅加快所有盒子 4K 拖动出画速度。
+  - 修复 Media3 `prepare()` 阶段忽略初始 `startPositionMs` 关键帧对齐的问题：在 `onTracksChanged` 拿到非空轨道（`SeekMap` 就绪）时自动对齐至前一个 `PREVIOUS_SYNC` 关键帧，确保「继续播放」冷启动续播同样瞬时出画。
+  - 新增满缓冲解码卡死自愈守护：若出现内存已缓冲 ≥8 秒但仍停滞缓冲 ≥5 秒的极端厂商硬解异常，自动向下一干净关键帧轻推一次，避免永久转圈。
+- **进度条缓冲范围真实展示与更快起播响应**：
+  - 拖动进度条或跳转时立即同步 `bufferedPositionMs`，不再残留旧位置缓冲条；进度条缓冲段改为仅从当前播放位置向前绘制至已缓冲位置，准确反映实际内存缓冲区间。
+  - 收紧 `DefaultLoadControl` 起播与重缓冲恢复阈值（`1200ms → 800ms` / `2500ms → 2000ms`），拖动后恢复播放更跟手。
+- **修复搜索结果清空崩溃**：
+  - 移除首页、资源库与搜索页在 Compose `1.10.6` 中面对空数据集存在 `NoSuchElementException: List is empty` 崩溃隐患的实验性 `LazyLayoutCacheWindow`。
+
+---
+
 ## v2.4.5
 
 ### 影院级 Oklab 色彩校准、4K HDR10 零滑帧流畅优化、TV 遥控器体验与底层全栈升级

@@ -1551,19 +1551,21 @@ private fun TvInteractiveSeekBar(
                     size = Size(size.width, h),
                     cornerRadius = corner
                 )
-                // Buffered range
-                if (buffered > 0f) {
+                // Buffered range ahead of current playback position (back-buffer is 0, so past frames are evicted)
+                val bufferStart = actualProgress.coerceIn(0f, 1f)
+                if (buffered > bufferStart) {
+                    val startX = size.width * bufferStart
                     drawRoundRect(
                         color = Color(0x44FFFFFF),
-                        topLeft = Offset(0f, top),
-                        size = Size(size.width * buffered, h),
+                        topLeft = Offset(startX, top),
+                        size = Size(size.width * (buffered - bufferStart), h),
                         cornerRadius = corner
                     )
                 }
                 // Actual playback position ghost while scrubbing
                 if (isScrubbingBar && actualProgress > 0f) {
                     drawRoundRect(
-                        color = Color(0x66FFFFFF),
+                        color = Color(0x38FFFFFF),
                         topLeft = Offset(0f, top),
                         size = Size(size.width * actualProgress, h),
                         cornerRadius = corner

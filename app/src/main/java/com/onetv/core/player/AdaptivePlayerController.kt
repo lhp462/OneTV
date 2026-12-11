@@ -36,6 +36,7 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
@@ -233,6 +234,7 @@ class AdaptivePlayerController(
     private var lastAppliedBoostPercent: Int = 100
     private var suspendedForBackground: Boolean = false
     private var backgroundResumePositionMs: Long = 0L
+    private var pendingInitialSyncSeekMs: Long? = null
     private var precomputedIntroStartMs: Long = -1L
     private var precomputedIntroEndMs: Long = -1L
     private val sessionWork = PlaybackSessionWork(scope)
@@ -615,8 +617,8 @@ class AdaptivePlayerController(
             .setBufferDurationsMs(
                 12_000,
                 settings.bufferMaxMs.coerceIn(20_000, 60_000),
-                1_200,
-                2_500
+                800,
+                2_000
             )
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
@@ -627,6 +629,9 @@ class AdaptivePlayerController(
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setLooper(Looper.getMainLooper())
             .setLoadControl(loadControl)
+            // Snap to sync keyframes instead of SeekParameters.EXACT so 4K HEVC/DoVi seeks decode 1 keyframe
+            // immediately instead of skipping 80-240 decode-only frames (which stalls Rockchip OMX HEVC decoders!).
+            .setSeekParameters(SeekParameters.PREVIOUS_SYNC)
             .setVideoChangeFrameRateStrategy(toExoFrameRateStrategy(settings.autoFrameRateMode))
             .setHandleAudioBecomingNoisy(true)
             .setAudioAttributes(
@@ -783,7 +788,21 @@ class AdaptivePlayerController(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                if (exoPlayer !== player) return
                 refreshTrackLists(tracks, player)
+                if (!tracks.isEmpty) {
+                    val initialSyncMs = pendingInitialSyncSeekMs
+                    if (initialSyncMs != null) {
+                        pendingInitialSyncSeekMs = null
+                        if (player.isCurrentMediaItemSeekable) {
+                            // Media3's handlePeriodPrepared() does not apply SeekParameters to an initial
+                            // startPositionMs set before prepare(). Re-issuing seekTo once tracks/SeekMap
+                            // are prepared snaps to the preceding sync keyframe (0 decode-only skip frames!).
+                            player.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
+                            player.seekTo(initialSyncMs)
+                        }
+                    }
+                }
             }
 
             override fun onCues(cueGroup: CueGroup) {
@@ -1000,6 +1019,7 @@ class AdaptivePlayerController(
         runOnMain {
             prepareMediaJob?.cancel()
             prepareMediaJob = null
+            pendingInitialSyncSeekMs = null
             // Always re-arm sessionWork (even on preserveSessionFallback/background resume after sessionWork.stop())
             sessionWork.begin()
             currentStreamUrl = streamUrl
@@ -1135,11 +1155,18 @@ class AdaptivePlayerController(
                     .build()
 
                 player.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
-                if (startPositionMs > 1000L) {
-                    player.seekTo(startPositionMs)
-                } else if (introSkipSec > 0 && sessionBridge.playerSettings.autoSkipIntro) {
-                    autoSkippedIntroThisSession = true
-                    player.seekTo(introSkipSec * 1000L)
+                player.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
+                val initialSeekTargetMs = when {
+                    startPositionMs > 1000L -> startPositionMs
+                    introSkipSec > 0 && sessionBridge.playerSettings.autoSkipIntro -> {
+                        autoSkippedIntroThisSession = true
+                        introSkipSec * 1000L
+                    }
+                    else -> 0L
+                }
+                pendingInitialSyncSeekMs = initialSeekTargetMs.takeIf { it > 1000L }
+                if (initialSeekTargetMs > 1000L) {
+                    player.seekTo(initialSeekTargetMs)
                 }
                 player.prepare()
                 player.playWhenReady = resumePlaying
@@ -1181,6 +1208,7 @@ class AdaptivePlayerController(
             sessionWork.stop()
             prepareMediaJob?.cancel()
             prepareMediaJob = null
+            pendingInitialSyncSeekMs = null
             runCatching { mediaSession?.release() }
             mediaSession = null
             runCatching { loudnessEnhancer?.release() }
@@ -1233,6 +1261,7 @@ class AdaptivePlayerController(
             sessionWork.stop()
             prepareMediaJob?.cancel()
             prepareMediaJob = null
+            pendingInitialSyncSeekMs = null
             exoPlayer?.stop()
             exoPlayer?.playWhenReady = false
             exoPlayer?.clearMediaItems()
@@ -1397,19 +1426,40 @@ class AdaptivePlayerController(
     fun seekBy(deltaMs: Long) {
         runOnMain {
             val p = exoPlayer ?: return@runOnMain
-            val dur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-            val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
+            pendingInitialSyncSeekMs = null
+            val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+            val curPos = p.currentPosition.coerceAtLeast(0L)
+            val curBuf = p.bufferedPosition.coerceAtLeast(0L)
+            val target = (curPos + deltaMs).coerceIn(0L, dur)
+            val inCurrentBuffer = target in curPos..curBuf
+            p.setSeekParameters(selectFastSeekParameters(curPos, target, p.duration.coerceAtLeast(0L)))
             p.seekTo(target)
-            _timelineState.update { it.copy(positionMs = target) }
+            _timelineState.update {
+                it.copy(
+                    positionMs = target,
+                    bufferedPositionMs = if (inCurrentBuffer) curBuf else target
+                )
+            }
         }
     }
 
     fun seekTo(positionMs: Long) {
         runOnMain {
             val p = exoPlayer ?: return@runOnMain
-            val clamped = positionMs.coerceAtLeast(0L)
+            pendingInitialSyncSeekMs = null
+            val dur = p.duration.coerceAtLeast(0L)
+            val curPos = p.currentPosition.coerceAtLeast(0L)
+            val curBuf = p.bufferedPosition.coerceAtLeast(0L)
+            val clamped = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+            val inCurrentBuffer = clamped in curPos..curBuf
+            p.setSeekParameters(selectFastSeekParameters(curPos, clamped, dur))
             p.seekTo(clamped)
-            _timelineState.update { it.copy(positionMs = clamped) }
+            _timelineState.update {
+                it.copy(
+                    positionMs = clamped,
+                    bufferedPositionMs = if (inCurrentBuffer) curBuf else clamped
+                )
+            }
         }
     }
 
@@ -1457,6 +1507,7 @@ class AdaptivePlayerController(
             runOnMain {
                 val p = exoPlayer ?: return@runOnMain
                 if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
+                    p.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
                     p.seekTo(p.currentPosition.coerceAtLeast(0L))
                 }
             }
@@ -1471,6 +1522,7 @@ class AdaptivePlayerController(
             runOnMain {
                 val p = exoPlayer ?: return@runOnMain
                 if (p.playbackState == Player.STATE_READY || p.playbackState == Player.STATE_BUFFERING) {
+                    p.setSeekParameters(SeekParameters.PREVIOUS_SYNC)
                     p.seekTo(p.currentPosition.coerceAtLeast(0L))
                 }
             }
@@ -1599,6 +1651,9 @@ class AdaptivePlayerController(
         sessionWork.prepared {
             var tickCount = 0
             var lastBwSampleMs = android.os.SystemClock.elapsedRealtime()
+            var stalledBufPosMs = -1L
+            var stalledBufTicks = 0
+            var lastRecoveryAtPosMs = -1L
             while (isActive) {
                 val p = exoPlayer
                 if (p != null) {
@@ -1619,8 +1674,44 @@ class AdaptivePlayerController(
                         !autoSkippedIntroThisSession
                     ) {
                         autoSkippedIntroThisSession = true
+                        pendingInitialSyncSeekMs = null
+                        p.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                         p.seekTo(resolvedIntroEndMs)
                         resolvedIntroEndMs = null
+                    }
+
+                    // Safety net: if a vendor HW decoder stalls in STATE_BUFFERING for >=5s despite >=8s
+                    // already buffered in RAM (e.g. non-indexed stream or decode-only output deadlock),
+                    // nudge once to the nearest clean sync keyframe so playback never hangs indefinitely.
+                    val isStalledWithFullBuffer = p.playbackState == Player.STATE_BUFFERING &&
+                        p.playWhenReady &&
+                        p.totalBufferedDuration >= 8_000L &&
+                        p.isCurrentMediaItemSeekable
+                    if (isStalledWithFullBuffer) {
+                        if (pos == stalledBufPosMs) {
+                            stalledBufTicks++
+                        } else {
+                            stalledBufPosMs = pos
+                            stalledBufTicks = 1
+                        }
+                        if (stalledBufTicks >= 10 && lastRecoveryAtPosMs != pos) {
+                            lastRecoveryAtPosMs = pos
+                            stalledBufTicks = 0
+                            val nearEnd = dur > 0L && pos >= dur - 10_000L
+                            val nudgeTarget = if (nearEnd) {
+                                pos
+                            } else {
+                                (pos + 2_000L).coerceAtMost(dur.takeIf { it > 0L } ?: Long.MAX_VALUE)
+                            }
+                            p.setSeekParameters(if (nearEnd) SeekParameters.PREVIOUS_SYNC else SeekParameters.NEXT_SYNC)
+                            p.seekTo(nudgeTarget)
+                        }
+                    } else {
+                        stalledBufPosMs = -1L
+                        stalledBufTicks = 0
+                        if (p.playbackState == Player.STATE_READY) {
+                            lastRecoveryAtPosMs = -1L
+                        }
                     }
 
                     if (dur > 60_000L &&
@@ -1678,6 +1769,7 @@ class AdaptivePlayerController(
             }
             prepareMediaJob?.cancel()
             prepareMediaJob = null
+            pendingInitialSyncSeekMs = null
             sessionWork.stop()
             scope.cancel()
             runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
@@ -1688,6 +1780,29 @@ class AdaptivePlayerController(
             exoPlayer?.release()
             exoPlayer = null
         }
+    }
+}
+
+/**
+ * Chooses keyframe-aligned [SeekParameters] for fast, deadlock-free seeking on TV box hardware decoders.
+ *
+ * Avoids [SeekParameters.EXACT], which forces decoding and skipping dozens/hundreds of decode-only
+ * frames between the preceding IDR keyframe and the exact target timestamp — causing multi-second
+ * stalls on 4K HEVC Remuxes and triggering a permanent output stall on Rockchip OMX HEVC decoders
+ * when skipping >14 decode-only frames in a row.
+ */
+internal fun selectFastSeekParameters(
+    currentPosMs: Long,
+    targetPosMs: Long,
+    durationMs: Long
+): SeekParameters {
+    if (targetPosMs <= 1_000L) return SeekParameters.PREVIOUS_SYNC
+    if (durationMs > 0L && targetPosMs >= durationMs - 10_000L) return SeekParameters.PREVIOUS_SYNC
+    val delta = targetPosMs - currentPosMs
+    return when {
+        delta in 1L..20_000L -> SeekParameters.NEXT_SYNC
+        delta in -20_000L..0L -> SeekParameters.PREVIOUS_SYNC
+        else -> SeekParameters.CLOSEST_SYNC
     }
 }
 

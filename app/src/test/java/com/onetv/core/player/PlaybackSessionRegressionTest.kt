@@ -1,5 +1,6 @@
 package com.onetv.core.player
 
+import androidx.media3.exoplayer.SeekParameters
 import com.onetv.model.PlayerSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -51,5 +52,17 @@ class PlaybackSessionRegressionTest {
         assertNull(SubtitleCharsetHelper.readBounded(body(4), 3))
         assertNull(SubtitleCharsetHelper.readBounded(body(-1), 3))
         assertArrayEquals(bytes, SubtitleCharsetHelper.readBounded(body(-1), 4))
+    }
+
+    @Test fun fastSeekParametersAvoidDecodeOnlyStallsAndRespectDirection() {
+        val dur = 2_889_979L
+        assertEquals(SeekParameters.PREVIOUS_SYNC, selectFastSeekParameters(60_000L, 0L, dur))
+        assertEquals(SeekParameters.PREVIOUS_SYNC, selectFastSeekParameters(60_000L, 500L, dur))
+        assertEquals(SeekParameters.NEXT_SYNC, selectFastSeekParameters(60_000L, 70_000L, dur))
+        assertEquals(SeekParameters.PREVIOUS_SYNC, selectFastSeekParameters(60_000L, 50_000L, dur))
+        assertEquals(SeekParameters.PREVIOUS_SYNC, selectFastSeekParameters(60_000L, 60_000L, dur))
+        assertEquals(SeekParameters.CLOSEST_SYNC, selectFastSeekParameters(5_000L, 1_184_631L, dur))
+        assertEquals(SeekParameters.CLOSEST_SYNC, selectFastSeekParameters(1_184_631L, 300_000L, dur))
+        assertEquals(SeekParameters.PREVIOUS_SYNC, selectFastSeekParameters(2_870_000L, 2_885_000L, dur))
     }
 }
