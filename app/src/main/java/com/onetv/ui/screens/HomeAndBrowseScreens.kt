@@ -71,6 +71,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -91,6 +92,7 @@ import com.onetv.model.MediaServerConfig
 import com.onetv.model.SERVER_SCOPE_ALL
 import com.onetv.model.ServerType
 import com.onetv.ui.MainViewModel
+import com.onetv.ui.CatalogFailure
 import com.onetv.ui.NavTab
 import com.onetv.ui.common.AppIcons
 import com.onetv.ui.common.CatalogFilterOption
@@ -107,6 +109,7 @@ import com.onetv.ui.components.TvShimmerBlock
 import com.onetv.ui.components.tvHorizontalScrollEdgeFade
 import com.onetv.ui.components.tvTopScrollEdgeFade
 import com.onetv.ui.theme.OneTvColors
+import com.onetv.ui.theme.LocalBrowsingStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -128,10 +131,17 @@ fun Modifier.escapeUpToTopNav(
 
 fun requestFocusSafely(requester: FocusRequester?): Boolean {
     if (requester == null) return false
-    return runCatching {
-        requester.requestFocus()
-        true
-    }.getOrDefault(false)
+    return runCatching { requester.requestFocus() }.getOrDefault(false)
+}
+
+// Lazy items can be composed before their focus node is placed. Retry within a bounded frame window.
+internal suspend fun focusWhenPlaced(requester: FocusRequester?, canFocus: () -> Boolean = { true }): Boolean {
+    repeat(6) {
+        withFrameNanos { }
+        if (!canFocus()) return false
+        if (requestFocusSafely(requester)) return true
+    }
+    return false
 }
 
 /**
@@ -366,7 +376,7 @@ private fun AmbientCinemaBackdrop(targetUrl: String?) {
     ) {
         Crossfade(
             targetState = settledUrl,
-            animationSpec = tween(520),
+            animationSpec = tween(if (LocalBrowsingStyle.current.smooth) 160 else 520),
             label = "cinemaStageBackdrop"
         ) { bgUrl ->
             if (!bgUrl.isNullOrBlank()) {
@@ -428,15 +438,23 @@ fun HomeDashboardScreen(
     val coroutineScope = rememberCoroutineScope()
     val servers by viewModel.settingsStore.servers.collectAsState()
     val isMultiServer = servers.size > 1
-    var ambientBackdropUrl by remember { mutableStateOf<String?>(null) }
+    var ambientBackdropUrl by remember(dashboard.scopeId) { mutableStateOf<String?>(null) }
     var heroIndex by remember { mutableIntStateOf(0) }
     var heroManualTick by remember { mutableIntStateOf(0) }
+    var heroFocused by remember(dashboard.scopeId) { mutableStateOf(false) }
+    var focusedHero by remember(dashboard.scopeId) { mutableStateOf<MediaItemModel?>(null) }
+    val visibleHero = focusedHero?.takeIf { heroFocused && servers.any { server -> server.id == it.serverId } }
+        ?: dashboard.heroItems.getOrNull(heroIndex) ?: dashboard.heroItems.firstOrNull()
+    val showingSwitcher by viewModel.showServerSwitcher.collectAsState()
+    val showingQr by viewModel.showQrModal.collectAsState()
+    val navFocused by rememberUpdatedState(topNavHasFocus)
+    var moved by remember(dashboard.scopeId) { mutableStateOf(false) }
     var resetToTopTick by remember { mutableIntStateOf(0) }
     val localPlayFocus = remember { FocusRequester() }
     val initialPlayFocus = contentEntryFocusRequester ?: localPlayFocus
     val savedItemFocus = remember { FocusRequester() }
-    val savedFocusKey = remember { viewModel.savedHomeFocusKey }
-    var requestedInitialFocus by remember { mutableStateOf(false) }
+    var savedFocusKey by remember(dashboard.scopeId) { mutableStateOf(viewModel.savedHomeFocusKey) }
+    var requestedInitialFocus by remember(dashboard.scopeId) { mutableStateOf(false) }
 
     val homeListState = rememberLazyListState(
         initialFirstVisibleItemIndex = viewModel.savedHomeScrollIndex,
@@ -464,23 +482,23 @@ fun HomeDashboardScreen(
         }
     }
 
-    LaunchedEffect(dashboard.heroItems, dashboard.resumeItems.size, dashboard.libraryRows.size) {
-        if (heroIndex >= dashboard.heroItems.size) heroIndex = 0
-        val hasContent = dashboard.heroItems.isNotEmpty() || dashboard.resumeItems.isNotEmpty() || dashboard.libraryRows.isNotEmpty()
-        if (hasContent && !requestedInitialFocus) {
+    val hasContent = dashboard.heroItems.isNotEmpty() || dashboard.resumeItems.isNotEmpty() ||
+        dashboard.nextUpItems.isNotEmpty() || dashboard.libraryRows.isNotEmpty()
+    LaunchedEffect(hasContent, dashboard.scopeId, showingSwitcher, showingQr) {
+        if (!hasContent || requestedInitialFocus || showingSwitcher || showingQr || moved || navFocused) return@LaunchedEffect
+        val canFocus = { !moved && !navFocused }
+        val restored = savedFocusKey != null && focusWhenPlaced(savedItemFocus, canFocus)
+        if (!restored && canFocus() && savedFocusKey != null) homeListState.scrollToItem(0)
+        if (restored || focusWhenPlaced(initialPlayFocus, canFocus) || (canFocus() && requestFocusSafely(topNavFocusRequester))) {
             requestedInitialFocus = true
-            delay(85L)
-            if (savedFocusKey != null && requestFocusSafely(savedItemFocus)) {
-                viewModel.savedHomeFocusKey = null
-            } else {
-                requestFocusSafely(initialPlayFocus)
-            }
+            savedFocusKey = null
+            viewModel.savedHomeFocusKey = null
         }
     }
 
-    // Pause Hero auto-rotation whenever the user has scrolled down or focused a lower poster card,
-    // and reset the 12s timer whenever the user manually switches Hero via < / >!
-    LaunchedEffect(dashboard.heroItems, heroManualTick) {
+    LaunchedEffect(dashboard.heroItems, heroManualTick, heroFocused, showingSwitcher, showingQr) {
+        if (heroIndex >= dashboard.heroItems.size) heroIndex = 0
+        if (heroFocused || showingSwitcher || showingQr) return@LaunchedEffect
         if (dashboard.heroItems.size > 1) {
             while (true) {
                 delay(12_000L)
@@ -495,18 +513,32 @@ fun HomeDashboardScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
+            .onPreviewKeyEvent { if (it.type == KeyEventType.KeyDown) moved = true; false }
             .escapeUpToTopNav(focusManager, topNavFocusRequester)
     ) {
         // Full-bleed edge-to-edge top cinema stage (debounced & RGB565 memory-capped in isolated composable!)
         val stageBackdrop = ambientBackdropUrl
-            ?: dashboard.heroItems.getOrNull(heroIndex.coerceAtLeast(0))?.backdropUrl
-            ?: dashboard.heroItems.getOrNull(heroIndex.coerceAtLeast(0))?.posterUrl
-        AmbientCinemaBackdrop(targetUrl = stageBackdrop)
+            ?: visibleHero?.backdropUrl ?: visibleHero?.posterUrl
+        if (LocalBrowsingStyle.current.dynamicBackdrop) AmbientCinemaBackdrop(targetUrl = stageBackdrop)
 
         if (servers.isEmpty() && dashboard.resumeItems.isEmpty()) {
             MinimalWelcomeStage(viewModel, initialPlayFocus)
-        } else if (isLoading && dashboard.heroItems.isEmpty() && dashboard.libraryRows.isEmpty()) {
+        } else if (isLoading && !hasContent) {
             HomeDashboardSkeleton()
+        } else if (!hasContent) {
+            val offline = dashboard.failedServerIds.isNotEmpty()
+            LaunchedEffect(offline) { focusWhenPlaced(initialPlayFocus) { !navFocused } }
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(if (offline) "暂时无法连接媒体源" else "媒体库暂无影片", color = Color.White, fontSize = 22.sp)
+                Text(if (offline) "请检查网络或服务器状态" else "可以刷新媒体库或切换到其他来源",
+                    color = OneTvColors.TextSecondary, fontSize = 15.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvActionButton(if (offline) "重试" else "刷新", isPrimary = true, focusRequester = initialPlayFocus,
+                        onClick = { moved = false; requestedInitialFocus = false; viewModel.refreshHome() })
+                    TvActionButton("切换媒体源", onClick = { viewModel.setServerSwitcherVisible(true) })
+                }
+            }
         } else {
             val attachEntryToResume = dashboard.heroItems.isEmpty() && dashboard.resumeItems.isNotEmpty()
             val attachEntryToFirstRow = dashboard.heroItems.isEmpty() && dashboard.resumeItems.isEmpty() && dashboard.nextUpItems.isEmpty()
@@ -521,8 +553,9 @@ fun HomeDashboardScreen(
             ) {
                 // 1. Open Full-Bleed Hero Stage (NO artificial border box!)
                 if (dashboard.heroItems.isNotEmpty()) {
-                    val safeIdx = heroIndex.coerceIn(0, dashboard.heroItems.lastIndex)
-                    val hero = dashboard.heroItems[safeIdx]
+                    val hero = visibleHero ?: dashboard.heroItems.first()
+                    val safeIdx = dashboard.heroItems.indexOfFirst { it.serverId == hero.serverId && it.id == hero.id }
+                        .coerceAtLeast(0)
                     item(key = "hero_stage", contentType = "hero") {
                         OpenHeroCinemaStage(
                             item = hero,
@@ -530,7 +563,11 @@ fun HomeDashboardScreen(
                             currentIndex = safeIdx,
                             totalCount = dashboard.heroItems.size,
                             playFocusRequester = initialPlayFocus,
-                            onHeroFocused = { ambientBackdropUrl = null },
+                            onHeroFocused = { focused ->
+                                heroFocused = focused
+                                focusedHero = if (focused) hero else null
+                                if (focused) ambientBackdropUrl = null
+                            },
                             onPlay = {
                                 viewModel.savedHomeFocusKey = null
                                 viewModel.startPlayback(hero)
@@ -541,6 +578,7 @@ fun HomeDashboardScreen(
                             },
                             onSelectHeroIndex = { idx ->
                                 val wrapped = (idx + dashboard.heroItems.size) % dashboard.heroItems.size
+                                focusedHero = dashboard.heroItems[wrapped]
                                 heroIndex = wrapped
                                 heroManualTick += 1
                                 ambientBackdropUrl = null
@@ -650,7 +688,12 @@ fun HomeDashboardScreen(
                                     val cardKey = "next_${item.serverId}_${item.id}"
                                     TvLandscapeCard(
                                         item = item,
-                                        focusRequester = if (savedFocusKey == cardKey) savedItemFocus else null,
+                                        focusRequester = when {
+                                            savedFocusKey == cardKey -> savedItemFocus
+                                            dashboard.heroItems.isEmpty() && dashboard.resumeItems.isEmpty() &&
+                                                item == dashboard.nextUpItems.firstOrNull() -> initialPlayFocus
+                                            else -> null
+                                        },
                                         showServerTag = isMultiServer,
                                         onClick = {
                                             viewModel.savedHomeFocusKey = cardKey
@@ -746,7 +789,7 @@ private fun OpenHeroCinemaStage(
     currentIndex: Int,
     totalCount: Int,
     playFocusRequester: FocusRequester,
-    onHeroFocused: () -> Unit,
+    onHeroFocused: (Boolean) -> Unit,
     onPlay: () -> Unit,
     onDetail: () -> Unit,
     onSelectHeroIndex: (Int) -> Unit
@@ -757,10 +800,11 @@ private fun OpenHeroCinemaStage(
             .fillMaxWidth()
             .height(292.dp)
             .padding(horizontal = 48.dp)
-            .onFocusChanged { if (it.hasFocus) onHeroFocused() },
+            .onFocusChanged { onHeroFocused(it.hasFocus) },
         verticalArrangement = Arrangement.Bottom
     ) {
-        if (!item.logoUrl.isNullOrBlank()) {
+        var logoFailed by remember(item.logoUrl) { mutableStateOf(false) }
+        if (!item.logoUrl.isNullOrBlank() && !logoFailed) {
             val logoReq = remember(item.logoUrl) {
                 ImageRequest.Builder(appCtx)
                     .data(item.logoUrl)
@@ -769,6 +813,7 @@ private fun OpenHeroCinemaStage(
             }
             AsyncImage(
                 model = logoReq,
+                onError = { logoFailed = true },
                 contentDescription = item.title,
                 contentScale = ContentScale.Fit,
                 alignment = Alignment.CenterStart,
@@ -924,8 +969,7 @@ private fun MinimalWelcomeStage(
     val primaryFocus = entryFocusRequester ?: localFocus
 
     LaunchedEffect(Unit) {
-        delay(80L)
-        runCatching { primaryFocus.requestFocus() }
+        focusWhenPlaced(primaryFocus)
     }
 
     Box(
@@ -1359,6 +1403,9 @@ fun LibraryCatalogGridScreen(
     val totalCount by viewModel.libraryCatalogTotalCount.collectAsState()
     val hasMore by viewModel.libraryCatalogHasMore.collectAsState()
     val isLoadingMore by viewModel.isCatalogLoadingMore.collectAsState()
+    val failure by viewModel.catalogError.collectAsState()
+    val navFocused by rememberUpdatedState(topNavHasFocus)
+    var userMoved by remember { mutableStateOf(false) }
     val libHistory by viewModel.libraryWatchHistory.collectAsState()
     val isLoading by viewModel.isCatalogLoading.collectAsState()
     val activeSort by viewModel.activeCatalogSort.collectAsState()
@@ -1418,7 +1465,7 @@ fun LibraryCatalogGridScreen(
 
     // Infinite scroll: emit itemCount when eligible (not Boolean) so consecutive page appends never stall!
     val currentItemCount by rememberUpdatedState(items.size)
-    val currentHasMore by rememberUpdatedState(hasMore)
+    val currentHasMore by rememberUpdatedState(hasMore && failure == null)
     val currentIsLoading by rememberUpdatedState(isLoading)
     val currentIsLoadingMore by rememberUpdatedState(isLoadingMore)
     LaunchedEffect(gridState) {
@@ -1439,15 +1486,19 @@ fun LibraryCatalogGridScreen(
             }
     }
 
-    LaunchedEffect(items.isNotEmpty()) {
-        if (items.isNotEmpty() && !restoredInitialFocus) {
+    LaunchedEffect(items.isNotEmpty(), pendingRestoreFocusKey) {
+        if (items.isEmpty() || restoredInitialFocus || navFocused || userMoved) return@LaunchedEffect
+        val canFocus = { !userMoved && !navFocused }
+        val target = pendingRestoreFocusKey?.let { key -> items.indexOfFirst { "${it.serverId}_${it.id}" == key } } ?: -1
+        if (target >= 0 && gridState.layoutInfo.visibleItemsInfo.none { it.index == target }) {
+            gridState.scrollToItem(target)
+        }
+        val restored = target >= 0 && focusWhenPlaced(savedCardFocus, canFocus)
+        if (!restored && canFocus()) gridState.scrollToItem(0)
+        if (restored || focusWhenPlaced(firstCardFocus, canFocus) || (canFocus() && requestFocusSafely(backBtnFocus))) {
             restoredInitialFocus = true
-            delay(80L)
-            if (pendingRestoreFocusKey != null && requestFocusSafely(savedCardFocus)) {
-                pendingRestoreFocusKey = null
-            } else {
-                requestFocusSafely(firstCardFocus)
-            }
+            pendingRestoreFocusKey = null
+            viewModel.savedCatalogFocusKey = null
         }
     }
 
@@ -1456,6 +1507,7 @@ fun LibraryCatalogGridScreen(
             .fillMaxSize()
             .background(OneTvColors.BackgroundDeep)
             .padding(top = topBarPadding)
+            .onPreviewKeyEvent { if (it.type == KeyEventType.KeyDown) userMoved = true; false }
             .escapeUpToTopNav(focusManager, topNavFocusRequester)
     ) {
         Row(
@@ -1586,6 +1638,20 @@ fun LibraryCatalogGridScreen(
 
         Spacer(Modifier.height(4.dp))
 
+        if (failure == CatalogFailure.REFRESH) {
+            val retry = remember { FocusRequester() }
+            LaunchedEffect(Unit) { if (items.isEmpty()) focusWhenPlaced(retry) { !navFocused && !userMoved } }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 48.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("媒体库加载失败，请检查连接", color = OneTvColors.TextSecondary, fontSize = 15.sp)
+                TvActionButton("重试", focusRequester = retry, onClick = {
+                    userMoved = false
+                    restoredInitialFocus = false
+                    viewModel.reloadLibraryCatalog(library, activeSort, activeFilter, activeSortOrder)
+                })
+            }
+        }
+        if (failure != null && items.isEmpty()) return@Column
         if (isLoading && items.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = Color.White, modifier = Modifier.size(34.dp))
@@ -1601,7 +1667,7 @@ fun LibraryCatalogGridScreen(
         } else {
             LazyVerticalGrid(
                 state = gridState,
-                columns = GridCells.Adaptive(minSize = 148.dp),
+                columns = GridCells.Adaptive(minSize = if (LocalBrowsingStyle.current.dense) 122.dp else 148.dp),
                 contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 84.dp),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -1630,7 +1696,11 @@ fun LibraryCatalogGridScreen(
                     )
                 }
 
-                if (isLoadingMore) {
+                if (failure == CatalogFailure.APPEND) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        TvActionButton("加载失败 · 重试下一页", onClick = viewModel::loadNextLibraryCatalogPage)
+                    }
+                } else if (isLoadingMore) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Row(
                             modifier = Modifier
@@ -1716,8 +1786,7 @@ fun GlobalSearchScreen(
 
     LaunchedEffect(showSystemInput) {
         if (showSystemInput) {
-            delay(60L)
-            requestFocusSafely(systemInputFocus)
+            focusWhenPlaced(systemInputFocus)
         }
     }
 
@@ -1728,13 +1797,24 @@ fun GlobalSearchScreen(
         }
     }
 
-    LaunchedEffect(results.firstOrNull()?.id) {
-        if (results.isNotEmpty() && pendingSearchRestoreKey != null) {
-            delay(80L)
-            if (requestFocusSafely(savedResultFocus)) {
-                pendingSearchRestoreKey = null
-            }
+    val navFocused by rememberUpdatedState(topNavHasFocus)
+    LaunchedEffect(query, serverFilterId) {
+        if (pendingSearchRestoreKey == null) searchGridState.requestScrollToItem(0)
+    }
+    LaunchedEffect(results, resultsOpen) {
+        val key = pendingSearchRestoreKey ?: return@LaunchedEffect
+        if (results.isEmpty() || (narrow && !resultsOpen) || navFocused) return@LaunchedEffect
+        val target = results.indexOfFirst { "${it.serverId}_${it.id}" == key }
+        if (target >= 0 && searchGridState.layoutInfo.visibleItemsInfo.none { it.index == target }) {
+            searchGridState.scrollToItem(target)
         }
+        if (target < 0 || !focusWhenPlaced(savedResultFocus) { !navFocused }) {
+            if (navFocused) return@LaunchedEffect
+            searchGridState.scrollToItem(0)
+            focusWhenPlaced(firstResultFocus) { !navFocused }
+        }
+        pendingSearchRestoreKey = null
+        viewModel.savedSearchFocusKey = null
     }
 
     val keysRows = remember {
@@ -1913,7 +1993,11 @@ fun GlobalSearchScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isSearching) "正在搜索..." else "搜索结果 (${results.size})",
+                    text = when {
+                        isSearching && results.isNotEmpty() -> "本地命中 ${results.size} 部 · 正在联网"
+                        isSearching -> "正在搜索…"
+                        else -> "搜索结果 (${results.size})"
+                    },
                     color = Color.White,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold
@@ -2052,7 +2136,7 @@ fun GlobalSearchScreen(
             } else {
                 LazyVerticalGrid(
                     state = searchGridState,
-                    columns = GridCells.Adaptive(minSize = 146.dp),
+                    columns = GridCells.Adaptive(minSize = if (LocalBrowsingStyle.current.dense) 122.dp else 148.dp),
                     contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 84.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),

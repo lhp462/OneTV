@@ -96,6 +96,7 @@ import com.onetv.model.MediaLibraryView
 import com.onetv.model.VideoStreamSpec
 import com.onetv.ui.common.AppIcons
 import com.onetv.ui.theme.OneTvColors
+import com.onetv.ui.theme.LocalBrowsingStyle
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -263,6 +264,7 @@ fun Modifier.tvHorizontalScrollEdgeFade(
     listState: LazyListState,
     fadeWidth: Dp = 22.dp
 ): Modifier = composed {
+    if (LocalBrowsingStyle.current.smooth) return@composed this
     val showStartFade by remember(listState) {
         derivedStateOf { listState.canScrollBackward }
     }
@@ -336,6 +338,7 @@ fun Modifier.tvTopScrollEdgeFade(
     listState: LazyListState,
     fadeHeight: Dp = 28.dp
 ): Modifier = composed {
+    if (LocalBrowsingStyle.current.smooth) return@composed this
     val showTopFade by remember(listState) {
         derivedStateOf { listState.canScrollBackward }
     }
@@ -452,7 +455,7 @@ fun TvActionButton(
             Text(
                 text = text,
                 color = contentTint,
-                fontSize = if (compact) 12.sp else 13.sp,
+                fontSize = if (compact) 12.sp else 14.sp,
                 fontWeight = if (isFocused || isPrimary || isSelected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1
             )
@@ -1019,8 +1022,8 @@ fun TvLandscapeCard(
         if (secondary.isNotBlank()) {
             Text(
                 text = secondary,
-                color = if (isHighlighted) Color(0xFFD4D4D8) else OneTvColors.TextMuted,
-                fontSize = 11.sp,
+                color = if (isHighlighted) Color(0xFFD4D4D8) else OneTvColors.TextSecondary,
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -1180,6 +1183,10 @@ fun TvShimmerBlock(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(12.dp)
 ) {
+    if (LocalBrowsingStyle.current.smooth) {
+        Box(modifier.clip(shape).background(OneTvColors.GlassSurfaceLight))
+        return
+    }
     val transition = rememberInfiniteTransition(label = "shimmer")
     // Read animation state ONLY inside drawBehind -> ZERO Compose recompositions per frame!
     val translateState = transition.animateFloat(

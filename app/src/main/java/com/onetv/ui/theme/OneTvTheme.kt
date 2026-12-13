@@ -3,7 +3,17 @@ package com.onetv.ui.theme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+
+data class BrowsingStyle(
+    val smooth: Boolean = false,
+    val largeText: Boolean = false,
+    val dense: Boolean = false,
+    val dynamicBackdrop: Boolean = true
+)
+
+val LocalBrowsingStyle = staticCompositionLocalOf { BrowsingStyle() }
 
 /**
  * Restrained Cinema Neutral Palette inspired by Apple tvOS / Infuse.

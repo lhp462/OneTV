@@ -34,7 +34,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -632,6 +635,7 @@ fun SourcesManagementScreen(
 
 private enum class SettingsSection(val title: String, val subtitle: String) {
     PLAYBACK_AV("画质与音频", "杜比模式、音频输出与安全区"),
+    DISPLAY("界面显示", "流畅模式、字号、海报与背景"),
     GENERAL("观影偏好", "跳过片头、连播与刮削"),
     APP_UPDATE("应用更新", "GitHub Release 在线升级"),
     ABOUT_DEVICE("设备信息", "硬件解码与自动保护状态")
@@ -696,6 +700,7 @@ fun DecoderSettingsScreen(
             modifier = Modifier
                 .then(if (narrow) Modifier.fillMaxWidth() else Modifier.width(248.dp))
                 .fillMaxHeight()
+                .verticalScroll(rememberScrollState())
                 .onKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) {
                         if (!focusManager.moveFocus(FocusDirection.Right)) {
@@ -748,8 +753,8 @@ fun DecoderSettingsScreen(
                         }
                         Text(
                             text = sec.subtitle,
-                            color = if (isFocused) Color(0xFF52525B) else OneTvColors.TextMuted,
-                            fontSize = 11.sp
+                            color = if (isFocused) Color(0xFF52525B) else OneTvColors.TextSecondary,
+                            fontSize = 13.sp
                         )
                     }
                 }
@@ -1003,6 +1008,38 @@ fun DecoderSettingsScreen(
                     }
                 }
 
+                SettingsSection.DISPLAY -> {
+                    item {
+                        SettingToggleRow(
+                            title = "流畅模式", subtitle = "简化列表渐隐与加载动画，适合低配置电视盒子",
+                            focusRequester = firstRightSettingFocus,
+                            valueText = if (settings.smoothUi) "开启" else "关闭",
+                            onClick = { viewModel.settingsStore.updateSettings { it.copy(smoothUi = !it.smoothUi) } }
+                        )
+                    }
+                    item {
+                        SettingToggleRow(
+                            title = "浏览文字", subtitle = "调整浏览页文字大小，不影响字幕和播放控制",
+                            valueText = if (settings.largeUiText) "较大" else "标准",
+                            onClick = { viewModel.settingsStore.updateSettings { it.copy(largeUiText = !it.largeUiText) } }
+                        )
+                    }
+                    item {
+                        SettingToggleRow(
+                            title = "海报密度", subtitle = "调整资源库和搜索结果的每行海报数量",
+                            valueText = if (settings.densePosters) "紧凑" else "标准",
+                            onClick = { viewModel.settingsStore.updateSettings { it.copy(densePosters = !it.densePosters) } }
+                        )
+                    }
+                    item {
+                        SettingToggleRow(
+                            title = "动态背景", subtitle = "首页背景随聚焦影片变化",
+                            valueText = if (settings.dynamicBackdrop) "开启" else "关闭",
+                            onClick = { viewModel.settingsStore.updateSettings { it.copy(dynamicBackdrop = !it.dynamicBackdrop) } }
+                        )
+                    }
+                }
+
                 SettingsSection.GENERAL -> {
                     item {
                         SettingToggleRow(
@@ -1206,19 +1243,29 @@ fun DecoderSettingsScreen(
                         }
                     }
 
-                    val notes = updateState.latestRelease?.releaseNotes.orEmpty()
+                    val notes = updateState.latestRelease?.releaseNotes.orEmpty().lines()
+                        .joinToString("\n") { it.trimStart('#', ' ').replace("**", "") }.trim()
                     if (notes.isNotBlank()) {
                         item {
                             SettingGroupBlock(
                                 title = "版本更新说明 (${updateState.latestRelease?.tagName.orEmpty()})",
                                 description = "来源：github.com/lhp462/OneTV/releases"
                             ) {
+                                val pages = remember(notes) { notes.chunked(280) }
+                                var page by remember(notes) { mutableIntStateOf(0) }
                                 Text(
-                                    text = notes.take(1800),
+                                    text = pages[page],
                                     color = OneTvColors.TextSecondary,
                                     fontSize = 13.sp,
                                     lineHeight = 20.sp
                                 )
+                                if (pages.size > 1) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TvActionButton("上一页", compact = true, onClick = { page = (page - 1).coerceAtLeast(0) })
+                                        TvActionButton("下一页  ${page + 1}/${pages.size}", compact = true,
+                                            onClick = { page = (page + 1).coerceAtMost(pages.lastIndex) })
+                                    }
+                                }
                             }
                         }
                     }
@@ -1278,7 +1325,7 @@ private fun SettingGroupBlock(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text(description, color = OneTvColors.TextMuted, fontSize = 12.sp)
+            Text(description, color = OneTvColors.TextSecondary, fontSize = 13.sp)
         }
         content()
     }
@@ -1318,8 +1365,8 @@ private fun SettingToggleRow(
                 )
                 Text(
                     text = subtitle,
-                    color = if (isFocused) Color(0xFF52525B) else OneTvColors.TextMuted,
-                    fontSize = 12.sp
+                    color = if (isFocused) Color(0xFF52525B) else OneTvColors.TextSecondary,
+                    fontSize = 13.sp
                 )
             }
             Text(
@@ -1342,7 +1389,7 @@ private fun InfoLine(label: String, value: String) {
             .padding(horizontal = 14.dp, vertical = 11.dp),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(label, color = OneTvColors.TextMuted, fontSize = 13.sp, modifier = Modifier.width(150.dp))
+        Text(label, color = OneTvColors.TextSecondary, fontSize = 13.sp, modifier = Modifier.width(150.dp))
         Text(value, color = Color(0xFFE4E4E7), fontSize = 13.sp, modifier = Modifier.weight(1f))
     }
 }

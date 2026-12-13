@@ -78,7 +78,8 @@ import com.onetv.ui.components.bringCardIntoViewOnFocus
 import com.onetv.ui.components.formatDurationMs
 import com.onetv.ui.components.tvHorizontalScrollEdgeFade
 import com.onetv.ui.theme.OneTvColors
-import kotlinx.coroutines.delay
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import kotlinx.coroutines.launch
 
 @Composable
@@ -107,15 +108,13 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
 
     LaunchedEffect(item?.id, isShowingSkeleton) {
         if (!isShowingSkeleton) {
-            delay(80L)
-            requestFocusSafely(playButtonFocus)
+            focusWhenPlaced(playButtonFocus)
         }
     }
 
     LaunchedEffect(showSkipEditor) {
         if (showSkipEditor) {
-            delay(60L)
-            requestFocusSafely(skipEditorFirstFocus)
+            focusWhenPlaced(skipEditorFirstFocus)
         }
     }
 
@@ -288,7 +287,8 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 .padding(horizontal = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                        if (!item.logoUrl.isNullOrBlank()) {
+                        var logoFailed by remember(item.logoUrl) { mutableStateOf(false) }
+                        if (!item.logoUrl.isNullOrBlank() && !logoFailed) {
                             val logoReq = remember(item.logoUrl) {
                                 ImageRequest.Builder(appCtx)
                                     .data(item.logoUrl)
@@ -297,6 +297,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             }
                             AsyncImage(
                                 model = logoReq,
+                                onError = { logoFailed = true },
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Fit,
                                 alignment = Alignment.CenterStart,
@@ -321,10 +322,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             )
                         }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             val metaParts = buildList {
                                 item.productionYear?.let { add(it.toString()) }
                                 item.communityRating?.takeIf { it > 0f }?.let { add("★ ${String.format("%.1f", it)}") }
@@ -358,15 +356,22 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                         }
 
                         if (item.overview.isNotBlank()) {
+                            var expanded by remember(item.id) { mutableStateOf(false) }
+                            var truncated by remember(item.overview) { mutableStateOf(false) }
                             Text(
                                 text = item.overview,
-                                color = Color(0xFFA1A1AA),
-                                fontSize = 13.sp,
-                                lineHeight = 21.sp,
-                                maxLines = 3,
+                                color = OneTvColors.TextSecondary,
+                                fontSize = 14.sp,
+                                lineHeight = 22.sp,
+                                maxLines = if (expanded) Int.MAX_VALUE else 3,
+                                onTextLayout = { if (!expanded) truncated = it.hasVisualOverflow },
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth(0.92f)
+                                modifier = Modifier.fillMaxWidth(0.95f)
                             )
+                            if (truncated || expanded) {
+                                TvActionButton(if (expanded) "收起简介" else "展开简介", compact = true,
+                                    onClick = { expanded = !expanded })
+                            }
                         }
 
                         // High-visibility Currently-Watching Episode Status Strip for TV Series
@@ -482,7 +487,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.onKeyEvent { event ->
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(6.dp).onKeyEvent { event ->
                                 if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp) {
                                     if (!focusManager.moveFocus(FocusDirection.Up)) {
                                         requestFocusSafely(backButtonFocus)
@@ -492,6 +497,8 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                             }
                         ) {
                             val playText = when {
+                                state.isSeasonLoading -> "正在加载剧集…"
+                                item.type == MediaItemType.SERIES && state.selectedSeasonId != null && seriesTargetEp == null -> "重试加载本季"
                                 item.type == MediaItemType.SERIES && hasSeriesMidProgress -> {
                                     val prefix = if (epCode.isNotBlank()) "继续播放 $epCode" else "继续播放"
                                     "$prefix · ${formatDurationMs(seriesTargetEp?.resumePositionMs ?: 0L)}"
@@ -507,7 +514,10 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                 isPrimary = true,
                                 focusRequester = playButtonFocus,
                                 onClick = {
-                                    if (item.type == MediaItemType.SERIES && seriesTargetEp != null) {
+                                    if (state.isSeasonLoading) return@TvActionButton
+                                if (item.type == MediaItemType.SERIES && state.selectedSeasonId != null && seriesTargetEp == null) {
+                                    viewModel.selectSeasonInDetail(state.selectedSeasonId!!)
+                                } else if (item.type == MediaItemType.SERIES && seriesTargetEp != null) {
                                         viewModel.startPlayback(
                                             item = seriesTargetEp,
                                             sourceIndex = -1,
@@ -673,7 +683,16 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                     }
                 }
 
-                if (state.episodes.isNotEmpty()) {
+                if (state.isSeasonLoading) {
+                item {
+                    Row(Modifier.padding(horizontal = 48.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        repeat(3) { TvShimmerBlock(Modifier.weight(1f).height(110.dp)) }
+                    }
+                }
+            } else if (state.episodes.isEmpty() && state.selectedSeasonId != null) {
+                item { TvActionButton("未获取到剧集 · 重试", modifier = Modifier.padding(horizontal = 48.dp),
+                    onClick = { viewModel.selectSeasonInDetail(state.selectedSeasonId!!) }) }
+            } else if (state.episodes.isNotEmpty()) {
                     item {
                         val episodeListState = rememberLazyListState()
                         val targetEpId = seriesTargetEp?.id
@@ -756,8 +775,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                                 runCatching {
                                                     episodeListState.animateScrollToItem((targetIdx - 1).coerceAtLeast(0))
                                                 }
-                                                delay(80L)
-                                                requestFocusSafely(targetEpisodeFocus)
+                                                focusWhenPlaced(targetEpisodeFocus)
                                             }
                                         }
                                     )

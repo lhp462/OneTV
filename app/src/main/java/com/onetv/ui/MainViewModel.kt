@@ -34,6 +34,9 @@ import com.onetv.model.PlayerSettings
 import com.onetv.model.SERVER_SCOPE_ALL
 import com.onetv.model.ServerType
 import com.onetv.ui.common.formatEpisodeCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -47,6 +50,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+
+enum class CatalogFailure { REFRESH, APPEND }
 
 enum class NavTab(val label: String) {
     HOME("主页"),
@@ -67,13 +72,17 @@ sealed interface ScreenRoute {
         val selectedSource: MediaSourceVersion,
         val persistedStreamUrl: String = selectedSource.streamUrl,
         val episodePlaylist: List<MediaItemModel> = emptyList(),
-        val currentEpisodeIndex: Int = -1
+        val currentEpisodeIndex: Int = -1,
+        val lookupMs: Long = 0L,
+        val resolveMs: Long = 0L,
+        val requestStartedMs: Long = 0L
     ) : ScreenRoute
 }
 
 @Immutable
 data class DetailScreenState(
     val isLoading: Boolean = false,
+    val isSeasonLoading: Boolean = false,
     val item: MediaItemModel? = null,
     val seasons: List<MediaItemModel> = emptyList(),
     val selectedSeasonId: String? = null,
@@ -101,7 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _homeState = MutableStateFlow(HomeDashboardData())
     val homeState: StateFlow<HomeDashboardData> = _homeState.asStateFlow()
 
-    private val _isHomeLoading = MutableStateFlow(false)
+    private val _isHomeLoading = MutableStateFlow(true)
     val isHomeLoading: StateFlow<Boolean> = _isHomeLoading.asStateFlow()
 
     // Dedicated Watch History & Server Filter for Resource Library (资源库) tab
@@ -146,6 +155,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var playlistUpgradeJob: Job? = null
     private var instantSearchJob: Job? = null
     private var startPlaybackJob: Job? = null
+    private val _preparingPlayback = MutableStateFlow(false)
+    val preparingPlayback = _preparingPlayback.asStateFlow()
+
+    fun cancelPlaybackRequest() {
+        startPlaybackJob?.cancel()
+        startPlaybackJob = null
+        _preparingPlayback.value = false
+    }
+
     private var allowAutoAdvance = true
     private var lastReportedStoppedItemId: String? = null
 
@@ -164,6 +182,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _libraryWatchHistory = MutableStateFlow<List<MediaItemModel>>(emptyList())
     val libraryWatchHistory: StateFlow<List<MediaItemModel>> = _libraryWatchHistory.asStateFlow()
 
+    private val _catalogError = MutableStateFlow<CatalogFailure?>(null)
+    val catalogError = _catalogError.asStateFlow()
     private val _isCatalogLoading = MutableStateFlow(false)
     val isCatalogLoading: StateFlow<Boolean> = _isCatalogLoading.asStateFlow()
 
@@ -263,7 +283,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Instant <100ms cold-start Home render from local snapshot cache, then silent background sync!
         viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) { repository.loadCachedHomeDashboard() }
-            if (cached != null) {
+            if (refreshHomeJob != null) return@launch
+            if (cached != null && cached.scopeId == _selectedServerScope.value) {
+                _isHomeLoading.value = false
                 _homeState.value = cached
                 if (cached.resumeItems.isNotEmpty()) {
                     _resourceWatchHistory.value = cached.resumeItems
@@ -451,7 +473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppBackgrounded() {
-        startPlaybackJob?.cancel()
+        cancelPlaybackRequest()
         playlistUpgradeJob?.cancel()
         allowAutoAdvance = false
         repository.isVideoPlaybackActive = false
@@ -530,6 +552,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchMainTab(tab: NavTab) {
+        cancelPlaybackRequest()
         repository.isVideoPlaybackActive = false
         routeStack.clear()
         val route = ScreenRoute.MainTab(tab)
@@ -547,9 +570,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun navigateTo(route: ScreenRoute) {
         setQrModalVisible(false)
         val enteringPlayer = route is ScreenRoute.Player
+        if (!enteringPlayer) cancelPlaybackRequest()
         repository.isVideoPlaybackActive = enteringPlayer
         if (enteringPlayer) {
-            OneTvApp.trimImageMemoryCache(getApplication())
+            OneTvApp.prepareImageCacheForPlayback(getApplication())
         }
         routeStack.addLast(route)
         _currentRoute.value = route
@@ -565,9 +589,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return true
         }
         val current = _currentRoute.value
+        cancelPlaybackRequest()
         val nextRouteAfterPop = if (routeStack.size > 1) routeStack[routeStack.size - 2] else null
         if (current is ScreenRoute.Player) {
-            startPlaybackJob?.cancel()
             playlistUpgradeJob?.cancel()
             repository.isVideoPlaybackActive = false
             val dur = playerController.timelineState.value.durationMs
@@ -645,15 +669,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         if (routeStack.size > 1) {
+            if (current is ScreenRoute.LibraryCatalog) {
+                catalogLoadJob?.cancel()
+                catalogLoadMoreJob?.cancel()
+                repository.clearLocalCatalog()
+            }
             routeStack.removeLast()
             val prev = routeStack.last()
             _currentRoute.value = prev
             // Restore previous DetailScreen state if returning to a different ItemDetail (e.g. Detail A -> Search -> Detail B -> Back -> Back)
             if (prev is ScreenRoute.ItemDetail && current !is ScreenRoute.Player) {
                 val targetId = prev.item.seriesId?.takeIf { prev.item.type == MediaItemType.EPISODE } ?: prev.item.id
-                val curId = _detailState.value.item?.id
-                if (curId != targetId && curId != prev.item.id) {
-                    val cached = detailStateCache[targetId] ?: detailStateCache[prev.item.id]
+                val cur = _detailState.value.item
+                if (cur?.serverId != prev.item.serverId || (cur.id != targetId && cur.id != prev.item.id)) {
+                    val cached = detailStateCache["${prev.item.serverId}::$targetId"]
+                        ?: detailStateCache["${prev.item.serverId}::${prev.item.id}"]
                     if (cached != null) {
                         _detailState.value = cached
                     } else {
@@ -670,6 +700,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectServerScope(scopeId: String) {
+        cancelPlaybackRequest()
         _selectedServerScope.value = scopeId
         settingsStore.updateSettings { it.copy(selectedServerScope = scopeId) }
         _showServerSwitcher.value = false
@@ -722,9 +753,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (settingsStore.servers.value.any { it.type == ServerType.LOCAL }) {
                 requestLocalStoragePermissionIfNeeded(forcePrompt = false)
             }
-            if (!silent) _isHomeLoading.value = true
-            val fetched = repository.loadHomeDashboard(_selectedServerScope.value)
+            val scope = _selectedServerScope.value
+            if (_homeState.value.scopeId != scope) {
+                _homeState.value = HomeDashboardData(scopeId = scope, serverGroups = _homeState.value.serverGroups)
+                savedHomeFocusKey = null
+                savedHomeRowScrolls.clear()
+            }
             val prev = _homeState.value
+            val hasSnapshot = prev.heroItems.isNotEmpty() || prev.libraryRows.isNotEmpty() || prev.resumeItems.isNotEmpty()
+            _isHomeLoading.value = !silent || !hasSnapshot
+            val fetched = repository.loadHomeDashboard(scope) { partial ->
+                if (!hasSnapshot && (partial.heroItems.isNotEmpty() || partial.resumeItems.isNotEmpty() ||
+                    partial.nextUpItems.isNotEmpty() || partial.libraryRows.isNotEmpty())) {
+                    withContext(Dispatchers.Main.immediate) {
+                        _homeState.value = partial
+                        _isHomeLoading.value = false
+                    }
+                }
+            }
             val activeServerIds = settingsStore.servers.value.mapTo(HashSet()) { it.id }
             val preservePrevRows = prev.scopeId == fetched.scopeId &&
                 fetched.libraryRows.isEmpty() &&
@@ -747,6 +793,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _selectedServerScope.value = dashboard.scopeId
             _homeState.value = dashboard
+            _isHomeLoading.value = false
             repository.saveCachedHomeDashboard(dashboard)
             val latencies = dashboard.serverGroups
                 .mapNotNull { g -> g.latencyMs?.let { g.server.id to it } }
@@ -761,9 +808,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 _resourceWatchHistory.value = dashboard.resumeItems
             } else {
-                _resourceWatchHistory.value = repository.loadUnifiedWatchHistoryForServers(resFilter)
+                refreshResourceWatchHistory(resFilter)
             }
-            _isHomeLoading.value = false
         }
     }
 
@@ -774,6 +820,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val sameLib = activeCatalogLibrary?.id == library.id && activeCatalogLibrary?.serverId == library.serverId
         if (!sameLib) {
+            clearCatalogResults()
+            _libraryWatchHistory.value = emptyList()
             savedCatalogScrollIndex = 0
             savedCatalogScrollOffset = 0
             savedCatalogFocusKey = null
@@ -806,29 +854,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sortOrder: String = _activeCatalogSortOrder.value
     ) {
         val normalizedOrder = CatalogSortHelper.normalizeOrder(sortOrder)
+        val sameQuery = activeCatalogLibrary?.let { it.serverId == library.serverId && it.id == library.id } == true &&
+            _activeCatalogSort.value == sortKey && _activeCatalogSortOrder.value == normalizedOrder &&
+            _activeCatalogFilter.value == filterKey
         activeCatalogLibrary = library
         _activeCatalogSort.value = sortKey
         _activeCatalogSortOrder.value = normalizedOrder
         _activeCatalogFilter.value = filterKey
         catalogLoadJob?.cancel()
         catalogLoadMoreJob?.cancel()
+        _catalogError.value = null
+        _isCatalogLoading.value = true
+        _isCatalogLoadingMore.value = false
+        if (!sameQuery) clearCatalogResults()
         catalogLoadJob = viewModelScope.launch {
-            _isCatalogLoading.value = true
-            _isCatalogLoadingMore.value = false
-            if (sortKey == CatalogSortHelper.SORT_RECENT_PLAYED) {
-                val hist = repository.loadLibraryWatchHistory(library)
-                _libraryCatalogItems.value = hist
-                _libraryCatalogTotalCount.value = hist.size
-                _libraryCatalogHasMore.value = false
+            val page = if (sortKey == CatalogSortHelper.SORT_RECENT_PLAYED) {
+                val history = repository.loadLibraryWatchHistory(library)
+                history to history.size
             } else {
-                val (items, total) = repository.loadLibraryCatalogPaged(
-                    library = library,
-                    sortBy = sortKey,
-                    sortOrder = normalizedOrder,
-                    filterKey = filterKey,
-                    startIndex = 0,
-                    limit = 60
-                )
+                repository.loadLibraryCatalogPaged(library, sortKey, normalizedOrder, filterKey)
+            }
+            currentCoroutineContext().ensureActive()
+            if (page == null) {
+                _catalogError.value = CatalogFailure.REFRESH
+            } else {
+                val (items, total) = page
                 _libraryCatalogItems.value = items
                 _libraryCatalogTotalCount.value = total.coerceAtLeast(items.size)
                 _libraryCatalogHasMore.value = items.isNotEmpty() && items.size < total
@@ -837,41 +887,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun clearCatalogResults() {
+        _libraryCatalogItems.value = emptyList()
+        _libraryCatalogTotalCount.value = 0
+        _libraryCatalogHasMore.value = false
+    }
+
     fun loadNextLibraryCatalogPage() {
         val library = activeCatalogLibrary ?: return
-        val sortKey = _activeCatalogSort.value
-        val sortOrder = _activeCatalogSortOrder.value
-        if (sortKey == CatalogSortHelper.SORT_RECENT_PLAYED) return
         if (_isCatalogLoading.value || _isCatalogLoadingMore.value || !_libraryCatalogHasMore.value) return
-        val filterKey = _activeCatalogFilter.value
-        val currentList = _libraryCatalogItems.value
-        catalogLoadMoreJob?.cancel()
+        val previous = _libraryCatalogItems.value
+        _isCatalogLoadingMore.value = true
+        _catalogError.value = null
         catalogLoadMoreJob = viewModelScope.launch {
-            _isCatalogLoadingMore.value = true
-            val (nextPage, total) = repository.loadLibraryCatalogPaged(
-                library = library,
-                sortBy = sortKey,
-                sortOrder = sortOrder,
-                filterKey = filterKey,
-                startIndex = currentList.size,
-                limit = 60
+            val page = repository.loadLibraryCatalogPaged(
+                library, _activeCatalogSort.value, _activeCatalogSortOrder.value, _activeCatalogFilter.value,
+                startIndex = previous.size
             )
-            if (_activeCatalogSort.value != sortKey ||
-                _activeCatalogSortOrder.value != sortOrder ||
-                _activeCatalogFilter.value != filterKey ||
-                activeCatalogLibrary?.id != library.id ||
-                activeCatalogLibrary?.serverId != library.serverId
-            ) {
-                _isCatalogLoadingMore.value = false
-                return@launch
-            }
-            if (nextPage.isEmpty()) {
-                _libraryCatalogHasMore.value = false
+            currentCoroutineContext().ensureActive()
+            if (page == null) {
+                _catalogError.value = CatalogFailure.APPEND
             } else {
-                val merged = (currentList + nextPage).distinctBy { "${it.serverId}_${it.id}" }
+                val (next, total) = page
+                val merged = withContext(Dispatchers.Default) {
+                    (previous + next).distinctBy { it.serverId to it.id }
+                }
                 _libraryCatalogItems.value = merged
                 _libraryCatalogTotalCount.value = total.coerceAtLeast(merged.size)
-                _libraryCatalogHasMore.value = merged.size < total && nextPage.size >= 20
+                _libraryCatalogHasMore.value = merged.size > previous.size && merged.size < total
             }
             _isCatalogLoadingMore.value = false
         }
@@ -918,7 +961,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun publishDetailState(state: DetailScreenState) {
         _detailState.value = state
         state.item?.id?.takeIf { it.isNotBlank() }?.let { id ->
-            detailStateCache[id] = state
+            if (!state.isSeasonLoading) detailStateCache["${state.item.serverId}::$id"] = state
         }
     }
 
@@ -1061,14 +1104,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectSeasonInDetail(seasonId: String) {
         val current = _detailState.value
         val series = current.item ?: return
-        publishDetailState(current.copy(selectedSeasonId = seasonId))
+        if (current.selectedSeasonId == seasonId && current.episodes.isNotEmpty()) return
+        cancelPlaybackRequest()
+        openDetailJob?.cancel()
+        publishDetailState(current.copy(
+            selectedSeasonId = seasonId, episodes = emptyList(), resumeTargetEpisode = null,
+            isSeasonLoading = true
+        ))
         seasonLoadJob?.cancel()
         seasonLoadJob = viewModelScope.launch {
             val eps = repository.loadEpisodes(series.id, series.serverId, seasonId)
                 .map { mergeWithLocalProgress(it) }
             val latest = _detailState.value
-            if (latest.item?.id == series.id && latest.selectedSeasonId == seasonId) {
-                publishDetailState(latest.copy(episodes = eps))
+            currentCoroutineContext().ensureActive()
+            if (latest.item?.id == series.id && latest.item.serverId == series.serverId && latest.selectedSeasonId == seasonId) {
+                val target = eps.firstOrNull { it.resumePositionMs > 5_000L && !isFinishedOrNearEnd(it) }
+                    ?: eps.firstOrNull { !it.isPlayed } ?: eps.firstOrNull()
+                publishDetailState(latest.copy(episodes = eps, resumeTargetEpisode = target, isSeasonLoading = false))
             }
         }
     }
@@ -1127,10 +1179,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fromBeginning: Boolean = false,
         overrideStartPositionMs: Long? = null
     ) {
-        startPlaybackJob?.cancel()
+        cancelPlaybackRequest()
         playlistUpgradeJob?.cancel()
+        val requestedAt = android.os.SystemClock.elapsedRealtime()
+        _preparingPlayback.value = true
         startPlaybackJob = viewModelScope.launch {
-            startPlaybackInternal(item, sourceIndex, episodePlaylist, fromBeginning, overrideStartPositionMs)
+            try {
+                startPlaybackInternal(item, sourceIndex, episodePlaylist, fromBeginning, overrideStartPositionMs, requestedAt)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                showToast("获取片源失败，请重试")
+            } finally {
+                if (currentCoroutineContext()[Job]?.isActive == true) _preparingPlayback.value = false
+            }
         }
     }
 
@@ -1151,7 +1214,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sourceIndex: Int,
         episodePlaylist: List<MediaItemModel>,
         fromBeginning: Boolean,
-        overrideStartPositionMs: Long? = null
+        overrideStartPositionMs: Long? = null,
+        requestedAt: Long
     ) {
         val rawLoaded = if (item.mediaSources.isEmpty() ||
             (item.serverType in listOf(ServerType.EMBY, ServerType.JELLYFIN) &&
@@ -1179,7 +1243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: eps.firstOrNull { !it.isPlayed }
                 ?: eps.firstOrNull()
             if (targetEp != null) {
-                startPlaybackInternal(targetEp, -1, eps, fromBeginning)
+                startPlaybackInternal(targetEp, -1, eps, fromBeginning, requestedAt = requestedAt)
             } else {
                 showToast("暂无可播放剧集")
             }
@@ -1207,7 +1271,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         // Resolve port-independent SMB logical URIs (and legacy cached loopback URLs) onto active SMB proxy
+        val resolvingAt = android.os.SystemClock.elapsedRealtime()
         val source = withContext(Dispatchers.IO) { repository.resolvePlayableSource(rawSource, fullItem.serverId) }
+        currentCoroutineContext().ensureActive()
+        val readyAt = android.os.SystemClock.elapsedRealtime()
+        _preparingPlayback.value = false
         val persistedStreamUrl = rawSource.streamUrl
         lastReportedStoppedItemId = null
 
@@ -1218,7 +1286,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedSource = source,
             persistedStreamUrl = persistedStreamUrl,
             episodePlaylist = activePlaylist,
-            currentEpisodeIndex = activeEpIdx
+            currentEpisodeIndex = activeEpIdx,
+            lookupMs = resolvingAt - requestedAt,
+            resolveMs = readyAt - resolvingAt,
+            requestStartedMs = requestedAt
         )
 
         if (_currentRoute.value is ScreenRoute.Player && routeStack.isNotEmpty()) {
@@ -1307,7 +1378,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         durationMs = completedDur
                     )
                 }
-                if (allowAutoAdvance && playerController.onEpisodeEndedOrOutroReached === endedCallback &&
+                if (allowAutoAdvance && _currentRoute.value is ScreenRoute.Player &&
+                    !_preparingPlayback.value && playerController.onEpisodeEndedOrOutroReached === endedCallback &&
                     settingsStore.settings.value.autoPlayNextEpisode &&
                     activeEpIdx >= 0 &&
                     activeEpIdx + 1 < activePlaylist.size
@@ -1441,34 +1513,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var searchJob: Job? = null
 
-    fun updateSearchQuery(q: String, serverFilterId: String? = _searchServerFilterId.value) {
-        _searchQuery.value = q
-        _searchServerFilterId.value = serverFilterId
+    private fun resetSearch(q: String, filter: String?) {
         instantSearchJob?.cancel()
         searchJob?.cancel()
+        _searchQuery.value = q
+        _searchServerFilterId.value = filter
+        _searchResults.value = emptyList()
+        _isSearching.value = q.isNotBlank()
+        savedSearchScrollIndex = 0
+        savedSearchScrollOffset = 0
+        savedSearchFocusKey = null
+    }
+
+    fun updateSearchQuery(q: String, serverFilterId: String? = _searchServerFilterId.value) {
+        resetSearch(q, serverFilterId)
         val trimmed = q.trim()
-        if (trimmed.isEmpty()) {
-            _isSearching.value = false
-            _searchResults.value = emptyList()
-            return
+        if (trimmed.isEmpty()) return
+        val instant = viewModelScope.launch {
+            val hits = withContext(Dispatchers.Default) { repository.instantLocalSearch(trimmed, serverFilterId) }
+            if (hits.isNotEmpty()) _searchResults.value = hits
         }
-        // Run local Pinyin/acronym search off the Main thread so large catalogs never drop a D-Pad keyframe!
-        instantSearchJob = viewModelScope.launch {
-            val instantHits = withContext(Dispatchers.Default) {
-                repository.instantLocalSearch(trimmed, serverFilterId)
-            }
-            if (_searchQuery.value.trim() == trimmed && instantHits.isNotEmpty()) {
-                _searchResults.value = instantHits
-            }
-        }
+        instantSearchJob = instant
         searchJob = viewModelScope.launch {
-            _isSearching.value = true
             delay(240L)
             val hits = repository.globalSearch(trimmed, serverFilterId)
+            currentCoroutineContext().ensureActive()
+            instant.cancel()
             _searchResults.value = hits
-            if (hits.isNotEmpty()) {
-                settingsStore.recordSearchQuery(trimmed)
-            }
+            if (hits.isNotEmpty()) settingsStore.recordSearchQuery(trimmed)
             _isSearching.value = false
         }
     }
@@ -1480,18 +1552,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun searchByPerson(personName: String, personId: String = "", preferredServerId: String? = null) {
         val cleanName = personName.trim()
         if (cleanName.isEmpty()) return
-        savedSearchScrollIndex = 0
-        savedSearchScrollOffset = 0
-        savedSearchFocusKey = null
-        _searchQuery.value = cleanName
-        _searchServerFilterId.value = null
+        resetSearch(cleanName, null)
         settingsStore.recordSearchQuery(cleanName)
         navigateTo(ScreenRoute.MainTab(NavTab.SEARCH))
-        searchJob?.cancel()
         searchJob = viewModelScope.launch {
             _isSearching.value = true
             val personHits = repository.searchByPerson(cleanName, personId, preferredServerId)
-            _searchResults.value = personHits.ifEmpty { repository.globalSearch(cleanName, null) }
+            val hits = personHits.ifEmpty { repository.globalSearch(cleanName, null) }
+            currentCoroutineContext().ensureActive()
+            _searchResults.value = hits
             _isSearching.value = false
         }
     }
@@ -1572,7 +1641,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 requestLocalStoragePermissionIfNeeded(forcePrompt = true)
             } else if (config.type == ServerType.WEBDAV || config.type == ServerType.SMB) {
                 showToast("正在扫描 ${config.name} ...")
-                repository.rescanRemoteSource(config)
+                try {
+                    repository.rescanRemoteSource(config)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    showToast("已保存配置，扫描失败，请检查连接与目录权限")
+                    refreshHome()
+                    return@launch
+                }
             }
             refreshHome()
             showToast("已保存：${config.name}")
@@ -1594,8 +1671,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_resourceServerFilterId.value == serverId) {
             _resourceServerFilterId.value = null
         }
-        if (_searchServerFilterId.value == serverId) {
-            _searchServerFilterId.value = null
+        if (_searchQuery.value.isNotBlank() || _searchServerFilterId.value == serverId) {
+            updateSearchQuery(_searchQuery.value, _searchServerFilterId.value?.takeUnless { it == serverId })
         }
         refreshHome()
     }

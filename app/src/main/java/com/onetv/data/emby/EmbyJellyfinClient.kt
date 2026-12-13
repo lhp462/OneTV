@@ -270,12 +270,20 @@ class EmbyJellyfinClient {
         limit: Int = 16
     ): List<MediaItemModel> = withContext(Dispatchers.IO) {
         val parentQuery = if (!parentId.isNullOrBlank()) "&ParentId=$parentId" else ""
-        val fields = "OriginalTitle,Overview,Genres,CommunityRating,MediaSources,MediaStreams"
+        val fields = "OriginalTitle,Overview,Genres,CommunityRating,MediaSources,MediaStreams,SeriesInfo"
         val path = "/Users/${config.userId}/Items?Recursive=true$parentQuery" +
             "&IncludeItemTypes=Movie,Episode&Filters=IsPlayed&SortBy=DatePlayed&SortOrder=Descending" +
             "&Limit=$limit&Fields=$fields"
         fetchItemsList(config, path)
     }
+
+    // Some servers omit SeriesInfo on IsPlayed queries even when explicitly requested.
+    suspend fun getHistoryEpisodeMetadata(config: MediaServerConfig, ids: Set<String>): List<MediaItemModel> =
+        withContext(Dispatchers.IO) {
+            if (ids.isEmpty()) return@withContext emptyList()
+            val encoded = ids.joinToString(",") { URLEncoder.encode(it, "UTF-8") }
+            fetchItemsList(config, "/Users/${config.userId}/Items?Ids=$encoded&Fields=SeriesInfo,ParentId")
+        }
 
     suspend fun getNextUpEpisodes(config: MediaServerConfig, limit: Int = 16): List<MediaItemModel> =
         withContext(Dispatchers.IO) {
@@ -320,19 +328,24 @@ class EmbyJellyfinClient {
         is4kOnly: Boolean = false,
         startIndex: Int = 0,
         limit: Int = 60
-    ): Pair<List<MediaItemModel>, Int> = withContext(Dispatchers.IO) {
-        runCatching {
+    ): Pair<List<MediaItemModel>, Int>? = withContext(Dispatchers.IO) {
+        try {
             val fields = "Overview,Genres,CommunityRating,OfficialRating,MediaStreams"
             val filterParam = if (extraFilters.isNotBlank()) "&Filters=$extraFilters" else ""
             val fourKParam = if (is4kOnly) "&Is4K=true" else ""
             val path = "/Users/${config.userId}/Items?ParentId=$libraryId&Recursive=true" +
                 "&IncludeItemTypes=Movie,Series,BoxSet,Video$filterParam$fourKParam" +
                 "&SortBy=$sortBy&SortOrder=$sortOrder&StartIndex=$startIndex&Limit=$limit&Fields=$fields"
-            val root = getJson(config, path).asObj() ?: return@withContext (emptyList<MediaItemModel>() to 0)
+            val root = getJson(config, path).asObj() ?: return@withContext null
             val total = root.int("TotalRecordCount") ?: 0
-            val arr = root.arr("Items") ?: return@withContext (emptyList<MediaItemModel>() to total)
-            arr.mapNotNull { el -> el.asObj()?.let { runCatching { parseMediaItem(config, it) }.getOrNull() } } to total
-        }.getOrDefault(emptyList<MediaItemModel>() to 0)
+            val arr = root.arr("Items") ?: return@withContext null
+            val items = arr.mapNotNull { el -> el.asObj()?.let { runCatching { parseMediaItem(config, it) }.getOrNull() } }
+            if (items.isEmpty() && arr.isNotEmpty()) null else items to total
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     suspend fun getItemsByPerson(

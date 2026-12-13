@@ -56,19 +56,13 @@ object CatalogSortHelper {
         if (items.size <= 1) return items
         val asc = sortOrder.equals(ORDER_ASC, ignoreCase = true)
 
-        data class SortEntry(
-            val item: MediaItemModel,
-            val nameKey: String,
-            val lowerTitle: String
-        )
-
-        val entries = items.map { item ->
-            SortEntry(
-                item = item,
-                nameKey = buildNameSortKey(item),
-                lowerTitle = item.title.trim().lowercase()
-            )
+        // Date/year/rating sorts only need a pinyin key when primary keys tie.
+        class SortEntry(val item: MediaItemModel) {
+            val nameKey by lazy(LazyThreadSafetyMode.NONE) { buildNameSortKey(item) }
+            val lowerTitle by lazy(LazyThreadSafetyMode.NONE) { item.title.trim().lowercase() }
         }
+
+        val entries = items.map { SortEntry(it) }
 
         val comparator: Comparator<SortEntry> = when {
             sortBy.startsWith(SORT_NAME) -> {

@@ -64,6 +64,7 @@ data class ServerLibraryGroup(
 @Serializable
 data class HomeDashboardData(
     val scopeId: String = SERVER_SCOPE_ALL,
+    val failedServerIds: List<String> = emptyList(),
     val activeServer: MediaServerConfig? = null,
     val heroItems: List<MediaItemModel> = emptyList(),
     val resumeItems: List<MediaItemModel> = emptyList(),
@@ -372,11 +373,14 @@ class MediaRepository(
      *    Watch History, Next Up, Hero Featured, and Libraries across ALL configured Emby/Jellyfin/WebDAV/SMB servers!
      * 2. Single-Server Scope (`serverId`): focuses on one specific server while still preserving its watch history.
      */
-    suspend fun loadHomeDashboard(scopeOrServerId: String? = null): HomeDashboardData = coroutineScope {
+    suspend fun loadHomeDashboard(
+        scopeOrServerId: String? = null,
+        onPartial: suspend (HomeDashboardData) -> Unit = {}
+    ): HomeDashboardData = withContext(catalogWorker) {
         val allServers = settingsStore.servers.value
         if (allServers.isEmpty()) {
             val localOnlyHistory = settingsStore.history.value.map { it.toMediaItemModel() }
-            return@coroutineScope HomeDashboardData(
+            return@withContext HomeDashboardData(
                 scopeId = SERVER_SCOPE_ALL,
                 activeServer = null,
                 resumeItems = localOnlyHistory
@@ -396,33 +400,57 @@ class MediaRepository(
             allServers.filter { it.id == resolvedScope }
         }
         val isMultiServerView = allServers.size > 1 && resolvedScope == SERVER_SCOPE_ALL
-
-        // Load all servers' data in parallel with per-request isolation (and generous budget for cold WebDAV/SMB scans)
-        val perServerSlices = targetServers.map { srv ->
+        // Serialize only the merge, never the requests. Keep configured server order regardless of arrival.
+        val pending = mutableMapOf<String, SingleServerSlice>()
+        val mergeLock = kotlinx.coroutines.sync.Mutex()
+        val otherGroups = allServers.filterNot { it in targetServers }.map { server ->
             async {
-                val sliceTimeoutMs = if (srv.type == ServerType.WEBDAV || srv.type == ServerType.SMB) 45_000L else 35_000L
-                withTimeoutOrNull(sliceTimeoutMs) {
-                    loadSingleServerSlice(srv, isMultiServerView)
-                } ?: SingleServerSlice(server = srv)
+                val views = withTimeoutOrNull(10_000L) { fetchViewsOnly(server) }.orEmpty()
+                ServerLibraryGroup(server, views)
+            }
+        }
+        suspend fun publish(srv: MediaServerConfig, update: (SingleServerSlice) -> SingleServerSlice) {
+            mergeLock.withLock {
+                pending[srv.id] = update(pending[srv.id] ?: SingleServerSlice(srv))
+                val available = targetServers.mapNotNull { pending[it.id] }
+                onPartial(assembleHome(resolvedScope, available, emptyList()))
+            }
+        }
+        val slices = targetServers.map { srv ->
+            async {
+                val timeout = if (srv.type == ServerType.WEBDAV || srv.type == ServerType.SMB) 45_000L else 35_000L
+                val result = try {
+                    withTimeoutOrNull(timeout) {
+                        loadSingleServerSlice(srv, isMultiServerView) { update -> publish(srv, update) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: mergeLock.withLock { (pending[srv.id] ?: SingleServerSlice(srv)).copy(failed = true) }
+                publish(srv) { result }
+                result
             }
         }.awaitAll()
+        val first = assembleHome(resolvedScope, slices, emptyList())
+        onPartial(first)
+        val complete = assembleHome(resolvedScope, slices, otherGroups.awaitAll())
+        searchIndex.ingestItems(complete.heroItems)
+        searchIndex.ingestItems(complete.resumeItems)
+        searchIndex.ingestItems(complete.nextUpItems)
+        complete.libraryRows.forEach { searchIndex.ingestItems(it.items) }
+        triggerBackgroundIndexWarmup(allServers)
+        complete
+    }
 
-        // Also fetch libraries for ALL servers if we're in single-server Home view so Resource Library tab always sees all servers!
-        val allServerGroups = if (resolvedScope == SERVER_SCOPE_ALL) {
-            perServerSlices.map { ServerLibraryGroup(it.server, it.libraryViews, it.latencyMs) }
-        } else {
-            allServers.map { srv ->
-                val already = perServerSlices.firstOrNull { it.server.id == srv.id }
-                if (already != null) {
-                    async { ServerLibraryGroup(srv, already.libraryViews, already.latencyMs) }
-                } else {
-                    async {
-                        val views = withTimeoutOrNull(10_000L) { fetchViewsOnly(srv) }.orEmpty()
-                        ServerLibraryGroup(srv, views, null)
-                    }
-                }
-            }.awaitAll()
-        }
+    private fun assembleHome(
+        resolvedScope: String,
+        perServerSlices: List<SingleServerSlice>,
+        otherGroups: List<ServerLibraryGroup>
+    ): HomeDashboardData {
+        val groups = (perServerSlices.map { ServerLibraryGroup(it.server, it.libraryViews, it.latencyMs) } + otherGroups)
+            .associateBy { it.server.id }
+        val allServerGroups = settingsStore.servers.value.map { groups[it.id] ?: ServerLibraryGroup(it, emptyList()) }
 
         // Merge Emby Resume + Emby Recently Played + Local Watch History into a unified Watch History list
         val remoteResume = perServerSlices.flatMap { it.resumeItems }
@@ -444,16 +472,10 @@ class MediaRepository(
         val mergedViews = perServerSlices.flatMap { it.libraryViews }
         val mergedRows = perServerSlices.flatMap { it.libraryRows }
 
-        // Immediately seed Pinyin & English-acronym search index with Home items & kick off full catalog sync
-        searchIndex.ingestItems(fallbackHeroes)
-        searchIndex.ingestItems(mergedHistory)
-        searchIndex.ingestItems(mergedNextUp)
-        mergedRows.forEach { searchIndex.ingestItems(it.items) }
-        triggerBackgroundIndexWarmup(allServers)
-
-        HomeDashboardData(
+        return HomeDashboardData(
             scopeId = resolvedScope,
-            activeServer = if (resolvedScope == SERVER_SCOPE_ALL) null else targetServers.firstOrNull(),
+            failedServerIds = perServerSlices.filter { it.failed }.map { it.server.id },
+            activeServer = if (resolvedScope == SERVER_SCOPE_ALL) null else perServerSlices.firstOrNull()?.server,
             heroItems = fallbackHeroes,
             resumeItems = mergedHistory,
             nextUpItems = mergedNextUp,
@@ -472,13 +494,7 @@ class MediaRepository(
                 (it.type == ServerType.EMBY || it.type == ServerType.JELLYFIN)
         }
         val remoteItems = targets.map { srv ->
-            async {
-                withTimeoutOrNull(10_000L) {
-                    val resume = async { embyClient.getResumeItems(srv, limit = 14) }
-                    val recentPlayed = async { embyClient.getRecentlyPlayedItems(srv, limit = 10) }
-                    resume.await() + recentPlayed.await()
-                }.orEmpty()
-            }
+            async { loadRemoteHistory(srv, resumeLimit = 14, playedLimit = 10) }
         }.awaitAll().flatten()
 
         mergeUnifiedWatchHistory(
@@ -486,6 +502,23 @@ class MediaRepository(
             localEntries = settingsStore.history.value,
             filterServerId = filterServerId
         )
+    }
+
+    private suspend fun loadRemoteHistory(
+        server: MediaServerConfig,
+        resumeLimit: Int,
+        playedLimit: Int,
+        parentId: String? = null,
+        onResume: suspend (List<MediaItemModel>) -> Unit = {}
+    ): List<MediaItemModel> = coroutineScope {
+        val played = async {
+            withTimeoutOrNull(10_000L) { embyClient.getRecentlyPlayedItems(server, parentId, playedLimit) }.orEmpty()
+        }
+        val resume = withTimeoutOrNull(10_000L) { embyClient.getResumeItems(server, parentId, resumeLimit) }.orEmpty()
+        if (resume.isNotEmpty()) onResume(resume)
+        completeHistorySeriesInfo(resume + played.await()) { ids ->
+            withTimeoutOrNull(3_000L) { embyClient.getHistoryEpisodeMetadata(server, ids) }.orEmpty()
+        }
     }
 
     private fun mergeUnifiedWatchHistory(
@@ -515,16 +548,24 @@ class MediaRepository(
             val key = "${loc.serverId}::${loc.itemId}"
             val existing = map[key]
             if (existing != null) {
-                if (loc.updatedAtEpochMs > existing.lastPlayedEpochMs && loc.positionMs > 0L) {
+                val enriched = if (existing.type == MediaItemType.EPISODE &&
+                    (existing.seriesId.isNullOrBlank() || existing.seriesName.isNullOrBlank())) {
+                    existing.copy(
+                        seriesId = existing.seriesId?.takeIf { it.isNotBlank() } ?: loc.seriesId,
+                        seriesName = existing.seriesName?.takeIf { it.isNotBlank() } ?: loc.seriesName,
+                        parentIndexNumber = existing.parentIndexNumber ?: loc.parentIndexNumber
+                    )
+                } else existing
+                map[key] = if (loc.updatedAtEpochMs > existing.lastPlayedEpochMs && loc.positionMs > 0L) {
                     val pct = if (loc.durationMs > 0L) {
                         (loc.positionMs.toFloat() * 100f / loc.durationMs.toFloat()).coerceIn(0f, 100f)
                     } else existing.playedPercentage
-                    map[key] = existing.copy(
+                    enriched.copy(
                         playbackPositionTicks = loc.positionMs * 10_000L,
                         playedPercentage = pct,
                         lastPlayedEpochMs = loc.updatedAtEpochMs
                     )
-                }
+                } else enriched
             } else {
                 // Skip orphan local movie entries missing images if the same movie already exists from the server
                 val duplicateMovieInServer = loc.itemType == MediaItemType.MOVIE &&
@@ -545,6 +586,31 @@ class MediaRepository(
 
     companion object {
         private val API_KEY_REGEX = Regex("""([?&])api_key=[^&]*(&?)""")
+
+        // One batch per server. Only fill missing metadata: the ID query may return empty UserData.
+        internal suspend fun completeHistorySeriesInfo(
+            items: List<MediaItemModel>,
+            fetch: suspend (Set<String>) -> List<MediaItemModel>
+        ): List<MediaItemModel> {
+            val missing = items.filter {
+                it.type == MediaItemType.EPISODE && it.id.isNotBlank() &&
+                    (it.seriesId.isNullOrBlank() || it.seriesName.isNullOrBlank())
+            }.mapTo(linkedSetOf()) { it.id }
+            if (missing.isEmpty()) return items
+            val details = fetch(missing).filter { it.type == MediaItemType.EPISODE }.associateBy { it.id }
+            return items.map { item ->
+                val info = details[item.id]
+                if (item.type != MediaItemType.EPISODE || info == null || item.serverId != info.serverId) return@map item
+                item.copy(
+                    seriesId = item.seriesId?.takeIf { it.isNotBlank() } ?: info.seriesId,
+                    seriesName = item.seriesName?.takeIf { it.isNotBlank() } ?: info.seriesName,
+                    seasonId = item.seasonId?.takeIf { it.isNotBlank() } ?: info.seasonId,
+                    seasonName = item.seasonName?.takeIf { it.isNotBlank() } ?: info.seasonName,
+                    parentIndexNumber = item.parentIndexNumber ?: info.parentIndexNumber,
+                    indexNumber = item.indexNumber ?: info.indexNumber
+                )
+            }
+        }
 
         /**
          * O(N) collapsing of multiple episodes (or Series + Episode records) belonging to the SAME TV series
@@ -724,6 +790,7 @@ class MediaRepository(
 
     private data class SingleServerSlice(
         val server: MediaServerConfig,
+        val failed: Boolean = false,
         val latencyMs: Long? = null,
         val heroItems: List<MediaItemModel> = emptyList(),
         val resumeItems: List<MediaItemModel> = emptyList(),
@@ -764,19 +831,28 @@ class MediaRepository(
 
     private suspend fun loadSingleServerSlice(
         active: MediaServerConfig,
-        showServerBadgeInRow: Boolean
+        showServerBadgeInRow: Boolean,
+        publish: suspend ((SingleServerSlice) -> SingleServerSlice) -> Unit
     ): SingleServerSlice = coroutineScope {
         when (active.type) {
             ServerType.EMBY, ServerType.JELLYFIN -> {
                 // Per-request timeouts ensure 1 slow endpoint or library never blanks the entire server!
                 val pingDeferred = async { withTimeoutOrNull(5_000L) { embyClient.pingLatencyMs(active) } }
-                val heroDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getHeroFeaturedItems(active, limit = 6) }.orEmpty() }
-                val resumeDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getResumeItems(active, limit = 16) }.orEmpty() }
-                val recentDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getRecentlyPlayedItems(active, limit = 8) }.orEmpty() }
+                val heroDeferred = async {
+                    val heroes = withTimeoutOrNull(10_000L) { embyClient.getHeroFeaturedItems(active, limit = 6) }.orEmpty()
+                    if (heroes.isNotEmpty()) publish { it.copy(heroItems = heroes) }
+                    heroes
+                }
+                val historyDeferred = async {
+                    loadRemoteHistory(active, resumeLimit = 16, playedLimit = 8) { resume ->
+                        publish { it.copy(resumeItems = resume) }
+                    }
+                }
                 val nextUpDeferred = async { withTimeoutOrNull(10_000L) { embyClient.getNextUpEpisodes(active, limit = 12) }.orEmpty() }
                 val viewsDeferred = async { withTimeoutOrNull(12_000L) { embyClient.getLibraries(active) }.orEmpty() }
 
                 val views = viewsDeferred.await()
+                val viewOrder = views.mapIndexed { index, view -> view.id to index }.toMap()
                 val libSemaphore = Semaphore(6)
                 val rows = views.map { view ->
                     async {
@@ -784,7 +860,12 @@ class MediaRepository(
                             val latest = withTimeoutOrNull(12_000L) {
                                 embyClient.getLatestInLibrary(active, view.id, limit = 16)
                             }.orEmpty()
-                            HomeLibraryRow(view, latest, showServerBadge = showServerBadgeInRow)
+                            val row = HomeLibraryRow(view, latest, showServerBadge = showServerBadgeInRow)
+                            if (latest.isNotEmpty()) publish { slice ->
+                                slice.copy(libraryViews = views, libraryRows = (slice.libraryRows + row)
+                                    .sortedBy { viewOrder[it.library.id] })
+                            }
+                            row
                         }
                     }
                 }.awaitAll().filter { it.items.isNotEmpty() }
@@ -793,15 +874,13 @@ class MediaRepository(
                     rows.flatMap { it.items }.take(5)
                 }
 
-                // Combine active Resume + recent Played and collapse episodes of the same TV series!
-                val combinedHistory = deduplicateWatchHistoryBySeries(
-                    resumeDeferred.await() + recentDeferred.await(),
-                    limit = 24
-                )
+                // assembleHome applies local progress before picking the latest episode.
+                val combinedHistory = historyDeferred.await()
 
                 SingleServerSlice(
                     server = active,
                     latencyMs = pingDeferred.await(),
+                    failed = views.isEmpty() && heroes.isEmpty() && combinedHistory.isEmpty() && pingDeferred.await() == null,
                     heroItems = heroes,
                     resumeItems = combinedHistory,
                     nextUpItems = nextUpDeferred.await(),
@@ -844,7 +923,7 @@ class MediaRepository(
                     heroItems = items.take(5),
                     libraryViews = listOf(libView),
                     libraryRows = if (items.isNotEmpty()) {
-                        listOf(HomeLibraryRow(libView, items, showServerBadge = showServerBadgeInRow))
+                        listOf(HomeLibraryRow(libView, items.take(24), showServerBadge = showServerBadgeInRow))
                     } else emptyList()
                 )
             }
@@ -854,6 +933,7 @@ class MediaRepository(
                     serverId = active.id,
                     serverName = active.name.ifBlank { "本地存储" }
                 )
+                searchIndex.ingestItems(localItems, markServerCompleteId = active.id)
                 val libView = MediaLibraryView(
                     id = "local_usb",
                     serverId = active.id,
@@ -868,7 +948,7 @@ class MediaRepository(
                     heroItems = localItems.take(5),
                     libraryViews = listOf(libView),
                     libraryRows = if (localItems.isNotEmpty()) {
-                        listOf(HomeLibraryRow(libView, localItems, showServerBadge = showServerBadgeInRow))
+                        listOf(HomeLibraryRow(libView, localItems.take(24), showServerBadge = showServerBadgeInRow))
                     } else emptyList()
                 )
             }
@@ -896,7 +976,7 @@ class MediaRepository(
             .toMap()
     }
 
-    suspend fun rescanRemoteSource(config: MediaServerConfig): List<MediaItemModel> {
+    suspend fun rescanRemoteSource(config: MediaServerConfig): List<MediaItemModel> = withContext(catalogWorker) {
         val tmdbKey = settingsStore.settings.value.tmdbApiKey
         val items = when (config.type) {
             ServerType.WEBDAV -> remoteClient.scanWebDavVideos(config, tmdbKey)
@@ -908,26 +988,14 @@ class MediaRepository(
         if (items.isNotEmpty()) {
             searchIndex.ingestItems(items, markServerCompleteId = config.id)
         }
-        return items
+        items
     }
 
-    private fun filterAndSortLocalCatalog(
-        raw: List<MediaItemModel>,
-        sortBy: String,
-        sortOrder: String,
-        filterKey: String,
-        startIndex: Int,
-        limit: Int
-    ): Pair<List<MediaItemModel>, Int> {
-        val filtered = when (filterKey) {
-            "4K" -> raw.filter { it.videoSpec.width >= 3800 || it.videoSpec.height >= 2000 }
-            "UNPLAYED" -> raw.filter { !it.isPlayed }
-            "FAVORITE" -> raw.filter { it.isFavorite }
-            else -> raw
-        }
-        val normalizedOrder = CatalogSortHelper.normalizeOrder(sortOrder)
-        val sorted = CatalogSortHelper.sortLocalItems(filtered, sortBy, normalizedOrder)
-        return CatalogSortHelper.paginate(sorted, startIndex, limit)
+    private val localCatalog = LocalCatalogSnapshot()
+    private val catalogWorker = Dispatchers.Default.limitedParallelism(2)
+
+    fun clearLocalCatalog() {
+        indexScope.launch { localCatalog.clear() }
     }
 
     suspend fun loadLibraryCatalogPaged(
@@ -937,11 +1005,11 @@ class MediaRepository(
         filterKey: String = "ALL",
         startIndex: Int = 0,
         limit: Int = 60
-    ): Pair<List<MediaItemModel>, Int> {
+    ): Pair<List<MediaItemModel>, Int>? = withContext(catalogWorker) {
         val server = settingsStore.servers.value.firstOrNull { it.id == library.serverId }
-            ?: return (emptyList<MediaItemModel>() to 0)
+            ?: return@withContext null
         val normalizedOrder = CatalogSortHelper.normalizeOrder(sortOrder)
-        return when (server.type) {
+        when (server.type) {
             ServerType.EMBY, ServerType.JELLYFIN -> {
                 val extraFilters = when (filterKey) {
                     "UNPLAYED" -> "IsUnplayed"
@@ -959,15 +1027,17 @@ class MediaRepository(
                     limit = limit
                 )
             }
-            ServerType.WEBDAV, ServerType.SMB -> {
-                val all = settingsStore.scrapedItems.value
-                    .filter { it.serverId == server.id }
-                    .map { it.copy(serverName = server.name) }
-                filterAndSortLocalCatalog(all, sortBy, normalizedOrder, filterKey, startIndex, limit)
-            }
-            ServerType.LOCAL -> {
-                val all = scanLocalDeviceVideos(serverId = server.id, serverName = server.name.ifBlank { "本地存储" })
-                filterAndSortLocalCatalog(all, sortBy, normalizedOrder, filterKey, startIndex, limit)
+            ServerType.WEBDAV, ServerType.SMB, ServerType.LOCAL -> {
+                val key = LocalCatalogSnapshot.Key(server.id, library.id, sortBy, normalizedOrder, filterKey)
+                localCatalog.page(key, startIndex, limit) {
+                    if (server.type == ServerType.LOCAL) {
+                        scanLocalDeviceVideos(server.id, server.name.ifBlank { "本地存储" })
+                    } else {
+                        withContext(Dispatchers.IO) { settingsStore.awaitInitialHydration() }
+                        settingsStore.scrapedItems.value.filter { it.serverId == server.id }
+                            .map { if (it.serverName == server.name) it else it.copy(serverName = server.name) }
+                    }
+                }
             }
         }
     }
@@ -995,9 +1065,8 @@ class MediaRepository(
     suspend fun loadLibraryWatchHistory(library: MediaLibraryView): List<MediaItemModel> {
         val server = settingsStore.servers.value.firstOrNull { it.id == library.serverId } ?: return emptyList()
         return if (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN) {
-            val playedInLib = embyClient.getRecentlyPlayedItems(server, parentId = library.id, limit = 20)
-            val resumeInLib = embyClient.getResumeItems(server, parentId = library.id, limit = 16)
-            deduplicateWatchHistoryBySeries(resumeInLib + playedInLib, limit = 24)
+            val history = loadRemoteHistory(server, resumeLimit = 16, playedLimit = 20, parentId = library.id)
+            deduplicateWatchHistoryBySeries(history, limit = 24)
         } else {
             deduplicateWatchHistoryBySeries(
                 settingsStore.history.value
@@ -1047,9 +1116,9 @@ class MediaRepository(
         )
     }
 
-    suspend fun globalSearch(query: String, filterServerId: String? = null): List<MediaItemModel> = coroutineScope {
+    suspend fun globalSearch(query: String, filterServerId: String? = null): List<MediaItemModel> = withContext(catalogWorker) {
         val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) return@coroutineScope emptyList()
+        if (cleanQuery.isEmpty()) return@withContext emptyList()
 
         val allServers = settingsStore.servers.value
         val activeServerIds = allServers.mapTo(HashSet()) { it.id }
@@ -1060,25 +1129,6 @@ class MediaRepository(
                 (it.type == ServerType.EMBY || it.type == ServerType.JELLYFIN)
         }
 
-        // Ensure disk cache or initial catalog page is ready without duplicating in-flight background warmup
-        val ensureIndexJobs = embyServers.map { srv ->
-            async(Dispatchers.IO) {
-                val cachedCount = searchIndex.loadDiskCacheIfPresent(srv.id, srv.name, srv.type, srv.accessToken)
-                if (cachedCount < 40) {
-                    val existingWarmup = activeIndexingJobs[srv.id]
-                    if (existingWarmup != null) {
-                        withTimeoutOrNull(4_000L) { existingWarmup.await() }
-                    } else {
-                        withTimeoutOrNull(6_000L) {
-                            val fetched = embyClient.fetchLightweightSearchCatalogPage(srv, startIndex = 0, limit = 1500)
-                            if (fetched != null && fetched.first.isNotEmpty()) {
-                                searchIndex.ingestItems(fetched.first)
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         val embyJobs = embyServers.map { srv ->
             async {
@@ -1090,7 +1140,8 @@ class MediaRepository(
             }
         }
 
-        ensureIndexJobs.awaitAll()
+        // Do not wait for an entire catalog warmup before showing server hits.
+        val remoteHits = interleaveLists(embyJobs.awaitAll())
 
         // 1. Pinyin Initials ("wbsys") + Full Pinyin + English Word Acronym ("dh", "lotr") local index hits
         //    (covers Emby, Jellyfin, WebDAV, and SMB items without redundant O(N) re-keying!)
@@ -1101,8 +1152,6 @@ class MediaRepository(
             limit = 48
         )
 
-        // 2. Server-side Emby search hits (covers actor names, plot keywords, episode titles, or unindexed pages)
-        val remoteHits = interleaveLists(embyJobs.awaitAll())
 
         // Merge & deduplicate preserving Pinyin/Acronym exact ranking first, enriched by remote metadata
         val merged = LinkedHashMap<String, MediaItemModel>(64)

@@ -3,6 +3,7 @@ package com.onetv.data.repo
 import com.onetv.model.MediaItemModel
 import com.onetv.model.MediaItemType
 import com.onetv.model.ServerType
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -95,5 +96,46 @@ class WatchHistoryDedupTest {
         assertEquals(2, dedup.size)
         assertEquals("m1", dedup[0].id)
         assertEquals("ep2", dedup[1].id)
+    }
+
+    @Test
+    fun batchesMissingSeriesMetadataAndKeepsPlaybackFromHistory() = runBlocking {
+        val played = (10..12).map { number ->
+            ep("e$number", null, "", 1, number, number * 10_000L, isPlayed = true)
+                .copy(title = "单集标题 $number", seriesName = null, parentIndexNumber = null)
+        }
+        val latest = played.last().copy(playbackPositionTicks = 2_640_000L * 10_000L)
+        val resume = ep("e16", "s", "示例剧集", 1, 16, 105_000L, resumeMs = 120_000L)
+        val movie = resume.copy(id = "film", type = MediaItemType.MOVIE, seriesId = null, seriesName = null)
+        var calls = 0
+        val enriched = MediaRepository.completeHistorySeriesInfo(listOf(resume, movie, latest) + played) { ids ->
+            calls++
+            assertEquals(setOf("e10", "e11", "e12"), ids)
+            played.reversed().map { it.copy(seriesName = "示例剧集", seriesId = "s", parentIndexNumber = 1,
+                seasonId = "season", lastPlayedEpochMs = 0L, isPlayed = false) }
+        }
+        assertEquals(1, calls)
+        val result = MediaRepository.deduplicateWatchHistoryBySeries(enriched)
+        assertEquals(listOf(latest.copy(seriesName = "示例剧集", seriesId = "s", parentIndexNumber = 1,
+            seasonId = "season"), movie), result)
+    }
+
+    @Test
+    fun skipsBatchWhenHistoryAlreadyHasSeriesInfo() = runBlocking {
+        val items = listOf(ep("e1", "s", "三体", 1, 1, 100_000L))
+        val result = MediaRepository.completeHistorySeriesInfo(items) { error("Unexpected metadata request") }
+        assertEquals(items, result)
+    }
+
+    @Test
+    fun incompleteBatchCannotMergeUnrelatedEpisodesOrServers() = runBlocking {
+        val first = ep("e1", null, "", 1, 1, 100_000L).copy(seriesName = null)
+        val second = first.copy(id = "e2")
+        val items = listOf(first, second)
+        assertEquals(items, MediaRepository.completeHistorySeriesInfo(items) { emptyList() })
+        val result = MediaRepository.completeHistorySeriesInfo(items) {
+            listOf(first.copy(serverId = "other", seriesId = "s"), second.copy(seriesId = "s"))
+        }
+        assertEquals(listOf(first, second.copy(seriesId = "s")), MediaRepository.deduplicateWatchHistoryBySeries(result))
     }
 }

@@ -39,8 +39,6 @@ import io.ktor.server.routing.routing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -48,8 +46,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -677,7 +673,13 @@ class WebDavAndSmbClient {
             if (depth > maxDepthDirs) return
             val canonicalDir = dirUrl.trimEnd('/').lowercase()
             if (!visitedDirs.add(canonicalDir)) return
-            val entries = propfindOnce(dirUrl, authHeader)
+            val entries = try {
+                propfindOnce(dirUrl, authHeader)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (depth == 0) throw e else return
+            }
             for (e in entries) {
                 coroutineContext.ensureActive()
                 if (e.fullUrl.trimEnd('/').equals(dirUrl.trimEnd('/'), ignoreCase = true)) continue
@@ -692,74 +694,65 @@ class WebDavAndSmbClient {
             }
         }
 
-        runCatching {
-            val startUrl = if (base.endsWith(rootPath.trimEnd('/'))) base else "$base$rootPath"
-            crawl(startUrl, 0)
-        }
+        val startUrl = if (base.endsWith(rootPath.trimEnd('/'))) base else "$base$rootPath"
+        crawl(startUrl, 0)
 
-        val scrapeGate = Semaphore(5)
-        coroutineScope {
-            foundVideos.map { video ->
-                async(Dispatchers.IO) {
-                    val parsed = SmartFilenameParser.parse(video.displayName)
-                    val parentUrl = video.fullUrl.substringBeforeLast('/')
-                    val videoStem = video.displayName.substringBeforeLast('.').lowercase()
-                    val matchingSubs = foundSubsByDir[parentUrl].orEmpty()
-                        .filter { it.displayName.lowercase().startsWith(videoStem) }
-                        .mapIndexed { idx, sub ->
-                            ExternalSubtitleStream(
-                                index = idx,
-                                title = sub.displayName,
-                                language = "zh",
-                                codec = sub.displayName.substringAfterLast('.', "srt"),
-                                url = sub.fullUrl,
-                                isExternal = true
-                            )
-                        }
-
-                    val scraped = if (tmdbApiKey.isNotBlank()) {
-                        scrapeGate.withPermit {
-                            scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
-                        }
-                    } else null
-
-                    val itemId = "webdav_${NetworkSecurityUtils.sha256Hex(video.fullUrl, 16)}"
-                    MediaItemModel(
-                        id = itemId,
-                        serverId = config.id,
-                        serverType = ServerType.WEBDAV,
-                        title = scraped?.title ?: parsed.cleanTitle,
-                        originalTitle = video.displayName,
-                        type = if (parsed.season != null) MediaItemType.EPISODE else MediaItemType.MOVIE,
-                        overview = scraped?.overview ?: "WebDAV 直连文件: ${video.displayName}",
-                        productionYear = scraped?.year ?: parsed.year,
-                        communityRating = scraped?.rating,
-                        posterUrl = scraped?.posterUrl,
-                        backdropUrl = scraped?.backdropUrl,
-                        dateAddedEpochMs = video.lastModifiedEpochMs,
-                        parentIndexNumber = parsed.season,
-                        indexNumber = parsed.episode,
-                        videoSpec = parsed.videoSpec,
-                        primaryAudioSpec = parsed.audioSpec,
-                        mediaSources = listOf(
-                            MediaSourceVersion(
-                                id = itemId,
-                                name = video.displayName,
-                                path = video.fullUrl,
-                                streamUrl = video.fullUrl,
-                                container = parsed.videoSpec.container,
-                                sizeBytes = video.sizeBytes,
-                                // Auth header injected dynamically at playback time (never persisted in plaintext cache!)
-                                httpHeaders = emptyMap(),
-                                videoSpec = parsed.videoSpec,
-                                audioStreams = listOfNotNull(parsed.audioSpec),
-                                subtitleStreams = matchingSubs
-                            )
-                        ),
-                        directPath = video.fullUrl
+        foundVideos.mapBounded(workers = 5) { video ->
+            val parsed = SmartFilenameParser.parse(video.displayName)
+            val parentUrl = video.fullUrl.substringBeforeLast('/')
+            val videoStem = video.displayName.substringBeforeLast('.').lowercase()
+            val matchingSubs = foundSubsByDir[parentUrl].orEmpty()
+                .filter { it.displayName.lowercase().startsWith(videoStem) }
+                .mapIndexed { idx, sub ->
+                    ExternalSubtitleStream(
+                        index = idx,
+                        title = sub.displayName,
+                        language = "zh",
+                        codec = sub.displayName.substringAfterLast('.', "srt"),
+                        url = sub.fullUrl,
+                        isExternal = true
                     )
                 }
-            }.awaitAll()
+
+            val scraped = if (tmdbApiKey.isNotBlank()) {
+                scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
+            } else null
+
+            val itemId = "webdav_${NetworkSecurityUtils.sha256Hex(video.fullUrl, 16)}"
+            MediaItemModel(
+                id = itemId,
+                serverId = config.id,
+                serverType = ServerType.WEBDAV,
+                title = scraped?.title ?: parsed.cleanTitle,
+                originalTitle = video.displayName,
+                type = if (parsed.season != null) MediaItemType.EPISODE else MediaItemType.MOVIE,
+                overview = scraped?.overview ?: "WebDAV 直连文件: ${video.displayName}",
+                productionYear = scraped?.year ?: parsed.year,
+                communityRating = scraped?.rating,
+                posterUrl = scraped?.posterUrl,
+                backdropUrl = scraped?.backdropUrl,
+                dateAddedEpochMs = video.lastModifiedEpochMs,
+                parentIndexNumber = parsed.season,
+                indexNumber = parsed.episode,
+                videoSpec = parsed.videoSpec,
+                primaryAudioSpec = parsed.audioSpec,
+                mediaSources = listOf(
+                    MediaSourceVersion(
+                        id = itemId,
+                        name = video.displayName,
+                        path = video.fullUrl,
+                        streamUrl = video.fullUrl,
+                        container = parsed.videoSpec.container,
+                        sizeBytes = video.sizeBytes,
+                        // Auth header injected dynamically at playback time (never persisted in plaintext cache!)
+                        httpHeaders = emptyMap(),
+                        videoSpec = parsed.videoSpec,
+                        audioStreams = listOfNotNull(parsed.audioSpec),
+                        subtitleStreams = matchingSubs
+                    )
+                ),
+                directPath = video.fullUrl
+            )
         }
     }
 
@@ -779,10 +772,11 @@ class WebDavAndSmbClient {
             val lastModifiedEpochMs: Long = 0L
         )
 
+        val scanContext = coroutineContext
         val foundVideos = mutableListOf<SmbFoundFile>()
         val subsByFolder = mutableMapOf<String, MutableList<SmbFoundFile>>()
 
-        runCatching {
+        run {
             val (host, port) = parseSmbHostPort(config.baseUrl)
             sharedSmbClient.connect(host, port).use { conn ->
                 val auth = if (config.username.isBlank()) {
@@ -794,7 +788,9 @@ class WebDavAndSmbClient {
                     (session.connectShare(config.shareName) as DiskShare).use { share ->
                         fun crawlSmbDir(folder: String, depth: Int) {
                             if (depth > maxDepthDirs) return
-                            val listing = runCatching { share.list(folder) }.getOrDefault(emptyList())
+                            scanContext.ensureActive()
+                            val listing = if (depth == 0) share.list(folder)
+                                else runCatching { share.list(folder) }.getOrDefault(emptyList())
                             for (fileInfo in listing) {
                                 val name = fileInfo.fileName
                                 if (name == "." || name == ".." || name.startsWith(".")) continue
@@ -821,67 +817,60 @@ class WebDavAndSmbClient {
             }
         }
 
-        val scrapeGate = Semaphore(5)
-        coroutineScope {
-            foundVideos.map { vid ->
-                async(Dispatchers.IO) {
-                    val encodedPath = URLEncoder.encode(vid.relPath, "UTF-8")
-                    val logicalUri = "onetv-smb://${config.id}?path=$encodedPath"
-                    val parsed = SmartFilenameParser.parse(vid.fileName)
-                    val videoStem = vid.fileName.substringBeforeLast('.').lowercase()
-                    val matchingSubs = subsByFolder[vid.parentFolder].orEmpty()
-                        .filter { it.fileName.lowercase().startsWith(videoStem) }
-                        .mapIndexed { idx, sub ->
-                            val encSub = URLEncoder.encode(sub.relPath, "UTF-8")
-                            ExternalSubtitleStream(
-                                index = idx,
-                                title = sub.fileName,
-                                language = "zh",
-                                codec = sub.fileName.substringAfterLast('.', "srt"),
-                                url = "onetv-smb://${config.id}?path=$encSub",
-                                isExternal = true
-                            )
-                        }
-                    val scraped = if (tmdbApiKey.isNotBlank()) {
-                        scrapeGate.withPermit {
-                            scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
-                        }
-                    } else null
-                    val itemId = "smb_${config.id}_${NetworkSecurityUtils.sha256Hex(vid.relPath, 16)}"
-                    MediaItemModel(
-                        id = itemId,
-                        serverId = config.id,
-                        serverType = ServerType.SMB,
-                        title = scraped?.title ?: parsed.cleanTitle,
-                        originalTitle = vid.fileName,
-                        type = if (parsed.season != null) MediaItemType.EPISODE else MediaItemType.MOVIE,
-                        overview = scraped?.overview ?: "SMB 局域网共享: ${vid.relPath}",
-                        productionYear = scraped?.year ?: parsed.year,
-                        communityRating = scraped?.rating,
-                        posterUrl = scraped?.posterUrl,
-                        backdropUrl = scraped?.backdropUrl,
-                        dateAddedEpochMs = vid.lastModifiedEpochMs,
-                        parentIndexNumber = parsed.season,
-                        indexNumber = parsed.episode,
-                        videoSpec = parsed.videoSpec,
-                        primaryAudioSpec = parsed.audioSpec,
-                        mediaSources = listOf(
-                            MediaSourceVersion(
-                                id = itemId,
-                                name = vid.fileName,
-                                path = vid.relPath,
-                                streamUrl = logicalUri,
-                                container = parsed.videoSpec.container,
-                                sizeBytes = vid.sizeBytes,
-                                videoSpec = parsed.videoSpec,
-                                audioStreams = listOfNotNull(parsed.audioSpec),
-                                subtitleStreams = matchingSubs
-                            )
-                        ),
-                        directPath = logicalUri
+        foundVideos.mapBounded(workers = 5) { vid ->
+            val encodedPath = URLEncoder.encode(vid.relPath, "UTF-8")
+            val logicalUri = "onetv-smb://${config.id}?path=$encodedPath"
+            val parsed = SmartFilenameParser.parse(vid.fileName)
+            val videoStem = vid.fileName.substringBeforeLast('.').lowercase()
+            val matchingSubs = subsByFolder[vid.parentFolder].orEmpty()
+                .filter { it.fileName.lowercase().startsWith(videoStem) }
+                .mapIndexed { idx, sub ->
+                    val encSub = URLEncoder.encode(sub.relPath, "UTF-8")
+                    ExternalSubtitleStream(
+                        index = idx,
+                        title = sub.fileName,
+                        language = "zh",
+                        codec = sub.fileName.substringAfterLast('.', "srt"),
+                        url = "onetv-smb://${config.id}?path=$encSub",
+                        isExternal = true
                     )
                 }
-            }.awaitAll()
+            val scraped = if (tmdbApiKey.isNotBlank()) {
+                scrapeFromTmdb(parsed.cleanTitle, parsed.year, parsed.season != null, tmdbApiKey)
+            } else null
+            val itemId = "smb_${config.id}_${NetworkSecurityUtils.sha256Hex(vid.relPath, 16)}"
+            MediaItemModel(
+                id = itemId,
+                serverId = config.id,
+                serverType = ServerType.SMB,
+                title = scraped?.title ?: parsed.cleanTitle,
+                originalTitle = vid.fileName,
+                type = if (parsed.season != null) MediaItemType.EPISODE else MediaItemType.MOVIE,
+                overview = scraped?.overview ?: "SMB 局域网共享: ${vid.relPath}",
+                productionYear = scraped?.year ?: parsed.year,
+                communityRating = scraped?.rating,
+                posterUrl = scraped?.posterUrl,
+                backdropUrl = scraped?.backdropUrl,
+                dateAddedEpochMs = vid.lastModifiedEpochMs,
+                parentIndexNumber = parsed.season,
+                indexNumber = parsed.episode,
+                videoSpec = parsed.videoSpec,
+                primaryAudioSpec = parsed.audioSpec,
+                mediaSources = listOf(
+                    MediaSourceVersion(
+                        id = itemId,
+                        name = vid.fileName,
+                        path = vid.relPath,
+                        streamUrl = logicalUri,
+                        container = parsed.videoSpec.container,
+                        sizeBytes = vid.sizeBytes,
+                        videoSpec = parsed.videoSpec,
+                        audioStreams = listOfNotNull(parsed.audioSpec),
+                        subtitleStreams = matchingSubs
+                    )
+                ),
+                directPath = logicalUri
+            )
         }
     }
 
@@ -933,10 +922,10 @@ class WebDavAndSmbClient {
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
         val entries = mutableListOf<WebDavEntry>()
-        runCatching {
+        run {
             webDavHttpClient.executeCancellable(reqBuilder.build()).use { resp ->
-                if (!resp.isSuccessful && resp.code != 207) return emptyList()
-                val stream = resp.body?.byteStream() ?: return emptyList()
+                if (!resp.isSuccessful) throw java.io.IOException("WebDAV HTTP ${resp.code}")
+                val stream = resp.body?.byteStream() ?: throw java.io.IOException("WebDAV empty response")
                 val originMatch = originRegex.find(dirUrl)?.value.orEmpty()
                 val parser = xmlParserFactory.newPullParser()
                 parser.setInput(stream, "UTF-8")

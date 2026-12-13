@@ -174,6 +174,14 @@ fun AdaptiveVideoPlayerScreen(
     var osdVisible by remember { mutableStateOf(false) }
     var activeDrawer by remember { mutableStateOf<OsdDrawerTab?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var fullDiagnostics by remember { mutableStateOf(false) }
+    fun cycleDiagnostics() {
+        when {
+            !showDiagnostics -> { showDiagnostics = true; fullDiagnostics = false }
+            !fullDiagnostics -> fullDiagnostics = true
+            else -> showDiagnostics = false
+        }
+    }
     var osdInteractionTick by remember { mutableLongStateOf(0L) }
     var hasEverStartedPlaying by remember(route.item.id, route.selectedSource.id) { mutableStateOf(false) }
     var pauseCleanScreenMode by remember(route.item.id, route.selectedSource.id) { mutableStateOf(false) }
@@ -224,13 +232,11 @@ fun AdaptiveVideoPlayerScreen(
     LaunchedEffect(activeDrawer) {
         if (activeDrawer != null) {
             lastOpenedDrawer = activeDrawer
-            delay(70L)
-            requestFocusSafely(drawerFirstItemFocus)
+            focusWhenPlaced(drawerFirstItemFocus)
         } else if (lastOpenedDrawer != null && osdVisible) {
             val returnTarget = drawerButtonFocusRequesters[lastOpenedDrawer] ?: playPauseFocusRequester
             lastOpenedDrawer = null
-            delay(50L)
-            if (!requestFocusSafely(returnTarget)) {
+            if (!focusWhenPlaced(returnTarget)) {
                 requestFocusSafely(playPauseFocusRequester)
             }
         }
@@ -269,12 +275,11 @@ fun AdaptiveVideoPlayerScreen(
         } else {
             osdBarScrubbing = false
         }
-        delay(60L)
         if (osdVisible) {
             val target = activeDrawer?.let { drawerFirstItemFocus } ?: playPauseFocusRequester
-            runCatching { target.requestFocus() }
+            focusWhenPlaced(target)
         } else {
-            runCatching { rootFocusRequester.requestFocus() }
+            focusWhenPlaced(rootFocusRequester)
         }
     }
 
@@ -518,7 +523,7 @@ fun AdaptiveVideoPlayerScreen(
                     osdInteractionTick = System.currentTimeMillis()
                     when (event.key) {
                         Key.Menu, Key.Info -> {
-                            showDiagnostics = !showDiagnostics
+                            if (event.nativeKeyEvent.repeatCount == 0) cycleDiagnostics()
                             return@onPreviewKeyEvent true
                         }
                         Key.MediaAudioTrack -> {
@@ -1038,6 +1043,8 @@ fun AdaptiveVideoPlayerScreen(
                 .padding(start = 48.dp + overscanHorizDp, top = diagTopPad + overscanVertDp)
         ) {
             PlayerDiagnosticsOverlay(
+                route = route,
+                detailed = fullDiagnostics,
                 controller = controller,
                 uiState = uiState,
                 toneExposureGain = settings.toneExposureGain,
@@ -1340,11 +1347,11 @@ fun AdaptiveVideoPlayerScreen(
                         }
                         item(key = "dock_diag") {
                             TvActionButton(
-                                text = "信息",
+                                text = when { !showDiagnostics -> "信息"; !fullDiagnostics -> "详细信息"; else -> "关闭信息" },
                                 icon = AppIcons.BugReport,
                                 compact = true,
                                 isSelected = showDiagnostics,
-                                onClick = { showDiagnostics = !showDiagnostics }
+                                onClick = { cycleDiagnostics() }
                             )
                         }
                     }
@@ -2472,6 +2479,8 @@ private fun PlayerNextEpisodeCountdownOverlay(
 
 @Composable
 private fun PlayerDiagnosticsOverlay(
+    route: ScreenRoute.Player,
+    detailed: Boolean,
     controller: AdaptivePlayerController,
     uiState: PlaybackUiState,
     toneExposureGain: Float,
@@ -2485,7 +2494,7 @@ private fun PlayerDiagnosticsOverlay(
     val netSpeed = formatNetworkSpeed(netBytes)
     Column(
         modifier = Modifier
-            .width(450.dp)
+            .width(if (detailed) 480.dp else 360.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xE8101014))
             .border(1.dp, OneTvColors.GlassBorder, RoundedCornerShape(14.dp))
@@ -2498,6 +2507,20 @@ private fun PlayerDiagnosticsOverlay(
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold
         )
+        val start = controller.prepareStartedMs
+        val total = startupMs?.takeIf { route.requestStartedMs in 1L..start }?.let { start + it - route.requestStartedMs }
+        val firstFrame = total?.let { "$it ms" } ?: "等待首帧"
+        val fps = uiState.frameRate.takeIf { it > 0f } ?: controller.sessionBridge.mediaHintFrameRate
+        if (!detailed) {
+            DiagLine("视频", "${uiState.videoWidth} × ${uiState.videoHeight} · %.2f fps".format(java.util.Locale.ROOT, fps))
+            DiagLine("画质", telemetry.activeStrategy.title)
+            DiagLine("解码器", telemetry.decoderName.ifBlank { "正在准备" })
+            DiagLine("网速 / 丢帧", "${netSpeed.ifEmpty { "—" }} · $droppedFrames 帧")
+            DiagLine("启动 / 缓冲", "$firstFrame · $rebuffers 次")
+            return@Column
+        }
+        DiagLine("取源 / 解析", "${route.lookupMs} ms · ${route.resolveMs} ms")
+        DiagLine("请求到首帧", firstFrame)
         DiagLine("色彩管线", "${telemetry.activeStrategy.title} (曝光 ${(toneExposureGain * 100).roundToInt()}%)")
         DiagLine(
             "片源动态范围",
@@ -2583,14 +2606,14 @@ private fun DiagLine(label: String, value: String) {
     ) {
         Text(
             text = label,
-            color = OneTvColors.TextMuted,
-            fontSize = 11.sp,
-            modifier = Modifier.width(105.dp)
+            color = OneTvColors.TextSecondary,
+            fontSize = 12.sp,
+            modifier = Modifier.width(108.dp)
         )
         Text(
             text = value,
             color = Color(0xFFE4E4E7),
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.End
         )

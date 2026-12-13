@@ -68,6 +68,11 @@ import com.onetv.ui.screens.OneTvTopNavBar
 import com.onetv.ui.screens.SourcesManagementScreen
 import com.onetv.ui.theme.OneTvColors
 import com.onetv.ui.theme.OneTvTheme
+import com.onetv.ui.theme.BrowsingStyle
+import com.onetv.ui.theme.LocalBrowsingStyle
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -272,6 +277,15 @@ private fun OneTvRootApp(
         viewModel.settingsStore.settings.map { it.overscanMarginPercent.coerceIn(0, 8) }.distinctUntilChanged()
     }.collectAsState(initial = 0)
 
+    val style by remember(viewModel) {
+        viewModel.settingsStore.settings.map {
+            BrowsingStyle(it.smoothUi, it.largeUiText, it.densePosters, it.dynamicBackdrop)
+        }.distinctUntilChanged()
+    }.collectAsState(initial = BrowsingStyle())
+    val density = LocalDensity.current
+    val browsingDensity = remember(density, style.largeText) {
+        if (style.largeText) Density(density.density, density.fontScale * 1.1f) else density
+    }
     val cfg = LocalConfiguration.current
     val (overscanHorizDp, overscanVertDp) = calculateOverscanPadding(
         overscanPercent = overscanPct,
@@ -314,21 +328,26 @@ private fun OneTvRootApp(
                 } else mod
             }
     ) {
-        when (val r = route) {
-            is ScreenRoute.Player -> {
-                AdaptiveVideoPlayerScreen(viewModel = viewModel, route = r)
-            }
+        CompositionLocalProvider(
+            LocalBrowsingStyle provides style,
+            LocalDensity provides if (route is ScreenRoute.Player) density else browsingDensity
+        ) {
+            when (val r = route) {
+                is ScreenRoute.Player -> {
+                    AdaptiveVideoPlayerScreen(viewModel = viewModel, route = r)
+                }
 
-            is ScreenRoute.ItemDetail -> {
-                ItemDetailScreen(viewModel = viewModel)
-            }
+                is ScreenRoute.ItemDetail -> {
+                    ItemDetailScreen(viewModel = viewModel)
+                }
 
-            is ScreenRoute.LibraryCatalog -> {
-                LibraryCatalogHost(viewModel = viewModel, library = r.library)
-            }
+                is ScreenRoute.LibraryCatalog -> {
+                    LibraryCatalogHost(viewModel = viewModel, library = r.library)
+                }
 
-            is ScreenRoute.MainTab -> {
-                MainTabHost(viewModel = viewModel, tab = r.tab)
+                is ScreenRoute.MainTab -> {
+                    MainTabHost(viewModel = viewModel, tab = r.tab)
+                }
             }
         }
 
@@ -512,6 +531,16 @@ private fun ToastAndExitPromptHost(
     modifier: Modifier = Modifier
 ) {
     val toast by viewModel.toastMessage.collectAsState()
+    val preparing by viewModel.preparingPlayback.collectAsState()
+    var showPreparation by remember { mutableStateOf(false) }
+    BackHandler(enabled = preparing && !isPlayerRoute) { viewModel.cancelPlaybackRequest() }
+    LaunchedEffect(preparing) {
+        showPreparation = false
+        if (preparing) {
+            delay(350)
+            showPreparation = true
+        }
+    }
 
     LaunchedEffect(toast) {
         if (toast != null) {
@@ -520,7 +549,11 @@ private fun ToastAndExitPromptHost(
         }
     }
 
-    val activePrompt = if (rootExitConfirmVisible) "再按一次返回键退出应用" else toast
+    val activePrompt = when {
+        showPreparation && preparing -> if (isPlayerRoute) "正在切换片源…" else "正在获取片源 · 返回取消"
+        rootExitConfirmVisible -> "再按一次返回键退出应用"
+        else -> toast
+    }
     val promptInPlayer = isPlayerRoute && !rootExitConfirmVisible
 
     Box(modifier = modifier) {

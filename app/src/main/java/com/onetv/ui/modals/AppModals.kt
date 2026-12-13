@@ -58,7 +58,7 @@ import com.onetv.ui.components.SpecBadgePill
 import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.TvFocusableBox
 import com.onetv.ui.theme.OneTvColors
-import kotlinx.coroutines.delay
+import com.onetv.ui.screens.focusWhenPlaced
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -74,12 +74,7 @@ fun ServerSwitcherModal(
     val manageFocus = remember { FocusRequester() }
     BackHandler(onBack = onDismiss)
     LaunchedEffect(servers.isEmpty()) {
-        delay(60L)
-        if (servers.isEmpty()) {
-            runCatching { manageFocus.requestFocus() }
-        } else {
-            runCatching { firstFocus.requestFocus() }
-        }
+        focusWhenPlaced(if (servers.isEmpty()) manageFocus else firstFocus)
     }
 
     Box(
@@ -307,8 +302,7 @@ fun QrQuickConnectModal(
     val closeFocus = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        delay(60L)
-        runCatching { closeFocus.requestFocus() }
+        focusWhenPlaced(closeFocus)
     }
 
     Box(

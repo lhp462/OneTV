@@ -238,7 +238,8 @@ class AdaptivePlayerController(
     private var precomputedIntroStartMs: Long = -1L
     private var precomputedIntroEndMs: Long = -1L
     private val sessionWork = PlaybackSessionWork(scope)
-    private var prepareStartedMs = 0L
+    var prepareStartedMs = 0L
+        private set
     private val _startupMs = MutableStateFlow<Long?>(null)
     val startupMs = _startupMs.asStateFlow()
     private val _rebuffers = MutableStateFlow(0)

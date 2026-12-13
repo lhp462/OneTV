@@ -216,6 +216,18 @@ class OneTvApp : Application(), ImageLoaderFactory {
                 .build()
         }
 
+        fun prepareImageCacheForPlayback(context: Context) {
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            manager?.getMemoryInfo(info)
+            val heap = Runtime.getRuntime()
+            val headroom = heap.maxMemory() - (heap.totalMemory() - heap.freeMemory())
+            if (manager == null || manager.isLowRamDevice || info.lowMemory || info.totalMem <= 3072L * 1024 * 1024 ||
+                headroom < 96L * 1024 * 1024 || info.availMem < 2 * info.threshold) {
+                trimImageMemoryCache(context)
+            }
+        }
+
         fun trimImageMemoryCache(context: Context) {
             runCatching {
                 Coil.imageLoader(context).memoryCache?.clear()
