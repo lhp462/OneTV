@@ -48,6 +48,7 @@ class LanConfigPortalServer(
     private val pairing = PairingWindow()
     private val uploadGate = Semaphore(1)
 
+    fun remainingMs() = pairing.remainingMs()
     fun revoke() = pairing.revoke()
     fun isActive() = pairing.accepts(pairing.token)
 

@@ -1,10 +1,10 @@
 package com.onetv.data.store
 
 import android.content.Context
+import com.onetv.data.HistoryGroups
 import com.onetv.core.network.NetworkSecurityUtils
 import com.onetv.model.LocalWatchHistoryEntry
 import com.onetv.model.MediaItemModel
-import com.onetv.model.MediaItemType
 import com.onetv.model.MediaServerConfig
 import com.onetv.model.PerSeriesSkipConfig
 import com.onetv.model.PlayerSettings
@@ -353,38 +353,7 @@ class SettingsStore(context: Context) {
     private fun stripApiKeyParam(url: String): String =
         com.onetv.core.network.NetworkSecurityUtils.stripApiKeyParam(url)
 
-    private fun historyGroupKeys(entry: LocalWatchHistoryEntry): List<String> {
-        val keys = ArrayList<String>(3)
-        keys.add("id::${entry.serverId}::${entry.itemId}")
-        val sid = entry.seriesId?.takeIf { it.isNotBlank() }
-            ?: if (entry.itemType == MediaItemType.SERIES) entry.itemId else null
-        if (sid != null) {
-            keys.add("sid::${entry.serverId}::$sid")
-        }
-        val sname = (entry.seriesName?.takeIf { it.isNotBlank() }
-            ?: if (entry.itemType == MediaItemType.SERIES) entry.title else null)
-            ?.trim()?.lowercase()
-        if (sname != null) {
-            keys.add("sname::${entry.serverId}::$sname")
-        }
-        return keys
-    }
-
-    /** O(N) HashMap-indexed series deduplication preserving the most recently updated entry. */
-    private fun deduplicateLocalHistory(entries: List<LocalWatchHistoryEntry>): List<LocalWatchHistoryEntry> {
-        if (entries.size <= 1) return entries.take(80)
-        val sorted = entries.sortedByDescending { it.updatedAtEpochMs }
-        val seenKeys = HashSet<String>(sorted.size * 3)
-        val result = ArrayList<LocalWatchHistoryEntry>(sorted.size.coerceAtMost(80))
-        for (entry in sorted) {
-            val keys = historyGroupKeys(entry)
-            if (keys.any { it in seenKeys }) continue
-            seenKeys.addAll(keys)
-            result.add(entry)
-            if (result.size >= 80) break
-        }
-        return result
-    }
+    private fun deduplicateLocalHistory(entries: List<LocalWatchHistoryEntry>) = HistoryGroups.local(entries)
 
     private fun loadSkipConfigsRaw(): Map<String, PerSeriesSkipConfig> = runCatching {
         if (skipFile.exists()) {
@@ -524,13 +493,7 @@ class SettingsStore(context: Context) {
         historyMutated = true
         historyCleared = false
         val cleanEntry = sanitizeHistoryEntry(entry)
-        val entryKeys = historyGroupKeys(cleanEntry).toHashSet()
-        val current = _history.value
-            .filterNot { existing -> historyGroupKeys(existing).any { it in entryKeys } }
-            .toMutableList()
-        current.add(0, cleanEntry)
-        val trimmed = current.take(80)
-        _history.value = trimmed
+        _history.value = deduplicateLocalHistory(listOf(cleanEntry) + _history.value)
         ioExecutor.execute {
             // Always read live post-hydration StateFlow snapshot so early startup writes NEVER erase older disk history!
             val latest = synchronized(this) { _history.value }

@@ -191,11 +191,16 @@ class AdaptivePlayerController(
         .build()
 
     private val windowBytesCounter = AtomicLong(0L)
-    private val bandwidthTransferListener = object : TransferListener {
+    private val _timings = MutableStateFlow(StartupTimings())
+    internal val timings = _timings.asStateFlow()
+    @Volatile private var startupProbe: StartupProbe? = null
+    private var pendingSeek = false
+    private fun bandwidthTransferListener(probe: StartupProbe) = object : TransferListener {
         override fun onTransferInitializing(source: androidx.media3.datasource.DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
         override fun onTransferStart(source: androidx.media3.datasource.DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
         override fun onBytesTransferred(source: androidx.media3.datasource.DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
             if (isNetwork && bytesTransferred > 0) {
+                probe.onRead()
                 windowBytesCounter.addAndGet(bytesTransferred.toLong())
             }
         }
@@ -270,6 +275,9 @@ class AdaptivePlayerController(
     private var customOutroSkipSec: Int = 0
     private var autoSkippedIntroThisSession = false
     private var triggeredOutroNextThisSession = false
+    var canAutoAdvance: (() -> Boolean)? = null
+    var isScrubbing = false
+    fun nextEpisodeAt(durationMs: Long) = PlaybackPolicy.nextAt(durationMs, customOutroSkipSec)
     var onEpisodeEndedOrOutroReached: (() -> Unit)? = null
     var onPeriodicProgressReport: ((positionMs: Long, durationMs: Long, isPaused: Boolean) -> Unit)? = null
     var onAutoRecoveryNotice: ((notice: String) -> Unit)? = null
@@ -303,8 +311,7 @@ class AdaptivePlayerController(
     }
 
     init {
-        // Warm hardware codec & display HDR capabilities off the Main thread so cold start never stalls!
-        refreshDisplayCapabilitiesAsync()
+        // The first onResume starts capability detection. Avoid a second scan during cold launch.
         runCatching {
             audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         }
@@ -687,6 +694,8 @@ class AdaptivePlayerController(
                 initializedTimestampMs: Long,
                 initializationDurationMs: Long
             ) {
+                if (exoPlayer !== player) return
+                _timings.update { if (it.decoder == null) it.copy(decoder = initializationDurationMs) else it }
                 sessionBridge.updateTelemetry { it.copy(decoderName = decoderName) }
             }
 
@@ -772,11 +781,12 @@ class AdaptivePlayerController(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (exoPlayer !== player || currentStreamUrl.isBlank()) return
                 _uiState.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
-                if (playbackState == Player.STATE_BUFFERING && _startupMs.value != null && player.playWhenReady) {
+                if (playbackState == Player.STATE_BUFFERING && _startupMs.value != null && player.playWhenReady && !pendingSeek) {
                     _rebuffers.value++
                 }
+                if (playbackState == Player.STATE_READY) pendingSeek = false
                 _timelineState.update { it.copy(durationMs = player.duration.coerceAtLeast(0L)) }
-                if (playbackState == Player.STATE_ENDED && !triggeredOutroNextThisSession && !autoNextCancelledForSession) {
+                if (playbackState == Player.STATE_ENDED && !triggeredOutroNextThisSession) {
                     triggeredOutroNextThisSession = true
                     runOnMain { onEpisodeEndedOrOutroReached?.invoke() }
                 }
@@ -884,6 +894,7 @@ class AdaptivePlayerController(
 
         if (isTransientNetworkError && networkRetryCount < 3 && currentStreamUrl.isNotBlank()) {
             networkRetryCount++
+            _timings.update { it.copy(retries = it.retries + 1) }
             val attempt = networkRetryCount
             val backoffMs = when (attempt) {
                 1 -> 1200L
@@ -1023,6 +1034,7 @@ class AdaptivePlayerController(
             pendingInitialSyncSeekMs = null
             // Always re-arm sessionWork (even on preserveSessionFallback/background resume after sessionWork.stop())
             sessionWork.begin()
+            pendingSeek = false
             currentStreamUrl = streamUrl
             currentRequestHeaders = headers
             currentStartPositionMs = startPositionMs
@@ -1052,6 +1064,13 @@ class AdaptivePlayerController(
             suspendedForBackground = false
             if (!preserveSessionFallback) {
                 prepareStartedMs = android.os.SystemClock.elapsedRealtime()
+                startupProbe = null
+                _timings.value = StartupTimings()
+                lateinit var probe: StartupProbe
+                probe = StartupProbe(prepareStartedMs) { update ->
+                    _timings.update { if (startupProbe === probe) update(it) else it }
+                }
+                startupProbe = probe
                 _startupMs.value = null
                 _rebuffers.value = 0
                 subtitleFiles = java.util.concurrent.ConcurrentHashMap()
@@ -1123,10 +1142,12 @@ class AdaptivePlayerController(
                 if (!isActive) return@launch
                 val player = exoPlayer ?: return@launch
 
-                val okHttpFactory = OkHttpDataSource.Factory(httpClient)
+                val probe = startupProbe ?: return@launch
+                val mediaClient = httpClient.newBuilder().eventListenerFactory(probe).build()
+                val okHttpFactory = OkHttpDataSource.Factory(mediaClient)
                     .setUserAgent("OneTV/${BuildConfig.VERSION_NAME} (AndroidTV; AdaptiveDoVi)")
                     .setDefaultRequestProperties(headers)
-                    .setTransferListener(bandwidthTransferListener)
+                    .setTransferListener(bandwidthTransferListener(probe))
                 val dataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
                 // Media3 resolves a sidecar on its loader thread only when that track is selected.
                 val sessionFiles = subtitleFiles
@@ -1258,6 +1279,8 @@ class AdaptivePlayerController(
             precomputedIntroEndMs = -1L
             airdroppedSubUris.clear()
             onEpisodeEndedOrOutroReached = null
+            canAutoAdvance = null
+            isScrubbing = false
             onPeriodicProgressReport = null
             sessionWork.stop()
             prepareMediaJob?.cancel()
@@ -1434,7 +1457,9 @@ class AdaptivePlayerController(
             val target = (curPos + deltaMs).coerceIn(0L, dur)
             val inCurrentBuffer = target in curPos..curBuf
             p.setSeekParameters(selectFastSeekParameters(curPos, target, p.duration.coerceAtLeast(0L)))
+            pendingSeek = true
             p.seekTo(target)
+            pendingSeek = p.playbackState == Player.STATE_BUFFERING
             _timelineState.update {
                 it.copy(
                     positionMs = target,
@@ -1454,7 +1479,9 @@ class AdaptivePlayerController(
             val clamped = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
             val inCurrentBuffer = clamped in curPos..curBuf
             p.setSeekParameters(selectFastSeekParameters(curPos, clamped, dur))
+            pendingSeek = true
             p.seekTo(clamped)
+            pendingSeek = p.playbackState == Player.STATE_BUFFERING
             _timelineState.update {
                 it.copy(
                     positionMs = clamped,
@@ -1651,6 +1678,7 @@ class AdaptivePlayerController(
     private fun startPositionTicker() {
         sessionWork.prepared {
             var tickCount = 0
+            var wasPaused = false
             var lastBwSampleMs = android.os.SystemClock.elapsedRealtime()
             var stalledBufPosMs = -1L
             var stalledBufTicks = 0
@@ -1715,11 +1743,9 @@ class AdaptivePlayerController(
                         }
                     }
 
-                    if (dur > 60_000L &&
-                        customOutroSkipSec > 0 &&
-                        !triggeredOutroNextThisSession &&
-                        !autoNextCancelledForSession &&
-                        pos >= dur - customOutroSkipSec * 1000L
+                    if (!triggeredOutroNextThisSession && customOutroSkipSec > 0 &&
+                        PlaybackPolicy.skipOutro(pos, dur, customOutroSkipSec, p.isPlaying, isScrubbing,
+                            autoNextCancelledForSession, canAutoAdvance?.invoke() == true)
                     ) {
                         triggeredOutroNextThisSession = true
                         onEpisodeEndedOrOutroReached?.invoke()
@@ -1753,9 +1779,12 @@ class AdaptivePlayerController(
                             _networkSpeedBytesPerSec.value = smoothedSpeed
                         }
                     }
-                    if (tickCount % 10 == 0 && dur > 0L) {
-                        onPeriodicProgressReport?.invoke(pos, dur, !p.playWhenReady)
+                    val paused = !p.playWhenReady
+                    if (!triggeredOutroNextThisSession && dur > 0L &&
+                        (tickCount % 10 == 0 || (paused && !wasPaused))) {
+                        onPeriodicProgressReport?.invoke(pos, dur, paused)
                     }
+                    wasPaused = paused
                 }
                 delay(500L)
             }

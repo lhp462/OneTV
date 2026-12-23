@@ -26,6 +26,9 @@ internal class PairingWindow(private val now: () -> Long = System::nanoTime) {
         return true
     }
 
+    fun remainingMs(): Long = if (revoked) 0L else
+        (LIFETIME_MS - TimeUnit.NANOSECONDS.toMillis(now() - opened)).coerceAtLeast(0L)
+
     fun revoke() { revoked = true }
 
     companion object {

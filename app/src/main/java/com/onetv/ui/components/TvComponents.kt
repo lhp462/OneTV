@@ -941,6 +941,7 @@ fun TvLandscapeCard(
 
                 // Bottom-left remaining/watched time tag
                 val bottomTimeLabel = when {
+                    item.isPlayed -> "已看完"
                     item.resumePositionMs > 5_000L && item.durationMs > item.resumePositionMs -> {
                         val remainMin = ((item.durationMs - item.resumePositionMs) / 60_000L).coerceAtLeast(1L)
                         if (isHighlighted) {
@@ -950,7 +951,6 @@ fun TvLandscapeCard(
                         }
                     }
                     item.resumePositionMs > 5_000L -> "已看至 ${formatDurationMs(item.resumePositionMs)}"
-                    item.isPlayed -> "已看完"
                     item.runtimeMinutes > 0 -> "${item.runtimeMinutes} 分钟"
                     else -> ""
                 }
@@ -1253,5 +1253,24 @@ fun formatDurationMs(ms: Long): String {
         String.format("%d:%02d:%02d", h, m, s)
     } else {
         String.format("%02d:%02d", m, s)
+    }
+}
+
+@Composable
+fun TvConfirmDialog(title: String, message: String, action: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        val cancel = remember { FocusRequester() }
+        Column(
+            modifier = Modifier.width(420.dp).background(Color(0xFF18181D), RoundedCornerShape(18.dp)).padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(title, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Text(message, color = OneTvColors.TextSecondary, fontSize = 14.sp, lineHeight = 21.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                TvActionButton("取消", onClick = onDismiss, focusRequester = cancel, isPrimary = true)
+                TvActionButton(action, onClick = { onDismiss(); onConfirm() })
+            }
+        }
+        LaunchedEffect(Unit) { cancel.requestFocus() }
     }
 }

@@ -781,6 +781,30 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                     )
                                 }
                             }
+                            val jumpTargets = remember(state.episodes) {
+                                if (state.episodes.size <= 30) emptyMap() else
+                                    (state.episodes.indices step 20).associate { state.episodes[it].id to FocusRequester() }
+                            }
+                            if (jumpTargets.isNotEmpty()) {
+                                LazyRow(contentPadding = PaddingValues(horizontal = 48.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    items((state.episodes.size + 19) / 20) { group ->
+                                        val first = group * 20
+                                        val last = minOf(first + 19, state.episodes.lastIndex)
+                                        val start = state.episodes[first]
+                                        val from = start.indexNumber ?: (first + 1)
+                                        val to = state.episodes[last].indexNumber ?: (last + 1)
+                                        TvActionButton("$from–$to 集", compact = true, isSelected = targetIdx in first..last,
+                                            onClick = {
+                                                coroutineScope.launch {
+                                                    episodeListState.scrollToItem(first)
+                                                    val focus = if (first == targetIdx) targetEpisodeFocus else jumpTargets.getValue(start.id)
+                                                    focusWhenPlaced(focus)
+                                                }
+                                            })
+                                    }
+                                }
+                            }
                             LazyRow(
                                 state = episodeListState,
                                 modifier = Modifier
@@ -808,7 +832,7 @@ fun ItemDetailScreen(viewModel: MainViewModel) {
                                     val highlightLabel = if (ep.resumePositionMs > 5_000L) "当前在看" else "当前待看"
                                     TvLandscapeCard(
                                         item = ep,
-                                        focusRequester = if (isCurrentTarget) targetEpisodeFocus else null,
+                                        focusRequester = if (isCurrentTarget) targetEpisodeFocus else jumpTargets[ep.id],
                                         showServerTag = false,
                                         isHighlighted = isCurrentTarget,
                                         episodeCodeOverride = epNumTag,

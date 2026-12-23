@@ -13,6 +13,12 @@ import com.onetv.BuildConfig
 import com.onetv.OneTvApp
 import com.onetv.core.network.executeCancellable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -39,7 +45,8 @@ data class GitHubReleaseInfo(
     val htmlUrl: String,
     val apkName: String,
     val apkDownloadUrl: String,
-    val apkSizeBytes: Long
+    val apkSizeBytes: Long,
+    val sha256: String? = null
 )
 
 enum class UpdateStatus {
@@ -139,6 +146,24 @@ object AppUpdateParser {
 
     fun isNewerVersion(remote: String, current: String): Boolean = compareVersions(remote, current) > 0
 
+    internal fun notePages(notes: String, limit: Int = 280): List<String> {
+        require(limit >= 2)
+        val pages = mutableListOf<String>()
+        var start = 0
+        while (notes.length - start > limit) {
+            val end = start + limit
+            val split = notes.lastIndexOf('\n', end).takeIf { it > start }
+                ?: notes.lastIndexOfAny(charArrayOf('。', '！', '？', '.', ' '), end - 1)
+                    .takeIf { it >= start + limit / 2 }?.plus(1)
+                ?: if (notes[end - 1].isHighSurrogate()) end - 1 else end
+            notes.substring(start, split).trim().takeIf { it.isNotBlank() }?.let(pages::add)
+            start = split
+            while (start < notes.length && notes[start].isWhitespace()) start++
+        }
+        notes.substring(start).trim().takeIf { it.isNotBlank() }?.let(pages::add)
+        return pages.ifEmpty { listOf("") }
+    }
+
     fun parseLatestReleaseJson(jsonText: String): GitHubReleaseInfo? = runCatching {
         val root = json.parseToJsonElement(jsonText) as? JsonObject ?: return null
         val isDraft = root["draft"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
@@ -155,33 +180,19 @@ object AppUpdateParser {
         val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
         val assets = root["assets"] as? JsonArray ?: return null
-        var bestName = ""
-        var bestUrl = ""
-        var bestSize = 0L
-        var bestScore = -1
-
-        for (elem in assets) {
-            val obj = elem as? JsonObject ?: continue
-            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val url = obj["browser_download_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
-            if (!name.endsWith(".apk", ignoreCase = true) || url.isBlank() || !isTrustedDownloadUrl(url)) continue
-
-            val lower = name.lowercase()
-            val score = when {
-                lower.startsWith("onetv-") && lower.contains("release") -> 100
-                lower.contains("release") -> 80
-                !lower.contains("debug") -> 60
-                else -> 20
-            }
-            if (score > bestScore) {
-                bestScore = score
-                bestName = name
-                bestUrl = url
-                bestSize = size
-            }
+        if (!tagName.matches(Regex("""v[0-9]+[.][0-9]+[.][0-9]+"""))) return null
+        val expectedName = "OneTV-$tagName-release.apk"
+        val asset = assets.filterIsInstance<JsonObject>().singleOrNull {
+            it["name"]?.jsonPrimitive?.contentOrNull == expectedName
+        } ?: return null
+        val url = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return null
+        if (url != "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/download/$tagName/$expectedName") return null
+        val size = asset["size"]?.jsonPrimitive?.longOrNull ?: return null
+        if (size <= 0L) return null
+        val digest = asset["digest"]?.jsonPrimitive?.contentOrNull?.let {
+            if (!it.matches(Regex("sha256:[0-9a-fA-F]{64}"))) return null
+            it.substringAfter(':').lowercase()
         }
-        if (bestUrl.isBlank()) return null
 
         GitHubReleaseInfo(
             tagName = tagName,
@@ -190,9 +201,10 @@ object AppUpdateParser {
             releaseNotes = body,
             publishedAt = publishedAt,
             htmlUrl = htmlUrl,
-            apkName = bestName,
-            apkDownloadUrl = bestUrl,
-            apkSizeBytes = bestSize
+            apkName = expectedName,
+            apkDownloadUrl = url,
+            apkSizeBytes = size,
+            sha256 = digest
         )
     }.getOrNull()
 }
@@ -224,16 +236,25 @@ class AppUpdateManager(private val context: Context) {
         }
         .build()
 
-    fun cleanupStaleApks() {
-        runCatching {
-            val dir = File(context.cacheDir, "updates")
-            if (dir.exists()) {
-                dir.listFiles()?.forEach { file ->
-                    if (file.isFile) file.delete()
-                }
+    private val downloadLock = Mutex()
+
+    suspend fun cleanupStaleApks() = downloadLock.withLock {
+        val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7)
+        updatesDir.listFiles()?.forEach { file ->
+            if (file.isFile && (file.lastModified() < cutoff || file.name == "OneTV-v${BuildConfig.VERSION_NAME}-release.apk")) {
+                file.delete()
             }
         }
     }
+
+    suspend fun cachedApk(release: GitHubReleaseInfo): File? = withContext(Dispatchers.IO) {
+        downloadLock.withLock {
+            File(updatesDir, release.apkName).takeIf { isValidSelfUpdateApk(it, release) }
+        }
+    }
+
+    private fun requireRelease(json: String): GitHubReleaseInfo =
+        AppUpdateParser.parseLatestReleaseJson(json) ?: error("未找到与版本匹配的正式安装包，请稍后再试")
 
     suspend fun fetchLatestRelease(
         currentVersion: String = BuildConfig.VERSION_NAME,
@@ -243,8 +264,8 @@ class AppUpdateManager(private val context: Context) {
             val now = System.currentTimeMillis()
             val lastCheck = metaPrefs.getLong(KEY_LAST_CHECK_MS, 0L)
             val cachedJson = metaPrefs.getString(KEY_CACHED_JSON, null)
-            if (!forceRefresh && cachedJson != null && (now - lastCheck) < SILENT_CHECK_COOLDOWN_MS) {
-                return@runCatching AppUpdateParser.parseLatestReleaseJson(cachedJson)
+            if (!forceRefresh && cachedJson != null && (now - lastCheck) in 0 until SILENT_CHECK_COOLDOWN_MS) {
+                AppUpdateParser.parseLatestReleaseJson(cachedJson)?.let { return@runCatching it }
             }
 
             val reqBuilder = Request.Builder()
@@ -261,20 +282,21 @@ class AppUpdateManager(private val context: Context) {
             checkClient.executeCancellable(reqBuilder.build()).use { resp ->
                 if (resp.code == 304 && cachedJson != null) {
                     metaPrefs.edit().putLong(KEY_LAST_CHECK_MS, now).apply()
-                    return@use AppUpdateParser.parseLatestReleaseJson(cachedJson)
+                    return@use requireRelease(cachedJson)
                 }
-                if (resp.code == 404) return@use null
+                if (resp.code == 404) error("暂未找到公开的正式版本")
                 if (!resp.isSuccessful) {
                     throw IllegalStateException("GitHub API 返回 HTTP ${resp.code}")
                 }
                 val bodyStr = resp.body?.string().orEmpty()
+                val release = requireRelease(bodyStr)
                 val etag = resp.header("ETag").orEmpty()
                 metaPrefs.edit()
                     .putLong(KEY_LAST_CHECK_MS, now)
                     .putString(KEY_ETAG, etag)
                     .putString(KEY_CACHED_JSON, bodyStr)
                     .apply()
-                AppUpdateParser.parseLatestReleaseJson(bodyStr)
+                release
             }
         }
     }
@@ -286,77 +308,88 @@ class AppUpdateManager(private val context: Context) {
         if (!AppUpdateParser.isTrustedDownloadUrl(release.apkDownloadUrl)) {
             return@withContext Result.failure(SecurityException("不受信任的更新下载地址"))
         }
-        val safeTag = release.tagName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
-        val safeName = release.apkName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "OneTV-update.apk" }
-        val versionedName = if (safeName.contains(safeTag, ignoreCase = true)) safeName else "${safeTag}_$safeName"
-        val finalFile = File(updatesDir, versionedName)
-        val partFile = File(updatesDir, "$versionedName.part")
+        downloadLock.withLock {
+            runCatching { downloadLocked(release, onProgress) }
+        }
+    }
 
-        runCatching {
-            if (finalFile.exists() && isValidSelfUpdateApk(finalFile, release.apkSizeBytes)) {
-                val len = finalFile.length()
-                onProgress(len, len)
-                return@runCatching finalFile
-            }
-            if (partFile.exists()) partFile.delete()
+    private suspend fun downloadLocked(
+        release: GitHubReleaseInfo,
+        onProgress: (Long, Long) -> Unit
+    ): File {
+        val finalFile = File(updatesDir, release.apkName)
+        if (isValidSelfUpdateApk(finalFile, release)) return finalFile
+        val total = release.apkSizeBytes
+        // Only append to bytes tied to an immutable asset digest. A replacement for the same tag starts fresh.
+        val partFile = File(updatesDir, release.apkName + "." + (release.sha256 ?: "full") + ".part")
+        if (release.sha256 == null || partFile.length() > total) partFile.delete()
+        if (updatesDir.usableSpace < total - partFile.length() + 32L * 1024 * 1024) {
+            error("设备剩余存储空间不足，无法下载安装包")
+        }
+        if (partFile.length() < total) {
+            downloadToPart(release, partFile, onProgress)
+        }
+        coroutineContext.ensureActive()
+        if (!isValidSelfUpdateApk(partFile, release)) {
+            partFile.delete()
+            error("安装包校验失败，请重新下载")
+        }
+        coroutineContext.ensureActive()
+        if (finalFile.exists()) finalFile.delete()
+        check(partFile.renameTo(finalFile)) { "无法保存安装包" }
+        onProgress(total, total)
+        return finalFile
+    }
 
-            val requiredFreeBytes = (release.apkSizeBytes.coerceAtLeast(15L * 1024 * 1024)) + 32L * 1024 * 1024
-            if (updatesDir.usableSpace < requiredFreeBytes) {
-                throw IllegalStateException("设备剩余存储空间不足，无法下载安装包")
-            }
-
-            val req = Request.Builder()
-                .url(release.apkDownloadUrl)
-                .header("Accept", "application/octet-stream")
-                .header("User-Agent", "OneTV/${BuildConfig.VERSION_NAME} (AndroidTV)")
-                .get()
-                .build()
-
-            downloadClient.executeCancellable(req).use { resp ->
+    private suspend fun downloadToPart(release: GitHubReleaseInfo, part: File, onProgress: (Long, Long) -> Unit) = coroutineScope {
+        val offset = part.length()
+        val total = release.apkSizeBytes
+        val request = Request.Builder().url(release.apkDownloadUrl)
+            .header("Accept", "application/octet-stream")
+            .header("Accept-Encoding", "identity")
+            .header("User-Agent", "OneTV/${BuildConfig.VERSION_NAME} (AndroidTV)")
+            .apply { if (offset > 0) header("Range", "bytes=$offset-") }.build()
+        val call = downloadClient.newCall(request)
+        // Cancellation must interrupt a blocking body read as well as a pending connection.
+        val cancelRead = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { call.cancel() }
+        }
+        try {
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException("下载失败（HTTP ${resp.code}）")
+                    if (resp.code == 416) part.delete()
+                    error("下载失败（HTTP ${resp.code}）")
                 }
-                val body = resp.body ?: throw IllegalStateException("安装包响应为空")
-                val expectedTotal = body.contentLength().takeIf { it > 0L } ?: release.apkSizeBytes
-
-                var downloaded = 0L
-                var lastReportMs = 0L
+                val append = UpdateTransfer.canAppend(resp.code, resp.header("Content-Range"), offset, total)
+                if (resp.code != 200 && !append) {
+                    part.delete()
+                    error("下载区间不匹配，请重试")
+                }
+                var downloaded = if (append) offset else 0L
+                onProgress(downloaded, total)
+                val body = resp.body ?: error("安装包响应为空")
                 val buf = ByteArray(64 * 1024)
-
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastReportMs >= 120L || (expectedTotal > 0L && downloaded >= expectedTotal)) {
-                                lastReportMs = now
-                                onProgress(downloaded, expectedTotal)
-                            }
+                var lastReport = 0L
+                FileOutputStream(part, append).use { output ->
+                    val input = body.byteStream()
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        downloaded += read
+                        check(downloaded <= total) { "安装包大小超出预期" }
+                        output.write(buf, 0, read)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastReport >= 150L || downloaded == total) {
+                            lastReport = now
+                            onProgress(downloaded, total)
                         }
-                        output.flush()
                     }
                 }
+                check(downloaded == total) { "下载中断，请重试" }
             }
-
-            if (!isValidSelfUpdateApk(partFile, release.apkSizeBytes)) {
-                partFile.delete()
-                throw IllegalStateException("安装包校验失败（签名不匹配、版本异常或文件损坏）")
-            }
-
-            if (finalFile.exists()) finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-                partFile.copyTo(finalFile, overwrite = true)
-                partFile.delete()
-            }
-            val finalSize = finalFile.length()
-            onProgress(finalSize, finalSize)
-            finalFile
-        }.onFailure {
-            runCatching { partFile.delete() }
+        } finally {
+            cancelRead.cancel()
         }
     }
 
@@ -378,10 +411,10 @@ class AppUpdateManager(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun isValidSelfUpdateApk(file: File, expectedSizeBytes: Long): Boolean {
-        if (!file.exists() || file.length() < 1024L * 1024L) return false
-        if (expectedSizeBytes > 0L && file.length() != expectedSizeBytes) return false
+    private fun isValidSelfUpdateApk(file: File, release: GitHubReleaseInfo): Boolean {
+        if (!file.isFile || file.length() < 1024L * 1024L || file.length() != release.apkSizeBytes) return false
         return runCatching {
+            if (release.sha256 != null && !UpdateTransfer.matchesDigest(file, release.sha256)) return false
             val sigFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 // Include GET_SIGNATURES alongside GET_SIGNING_CERTIFICATES for Android 9/10 compatibility
                 PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
@@ -390,7 +423,8 @@ class AppUpdateManager(private val context: Context) {
             }
             val archiveInfo = context.packageManager.getPackageArchiveInfo(file.absolutePath, sigFlag)
                 ?: return false
-            if (archiveInfo.packageName != context.packageName) return false
+            if (archiveInfo.packageName != context.packageName || archiveInfo.versionName != release.versionName) return false
+            if (archiveInfo.applicationInfo?.flags?.and(android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) return false
 
             val archiveVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 archiveInfo.longVersionCode

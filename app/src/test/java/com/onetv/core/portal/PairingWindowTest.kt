@@ -5,6 +5,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PairingWindowTest {
+    @Test fun countdownUsesSameWindowAsCredential() {
+        var nanos = 0L
+        val window = PairingWindow { nanos }
+        assertEquals(300000L, window.remainingMs())
+        nanos = TimeUnit.MILLISECONDS.toNanos(299500L)
+        assertEquals(500L, window.remainingMs())
+        window.revoke()
+        assertEquals(0L, window.remainingMs())
+    }
+
     @Test fun onlyTheCurrentCredentialIsAccepted() {
         val window = PairingWindow()
         assertFalse(window.accepts(null))

@@ -100,6 +100,7 @@ import com.onetv.ui.common.CatalogSortOption
 import com.onetv.ui.components.LiveWallClockText
 import com.onetv.ui.components.MediaSpecBadgesRow
 import com.onetv.ui.components.SpecBadgePill
+import com.onetv.ui.components.TvConfirmDialog
 import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.TvFocusableBox
 import com.onetv.ui.components.TvLandscapeCard
@@ -437,6 +438,8 @@ fun HomeDashboardScreen(
     val focusManager = LocalFocusManager.current
     val coroutineScope = rememberCoroutineScope()
     val servers by viewModel.settingsStore.servers.collectAsState()
+    val preferences by viewModel.settingsStore.settings.collectAsState()
+    val heroItems = if (preferences.resumeFirst && dashboard.resumeItems.isNotEmpty()) emptyList() else dashboard.heroItems
     val isMultiServer = servers.size > 1
     var ambientBackdropUrl by remember(dashboard.scopeId) { mutableStateOf<String?>(null) }
     var heroIndex by remember { mutableIntStateOf(0) }
@@ -444,7 +447,7 @@ fun HomeDashboardScreen(
     var heroFocused by remember(dashboard.scopeId) { mutableStateOf(false) }
     var focusedHero by remember(dashboard.scopeId) { mutableStateOf<MediaItemModel?>(null) }
     val visibleHero = focusedHero?.takeIf { heroFocused && servers.any { server -> server.id == it.serverId } }
-        ?: dashboard.heroItems.getOrNull(heroIndex) ?: dashboard.heroItems.firstOrNull()
+        ?: heroItems.getOrNull(heroIndex) ?: heroItems.firstOrNull()
     val showingSwitcher by viewModel.showServerSwitcher.collectAsState()
     val showingQr by viewModel.showQrModal.collectAsState()
     val navFocused by rememberUpdatedState(topNavHasFocus)
@@ -482,7 +485,7 @@ fun HomeDashboardScreen(
         }
     }
 
-    val hasContent = dashboard.heroItems.isNotEmpty() || dashboard.resumeItems.isNotEmpty() ||
+    val hasContent = heroItems.isNotEmpty() || dashboard.resumeItems.isNotEmpty() ||
         dashboard.nextUpItems.isNotEmpty() || dashboard.libraryRows.isNotEmpty()
     LaunchedEffect(hasContent, dashboard.scopeId, showingSwitcher, showingQr) {
         if (!hasContent || requestedInitialFocus || showingSwitcher || showingQr || moved || navFocused) return@LaunchedEffect
@@ -496,14 +499,14 @@ fun HomeDashboardScreen(
         }
     }
 
-    LaunchedEffect(dashboard.heroItems, heroManualTick, heroFocused, showingSwitcher, showingQr) {
-        if (heroIndex >= dashboard.heroItems.size) heroIndex = 0
+    LaunchedEffect(heroItems, heroManualTick, heroFocused, showingSwitcher, showingQr) {
+        if (heroIndex >= heroItems.size) heroIndex = 0
         if (heroFocused || showingSwitcher || showingQr) return@LaunchedEffect
-        if (dashboard.heroItems.size > 1) {
+        if (heroItems.size > 1) {
             while (true) {
                 delay(12_000L)
                 if (homeListState.firstVisibleItemIndex == 0 && ambientBackdropUrl == null) {
-                    heroIndex = (heroIndex + 1) % dashboard.heroItems.size
+                    heroIndex = (heroIndex + 1) % heroItems.size
                 }
             }
         }
@@ -540,8 +543,8 @@ fun HomeDashboardScreen(
                 }
             }
         } else {
-            val attachEntryToResume = dashboard.heroItems.isEmpty() && dashboard.resumeItems.isNotEmpty()
-            val attachEntryToFirstRow = dashboard.heroItems.isEmpty() && dashboard.resumeItems.isEmpty() && dashboard.nextUpItems.isEmpty()
+            val attachEntryToResume = heroItems.isEmpty() && dashboard.resumeItems.isNotEmpty()
+            val attachEntryToFirstRow = heroItems.isEmpty() && dashboard.resumeItems.isEmpty() && dashboard.nextUpItems.isEmpty()
             LazyColumn(
                 state = homeListState,
                 modifier = Modifier
@@ -552,16 +555,16 @@ fun HomeDashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(30.dp)
             ) {
                 // 1. Open Full-Bleed Hero Stage (NO artificial border box!)
-                if (dashboard.heroItems.isNotEmpty()) {
-                    val hero = visibleHero ?: dashboard.heroItems.first()
-                    val safeIdx = dashboard.heroItems.indexOfFirst { it.serverId == hero.serverId && it.id == hero.id }
+                if (heroItems.isNotEmpty()) {
+                    val hero = visibleHero ?: heroItems.first()
+                    val safeIdx = heroItems.indexOfFirst { it.serverId == hero.serverId && it.id == hero.id }
                         .coerceAtLeast(0)
                     item(key = "hero_stage", contentType = "hero") {
                         OpenHeroCinemaStage(
                             item = hero,
                             showServerName = isMultiServer,
                             currentIndex = safeIdx,
-                            totalCount = dashboard.heroItems.size,
+                            totalCount = heroItems.size,
                             playFocusRequester = initialPlayFocus,
                             onHeroFocused = { focused ->
                                 heroFocused = focused
@@ -577,8 +580,8 @@ fun HomeDashboardScreen(
                                 viewModel.openItemDetail(hero)
                             },
                             onSelectHeroIndex = { idx ->
-                                val wrapped = (idx + dashboard.heroItems.size) % dashboard.heroItems.size
-                                focusedHero = dashboard.heroItems[wrapped]
+                                val wrapped = (idx + heroItems.size) % heroItems.size
+                                focusedHero = heroItems[wrapped]
                                 heroIndex = wrapped
                                 heroManualTick += 1
                                 ambientBackdropUrl = null
@@ -690,7 +693,7 @@ fun HomeDashboardScreen(
                                         item = item,
                                         focusRequester = when {
                                             savedFocusKey == cardKey -> savedItemFocus
-                                            dashboard.heroItems.isEmpty() && dashboard.resumeItems.isEmpty() &&
+                                            heroItems.isEmpty() && dashboard.resumeItems.isEmpty() &&
                                                 item == dashboard.nextUpItems.firstOrNull() -> initialPlayFocus
                                             else -> null
                                         },
@@ -1085,6 +1088,11 @@ fun LibrariesOverviewScreen(
     val fallbackEntryFocus = remember { FocusRequester() }
     val entryFocus = contentEntryFocusRequester ?: fallbackEntryFocus
     var resetToTopTick by remember { mutableIntStateOf(0) }
+    var confirmClear by remember { mutableStateOf(false) }
+    if (confirmClear) {
+        TvConfirmDialog("清空本机播放记录？", "将清空本机所有来源的播放记录。服务器上的记录仍可能在列表中显示。",
+            "确认清空", onDismiss = { confirmClear = false }) { viewModel.clearLocalWatchHistory() }
+    }
 
     val displayedGroups = remember(dashboard.serverGroups, filterServerId) {
         if (filterServerId == null) {
@@ -1103,6 +1111,19 @@ fun LibrariesOverviewScreen(
     val entryOnAddServerBtn = !entryOnHistory && !entryOnFirstLibrary && servers.isNotEmpty()
 
     val librariesListState = rememberLazyListState()
+    val returning = remember(filterServerId) { viewModel.historyFocus }
+    val restoredFocus = remember { FocusRequester() }
+    val restoreIndex = remember(watchHistory, returning) {
+        if (returning == null) -1 else {
+            val exact = watchHistory.indexOfFirst { it.serverId == returning.server && it.id == returning.item }
+            if (exact >= 0 || returning.series.isNullOrBlank()) exact else watchHistory.indexOfFirst {
+                it.serverId == returning.server && it.seriesId == returning.series
+            }
+        }
+    }
+    var restorePending by remember(returning) { mutableStateOf(returning != null) }
+    LaunchedEffect(Unit) { viewModel.historyFocus = null }
+
 
     BackHandler(enabled = !topNavHasFocus && topNavFocusRequester != null) {
         resetToTopTick += 1
@@ -1209,7 +1230,7 @@ fun LibrariesOverviewScreen(
                     subtitle = if (watchHistory.isNotEmpty()) "${watchHistory.size} 条最近观看" else null,
                     trailingText = if (watchHistory.isNotEmpty()) "清空本机记录" else null,
                     onTrailingClick = if (watchHistory.isNotEmpty()) {
-                        { viewModel.clearLocalWatchHistory() }
+                        { confirmClear = true }
                     } else null
                 )
 
@@ -1229,7 +1250,20 @@ fun LibrariesOverviewScreen(
                         )
                     }
                 } else {
-                    val historyRowState = rememberLazyListState()
+                    val historyRowState = rememberLazyListState(
+                        initialFirstVisibleItemIndex = if (restorePending) returning?.first?.coerceAtMost(watchHistory.lastIndex) ?: 0 else 0,
+                        initialFirstVisibleItemScrollOffset = if (restorePending) returning?.offset ?: 0 else 0
+                    )
+                    LaunchedEffect(restoreIndex) {
+                        if (restorePending) {
+                            val target = restoreIndex.coerceAtLeast(0)
+                            if (historyRowState.layoutInfo.visibleItemsInfo.none { it.index == target }) {
+                                historyRowState.scrollToItem(target)
+                            }
+                            focusWhenPlaced(if (target == 0) entryFocus else restoredFocus)
+                            restorePending = false
+                        }
+                    }
                     LaunchedEffect(resetToTopTick) {
                         if (resetToTopTick > 0) runCatching { historyRowState.scrollToItem(0, 0) }
                     }
@@ -1248,9 +1282,19 @@ fun LibrariesOverviewScreen(
                         ) { idx, item ->
                             TvLandscapeCard(
                                 item = item,
-                                focusRequester = if (entryOnHistory && idx == 0) entryFocus else null,
+                                focusRequester = when (idx) {
+                                    0 -> entryFocus
+                                    restoreIndex -> restoredFocus
+                                    else -> null
+                                },
                                 showServerTag = servers.size > 1,
-                                onClick = { viewModel.openItemDetail(item) }
+                                onClick = {
+                                    viewModel.historyFocus = MainViewModel.HistoryFocus(
+                                        item.serverId, item.id, item.seriesId,
+                                        historyRowState.firstVisibleItemIndex, historyRowState.firstVisibleItemScrollOffset
+                                    )
+                                    viewModel.openItemDetail(item)
+                                }
                             )
                         }
                     }
@@ -1744,6 +1788,11 @@ fun GlobalSearchScreen(
     val recentSearches by viewModel.recentSearches.collectAsState()
     val indexedCount by viewModel.indexedMediaCount.collectAsState()
     val isSearching by viewModel.isSearching.collectAsState()
+    var confirmClear by remember { mutableStateOf(false) }
+    if (confirmClear) {
+        TvConfirmDialog("清空搜索记录？", "将删除本机保存的全部搜索词。", "确认清空",
+            onDismiss = { confirmClear = false }) { viewModel.clearRecentSearches() }
+    }
     var showSystemInput by remember { mutableStateOf(false) }
     val localKeyAFocus = remember { FocusRequester() }
     val keyAFocus = contentEntryFocusRequester ?: localKeyAFocus
@@ -1994,7 +2043,7 @@ fun GlobalSearchScreen(
             ) {
                 Text(
                     text = when {
-                        isSearching && results.isNotEmpty() -> "本地命中 ${results.size} 部 · 正在联网"
+                        isSearching && results.isNotEmpty() -> "已找到 ${results.size} 部 · 继续搜索中"
                         isSearching -> "正在搜索…"
                         else -> "搜索结果 (${results.size})"
                     },
@@ -2089,7 +2138,7 @@ fun GlobalSearchScreen(
                                 TvActionButton(
                                     text = "清空历史",
                                     compact = true,
-                                    onClick = { viewModel.clearRecentSearches() }
+                                    onClick = { confirmClear = true }
                                 )
                             }
                             val recentRowState = rememberLazyListState()
@@ -2159,7 +2208,7 @@ fun GlobalSearchScreen(
                             showServerTag = servers.size > 1,
                             onClick = {
                                 viewModel.savedSearchFocusKey = cardKey
-                                viewModel.openItemDetail(item)
+                                viewModel.openSearchResult(item)
                             }
                         )
                     }

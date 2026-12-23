@@ -81,6 +81,8 @@ import com.onetv.ui.NavTab
 import com.onetv.ui.common.AppIcons
 import com.onetv.ui.common.UiPresets
 import com.onetv.ui.components.SpecBadgePill
+import com.onetv.ui.components.TvConfirmDialog
+import com.onetv.core.update.AppUpdateParser
 import com.onetv.ui.components.TvActionButton
 import com.onetv.ui.components.TvFocusableBox
 import com.onetv.ui.components.tvHorizontalScrollEdgeFade
@@ -110,6 +112,8 @@ fun SourcesManagementScreen(
 
     // null = Adding new server; non-null = Editing existing server
     var editingServerId by remember { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf<MediaServerConfig?>(null) }
+    var saving by remember { mutableStateOf(false) }
 
     var selectedType by remember { mutableStateOf(ServerType.EMBY) }
     var serverName by remember { mutableStateOf("") }
@@ -151,6 +155,7 @@ fun SourcesManagementScreen(
     }
 
     fun loadFormForServer(srv: MediaServerConfig?) {
+        if (saving) return
         if (narrow) editorOpen = true
         statusText = null
         if (srv == null) {
@@ -169,6 +174,15 @@ fun SourcesManagementScreen(
             username = srv.username
             password = srv.password
             shareOrRoot = if (srv.type == ServerType.SMB) srv.shareName else srv.rootPath
+        }
+    }
+
+    deleting?.let { server ->
+        TvConfirmDialog("删除媒体源？", "将移除‘${server.name}’的连接配置、本机播放记录和刮削缓存。服务器上的文件不会删除。",
+            "确认删除", onDismiss = { deleting = null }) {
+            viewModel.removeServer(server.id)
+            loadFormForServer(null)
+            requestFocusSafely(firstRightEditorFocus)
         }
     }
 
@@ -437,11 +451,7 @@ fun SourcesManagementScreen(
                                     text = "删除",
                                     icon = Icons.Default.Delete,
                                     compact = true,
-                                    onClick = {
-                                        viewModel.removeServer(editingSrv.id)
-                                        loadFormForServer(null)
-                                        requestFocusSafely(firstRightEditorFocus)
-                                    }
+                                    onClick = { if (!saving) deleting = editingSrv }
                                 )
                             }
                         }
@@ -455,7 +465,7 @@ fun SourcesManagementScreen(
                                 focusRequester = if (idx == 0) firstRightEditorFocus else null,
                                 compact = true,
                                 isSelected = selectedType == t,
-                                onClick = { selectedType = t }
+                                onClick = { if (!saving) selectedType = t }
                             )
                         }
                     }
@@ -530,14 +540,16 @@ fun SourcesManagementScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             TvActionButton(
-                                text = if (editingSrv != null) "重新验证并保存修改" else "连接并添加服务器",
+                                text = if (saving) "正在验证…" else if (editingSrv != null) "重新验证并保存修改" else "连接并添加服务器",
                                 isPrimary = true,
                                 onClick = {
+                                    if (saving) return@TvActionButton
                                     if (serverUrl.isBlank()) {
                                         statusText = "请填写服务器地址"
                                         return@TvActionButton
                                     }
                                     if (selectedType == ServerType.EMBY || selectedType == ServerType.JELLYFIN) {
+                                        saving = true
                                         statusText = "正在连接验证..."
                                         viewModel.saveEmbyOrJellyfinServer(
                                             existingId = editingServerId,
@@ -547,6 +559,7 @@ fun SourcesManagementScreen(
                                             username = username.trim(),
                                             password = password
                                         ) { res ->
+                                            saving = false
                                             statusText = res.fold(
                                                 onSuccess = { srv ->
                                                     editingServerId = srv.id
@@ -1063,6 +1076,14 @@ fun DecoderSettingsScreen(
                             }
                         )
                     }
+                    item {
+                        SettingToggleRow(
+                            title = "首页追剧模式",
+                            subtitle = "有观看记录时隐藏顶部推荐，首页直接显示继续观看",
+                            valueText = if (settings.resumeFirst) "开启" else "关闭",
+                            onClick = { viewModel.updatePlayerSettings { it.copy(resumeFirst = !it.resumeFirst) } }
+                        )
+                    }
 
                     item {
                         SettingGroupBlock(
@@ -1230,7 +1251,8 @@ fun DecoderSettingsScreen(
                                             focusRequester = firstRightSettingFocus,
                                             onClick = { viewModel.checkForUpdates(userInitiated = true) }
                                         )
-                                        if (rel != null && updateState.status == UpdateStatus.ERROR) {
+                                        if (rel != null && updateState.status == UpdateStatus.ERROR &&
+                                            AppUpdateParser.isNewerVersion(rel.versionName, updateState.currentVersionName)) {
                                             TvActionButton(
                                                 text = "重试下载",
                                                 icon = AppIcons.SystemUpdate,
@@ -1251,7 +1273,7 @@ fun DecoderSettingsScreen(
                                 title = "版本更新说明 (${updateState.latestRelease?.tagName.orEmpty()})",
                                 description = "来源：github.com/lhp462/OneTV/releases"
                             ) {
-                                val pages = remember(notes) { notes.chunked(280) }
+                                val pages = remember(notes) { AppUpdateParser.notePages(notes) }
                                 var page by remember(notes) { mutableIntStateOf(0) }
                                 Text(
                                     text = pages[page],

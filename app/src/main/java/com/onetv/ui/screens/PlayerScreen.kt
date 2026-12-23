@@ -210,6 +210,10 @@ fun AdaptiveVideoPlayerScreen(
     var centerLongPressConsumed by remember { mutableStateOf(false) }
     var centerScrubConfirmConsumed by remember { mutableStateOf(false) }
     var osdBarScrubbing by remember { mutableStateOf(false) }
+    DisposableEffect(controller, scrubPending, osdBarScrubbing) {
+        controller.isScrubbing = scrubPending || osdBarScrubbing
+        onDispose { controller.isScrubbing = false }
+    }
     var osdBarCancelTick by remember { mutableLongStateOf(0L) }
 
     // Double-press Back exit guard + initial resume banner + end-of-episode countdown dismiss state
@@ -372,7 +376,7 @@ fun AdaptiveVideoPlayerScreen(
     }
 
     fun handlePlayerBack() {
-        val isPausedAfterStart = hasEverStartedPlaying && !uiState.isPlaying
+        val isPausedAfterStart = hasEverStartedPlaying && !uiState.isPlaying && !uiState.isBuffering
         when {
             activeDrawer != null -> {
                 val returnBtn = drawerButtonFocusRequesters[activeDrawer] ?: playPauseFocusRequester
@@ -1018,7 +1022,8 @@ fun AdaptiveVideoPlayerScreen(
         ) {
             route.episodePlaylist[route.currentEpisodeIndex + 1]
         } else null
-        if (nextEpisodeInPlaylist != null && settings.autoPlayNextEpisode && !osdVisible && !nextUpDismissed && !pauseCleanScreenMode) {
+        if (nextEpisodeInPlaylist != null && settings.autoPlayNextEpisode && !osdVisible &&
+            !nextUpDismissed && !pauseCleanScreenMode && uiState.isPlaying && !scrubPending && !osdBarScrubbing) {
             PlayerNextEpisodeCountdownOverlay(
                 controller = controller,
                 nextEpisode = nextEpisodeInPlaylist,
@@ -2381,6 +2386,25 @@ private fun PlayerBufferingOverlay(
 ) {
     val speedBytes by controller.networkSpeedBytesPerSec.collectAsState()
     val speedStr = formatNetworkSpeed(speedBytes)
+    val timings by controller.timings.collectAsState()
+    val startup by controller.startupMs.collectAsState()
+    val timeline by controller.timelineState.collectAsState()
+    val buffered = (timeline.bufferedPositionMs - timeline.positionMs).coerceAtLeast(0) / 1000
+    var elapsed by remember(controller.prepareStartedMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(controller.prepareStartedMs) {
+        val since = android.os.SystemClock.elapsedRealtime()
+        while (true) {
+            delay(1000L)
+            elapsed = (android.os.SystemClock.elapsedRealtime() - since) / 1000
+        }
+    }
+    val stage = when {
+        startup != null -> "正在缓冲"
+        timings.decoder != null -> "等待首帧"
+        timings.firstRead != null -> "准备解码"
+        timings.headers != null -> "等待媒体数据"
+        else -> "正在打开媒体"
+    }
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
@@ -2392,7 +2416,7 @@ private fun PlayerBufferingOverlay(
     ) {
         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(34.dp), strokeWidth = 3.dp)
         Text(
-            text = if (speedStr.isNotEmpty()) "缓冲中 · $speedStr" else "正在缓冲...",
+            text = "$stage · 已等 $elapsed 秒 · 已缓冲 $buffered 秒" + if (speedStr.isEmpty()) "" else " · $speedStr",
             color = Color(0xFFE4E4E7),
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium
@@ -2408,10 +2432,10 @@ private fun PlayerNextEpisodeCountdownOverlay(
     modifier: Modifier = Modifier
 ) {
     // Map timeline to countdown integer ONLY in final 12.5s -> ZERO recompositions for 99.5% of episode!
-    val countdownSec by remember(controller) {
+    val countdownSec by remember(controller, nextEpisode.id) {
         controller.timelineState
             .map { tl ->
-                val rem = (tl.durationMs - tl.positionMs).coerceAtLeast(0L)
+                val rem = controller.nextEpisodeAt(tl.durationMs) - tl.positionMs
                 if (tl.durationMs > 90_000L && rem in 1_000L..12_500L) {
                     ((rem + 500L) / 1000L).toInt().coerceAtLeast(1)
                 } else {
@@ -2422,8 +2446,9 @@ private fun PlayerNextEpisodeCountdownOverlay(
     }.collectAsState(initial = null)
     val shouldShow = countdownSec != null
 
-    LaunchedEffect(shouldShow) {
+    DisposableEffect(shouldShow) {
         onVisibleChanged(shouldShow)
+        onDispose { onVisibleChanged(false) }
     }
 
     AnimatedVisibility(
@@ -2521,6 +2546,14 @@ private fun PlayerDiagnosticsOverlay(
         }
         DiagLine("取源 / 解析", "${route.lookupMs} ms · ${route.resolveMs} ms")
         DiagLine("请求到首帧", firstFrame)
+        val metrics by controller.timings.collectAsState()
+        val timeline by controller.timelineState.collectAsState()
+        val buffer = (timeline.bufferedPositionMs - timeline.positionMs).coerceAtLeast(0L) / 1000L
+        fun ms(value: Long?) = value?.let { "$it ms" } ?: "—"
+        val connect = if (metrics.reused) "复用" else ms(metrics.connect)
+        DiagLine("DNS / 建连", "${ms(metrics.dns)} · $connect")
+        DiagLine("响应头 / 首次读取", "${ms(metrics.headers)} · ${ms(metrics.firstRead)}")
+        DiagLine("解码初始化 / 缓冲", "${ms(metrics.decoder)} · $buffer 秒 · 重连 ${metrics.retries} 次")
         DiagLine("色彩管线", "${telemetry.activeStrategy.title} (曝光 ${(toneExposureGain * 100).roundToInt()}%)")
         DiagLine(
             "片源动态范围",

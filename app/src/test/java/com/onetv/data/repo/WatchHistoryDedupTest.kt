@@ -1,5 +1,7 @@
 package com.onetv.data.repo
 
+import com.onetv.data.HistoryGroups
+import com.onetv.model.LocalWatchHistoryEntry
 import com.onetv.model.MediaItemModel
 import com.onetv.model.MediaItemType
 import com.onetv.model.ServerType
@@ -34,6 +36,33 @@ class WatchHistoryDedupTest {
         isPlayed = isPlayed,
         lastPlayedEpochMs = lastPlayedMs
     )
+
+    @Test fun remakesAndAliasesAreIndependentOfInputOrder() {
+        val items = listOf(
+            ep("1", "A", "First", 1, 1, 60000), ep("2", "B", "Other", 1, 2, 50000),
+            ep("3", "B", "Alias", 1, 3, 40000), ep("4", "A", "Other", 1, 4, 30000),
+            ep("5", null, "Alias", 1, 5, 20000)
+        )
+        for (order in listOf(items, items.reversed(), items.drop(2) + items.take(2))) {
+            assertEquals(setOf("1", "2"), MediaRepository.deduplicateWatchHistoryBySeries(order).map { it.id }.toSet())
+        }
+    }
+
+    @Test fun ambiguousNameCannotReplaceEitherRemake() {
+        val items = listOf("A", "B", null).mapIndexed { i, sid -> ep("$i", sid, "同名", 1, 1, i.toLong()) }
+        assertEquals(2, MediaRepository.deduplicateWatchHistoryBySeries(items.take(2)).size)
+        assertEquals(3, MediaRepository.deduplicateWatchHistoryBySeries(items).size)
+    }
+
+    @Test fun localHistoryKeepsLatestProgressAndKnownId() {
+        fun entry(id: String, sid: String?, time: Long) = LocalWatchHistoryEntry(
+            itemId = id, serverId = "s", itemType = MediaItemType.EPISODE, seriesName = "兰香如故",
+            seriesId = sid, title = id, updatedAtEpochMs = time, positionMs = time, durationMs = 500000
+        )
+        val items = listOf(entry("2", null, 2000), entry("1", "A", 1000))
+        assertEquals(entry("2", "A", 2000), HistoryGroups.local(items).single())
+        assertEquals(3, HistoryGroups.local(items + entry("3", "B", 3000)).size)
+    }
 
     @Test
     fun collapsesMultipleEpisodesOfSameSeriesKeepingMostRecent() {

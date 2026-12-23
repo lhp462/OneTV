@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.onetv.BuildConfig
 import com.onetv.OneTvApp
 import com.onetv.core.player.AdaptivePlayerController
+import com.onetv.core.player.PlaybackPolicy
 import com.onetv.core.player.MediaSourceSelector
 import com.onetv.core.portal.LanConfigPortalServer
 import com.onetv.core.update.AppUpdateManager
@@ -191,6 +192,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var savedHomeScrollIndex: Int = 0
     var savedHomeScrollOffset: Int = 0
     var savedHomeFocusKey: String? = null
+    data class HistoryFocus(val server: String, val item: String, val series: String?, val first: Int, val offset: Int)
+    var historyFocus: HistoryFocus? = null
     var savedCatalogScrollIndex: Int = 0
     var savedCatalogScrollOffset: Int = 0
     var savedCatalogFocusKey: String? = null
@@ -231,7 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
-    private val updateManager = AppUpdateManager(application)
+    private val updateManager by lazy { AppUpdateManager(application) }
     private val _updateState = MutableStateFlow(AppUpdateUiState())
     val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
     private var updateCheckJob: Job? = null
@@ -278,9 +281,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playerController.onAutoRecoveryNotice = { notice ->
             showToast(notice)
         }
-        viewModelScope.launch(Dispatchers.IO) { updateManager.cleanupStaleApks() }
-        checkForUpdates(userInitiated = false)
-        // Instant <100ms cold-start Home render from local snapshot cache, then silent background sync!
+        // Avoid competing with the first composition and the cached dashboard decode.
+        viewModelScope.launch {
+            delay(4_000L)
+            withContext(Dispatchers.IO) { updateManager.cleanupStaleApks() }
+            if (_updateState.value.status == UpdateStatus.IDLE) checkForUpdates(userInitiated = false)
+        }
         viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) { repository.loadCachedHomeDashboard() }
             if (refreshHomeJob != null) return@launch
@@ -318,11 +324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val nowMs = System.currentTimeMillis()
             result.onSuccess { release ->
                 if (release != null && AppUpdateParser.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) {
-                    val prevPath = _updateState.value.downloadedApkPath
-                    val prevTag = _updateState.value.latestRelease?.tagName
-                    val alreadyPath = if (prevPath != null && prevTag == release.tagName) {
-                        withContext(Dispatchers.IO) { prevPath.takeIf { java.io.File(it).exists() } }
-                    } else null
+                    val alreadyPath = updateManager.cachedApk(release)?.absolutePath
                     _updateState.update { cur ->
                         if (cur.status == UpdateStatus.DOWNLOADING) cur else cur.copy(
                             status = if (alreadyPath != null) UpdateStatus.READY_TO_INSTALL else UpdateStatus.AVAILABLE,
@@ -371,17 +373,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startDownloadOrInstallUpdate() {
         val state = _updateState.value
         val release = state.latestRelease ?: return
-        if (state.status == UpdateStatus.DOWNLOADING) return
+        if (state.status == UpdateStatus.DOWNLOADING || state.status == UpdateStatus.CHECKING ||
+            !AppUpdateParser.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) return
 
         updateDownloadJob?.cancel()
         updateDownloadJob = viewModelScope.launch {
-            val readyFile = state.downloadedApkPath?.let { path ->
-                withContext(Dispatchers.IO) { java.io.File(path).takeIf { it.exists() } }
-            }
-            if (state.status == UpdateStatus.READY_TO_INSTALL && readyFile != null) {
-                triggerInstallFile(readyFile)
-                return@launch
-            }
             _updateState.update {
                 it.copy(
                     status = UpdateStatus.DOWNLOADING,
@@ -391,7 +387,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     errorMessage = null
                 )
             }
+            val requestJob = currentCoroutineContext()[Job]!!
             val dlResult = updateManager.downloadReleaseApk(release) { downloaded, total ->
+                if (!requestJob.isActive) return@downloadReleaseApk
                 val frac = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
                 _updateState.update { cur ->
                     if (cur.status != UpdateStatus.DOWNLOADING) cur else cur.copy(
@@ -401,6 +399,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+            currentCoroutineContext().ensureActive()
             dlResult.onSuccess { apkFile ->
                 val apkLen = withContext(Dispatchers.IO) { apkFile.length() }
                 _updateState.update {
@@ -538,9 +537,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val qr = LanConfigPortalServer.generateQrBitmap(resolvedUrl, 420)
                     resolvedUrl to qr
                 }
-                _portalUrl.value = url.substringBefore('#') + " · 配对有效期 5 分钟"
                 _portalQrBitmap.value = bmp
-                delay(com.onetv.core.portal.PairingWindow.LIFETIME_MS)
+                val address = url.substringBefore('#')
+                while (true) {
+                    val remaining = server.remainingMs()
+                    if (remaining <= 0L) break
+                    val seconds = (remaining + 999L) / 1000L
+                    val countdown = "%d:%02d".format(seconds / 60L, seconds % 60L)
+                    _portalUrl.value = "$address · 配对剩余 $countdown"
+                    delay(minOf(remaining, 1000L))
+                }
                 setQrModalVisible(false)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -552,6 +558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchMainTab(tab: NavTab) {
+        historyFocus = null
         cancelPlaybackRequest()
         repository.isVideoPlaybackActive = false
         routeStack.clear()
@@ -604,7 +611,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val pct = if (effDurMs > 0L) {
                     (pos.coerceAtLeast(0L).toFloat() * 100f / effDurMs.toFloat()).coerceIn(0f, 100f)
                 } else current.item.playedPercentage
-                val nearFinished = effDurMs > 60_000L && pos >= effDurMs - 15_000L
+                val nearFinished = PlaybackPolicy.nearEnd(pos, effDurMs)
                 val updatedSeed = current.item.copy(
                     playbackPositionTicks = pos.coerceAtLeast(0L) * 10_000L,
                     runtimeTicks = if (dur > 0L) dur * 10_000L else current.item.runtimeTicks,
@@ -708,6 +715,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectResourceServerFilter(serverId: String?) {
+        historyFocus = null
         _resourceServerFilterId.value = serverId
         refreshResourceWatchHistory(serverId)
     }
@@ -762,7 +770,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val prev = _homeState.value
             val hasSnapshot = prev.heroItems.isNotEmpty() || prev.libraryRows.isNotEmpty() || prev.resumeItems.isNotEmpty()
             _isHomeLoading.value = !silent || !hasSnapshot
-            val fetched = repository.loadHomeDashboard(scope) { partial ->
+            val fetched = repository.loadHomeDashboard(scope, emitPartials = !hasSnapshot) { partial ->
                 if (!hasSnapshot && (partial.heroItems.isNotEmpty() || partial.resumeItems.isNotEmpty() ||
                     partial.nextUpItems.isNotEmpty() || partial.libraryRows.isNotEmpty())) {
                     withContext(Dispatchers.Main.immediate) {
@@ -803,9 +811,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             // Avoid duplicate startup Emby watch-history network requests when Home scope already fetched all servers!
             val resFilter = _resourceServerFilterId.value
-            if ((dashboard.scopeId == SERVER_SCOPE_ALL && resFilter == null) ||
+            if ((resFilter == null && (dashboard.scopeId == SERVER_SCOPE_ALL ||
+                    activeServerIds.singleOrNull() == dashboard.scopeId)) ||
                 (resFilter != null && dashboard.scopeId == resFilter)
             ) {
+                resourceHistoryJob?.cancel()
                 _resourceWatchHistory.value = dashboard.resumeItems
             } else {
                 refreshResourceWatchHistory(resFilter)
@@ -831,11 +841,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         activeCatalogLibrary = library
         navigateTo(ScreenRoute.LibraryCatalog(library))
-        reloadLibraryCatalog(library, _activeCatalogSort.value, _activeCatalogFilter.value, _activeCatalogSortOrder.value)
         libraryHistoryJob?.cancel()
         libraryHistoryJob = viewModelScope.launch {
-            _libraryWatchHistory.value = repository.loadLibraryWatchHistory(library)
+            val history = repository.loadLibraryWatchHistory(library)
+            currentCoroutineContext().ensureActive()
+            _libraryWatchHistory.value = history
         }
+        reloadLibraryCatalog(library, _activeCatalogSort.value, _activeCatalogFilter.value, _activeCatalogSortOrder.value)
     }
 
     fun selectOrToggleCatalogSort(library: MediaLibraryView, sortKey: String) {
@@ -869,7 +881,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!sameQuery) clearCatalogResults()
         catalogLoadJob = viewModelScope.launch {
             val page = if (sortKey == CatalogSortHelper.SORT_RECENT_PLAYED) {
-                val history = repository.loadLibraryWatchHistory(library)
+                val pending = libraryHistoryJob
+                val history = if (pending != null && !pending.isCancelled && (!sameQuery || pending.isActive)) {
+                    pending.join()
+                    _libraryWatchHistory.value
+                } else {
+                    val updated = repository.loadLibraryWatchHistory(library)
+                    currentCoroutineContext().ensureActive()
+                    _libraryWatchHistory.value = updated
+                    updated
+                }
                 history to history.size
             } else {
                 repository.loadLibraryCatalogPaged(library, sortKey, normalizedOrder, filterKey)
@@ -879,7 +900,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _catalogError.value = CatalogFailure.REFRESH
             } else {
                 val (items, total) = page
-                _libraryCatalogItems.value = items
+                catalogOffset = items.size
+                _libraryCatalogItems.value = items.distinctBy { it.serverId to it.id }
                 _libraryCatalogTotalCount.value = total.coerceAtLeast(items.size)
                 _libraryCatalogHasMore.value = items.isNotEmpty() && items.size < total
             }
@@ -887,7 +909,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // The server counts raw rows, even if two adjacent pages contain the same card.
+    private var catalogOffset = 0
+
     private fun clearCatalogResults() {
+        catalogOffset = 0
         _libraryCatalogItems.value = emptyList()
         _libraryCatalogTotalCount.value = 0
         _libraryCatalogHasMore.value = false
@@ -902,7 +928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         catalogLoadMoreJob = viewModelScope.launch {
             val page = repository.loadLibraryCatalogPaged(
                 library, _activeCatalogSort.value, _activeCatalogSortOrder.value, _activeCatalogFilter.value,
-                startIndex = previous.size
+                startIndex = catalogOffset
             )
             currentCoroutineContext().ensureActive()
             if (page == null) {
@@ -914,7 +940,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _libraryCatalogItems.value = merged
                 _libraryCatalogTotalCount.value = total.coerceAtLeast(merged.size)
-                _libraryCatalogHasMore.value = merged.size > previous.size && merged.size < total
+                catalogOffset += next.size
+                _libraryCatalogHasMore.value = next.isNotEmpty() && catalogOffset < total
             }
             _isCatalogLoadingMore.value = false
         }
@@ -953,7 +980,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun isFinishedOrNearEnd(ep: MediaItemModel): Boolean {
-        if (ep.durationMs > 60_000L && ep.resumePositionMs >= ep.durationMs - 15_000L) return true
+        if (PlaybackPolicy.nearEnd(ep.resumePositionMs, ep.durationMs)) return true
         if (ep.isPlayed && ep.resumePositionMs <= 5_000L) return true
         return false
     }
@@ -1348,7 +1375,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val startPos = when {
             overrideStartPositionMs != null -> overrideStartPositionMs.coerceAtLeast(0L)
             fromBeginning -> 0L
-            fullItem.durationMs > 60_000L && rawResumeMs >= fullItem.durationMs - 10_000L -> 0L
+            PlaybackPolicy.nearEnd(rawResumeMs, fullItem.durationMs) -> 0L
             else -> rawResumeMs
         }
 
@@ -1365,8 +1392,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        lateinit var endedCallback: () -> Unit
-        endedCallback = {
+        val canAdvance = {
+            allowAutoAdvance && _currentRoute.value is ScreenRoute.Player && !_preparingPlayback.value &&
+                settingsStore.settings.value.autoPlayNextEpisode && activeEpIdx >= 0 &&
+                activeEpIdx + 1 < activePlaylist.size
+        }
+        playerController.canAutoAdvance = canAdvance
+        playerController.onEpisodeEndedOrOutroReached = {
+            // Queue the stop before the next start, without blocking media preparation on the server.
             viewModelScope.launch {
                 val completedDur = playerController.timelineState.value.durationMs.coerceAtLeast(fullItem.durationMs)
                 if (completedDur > 0L) {
@@ -1378,22 +1411,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         durationMs = completedDur
                     )
                 }
-                if (allowAutoAdvance && _currentRoute.value is ScreenRoute.Player &&
-                    !_preparingPlayback.value && playerController.onEpisodeEndedOrOutroReached === endedCallback &&
-                    settingsStore.settings.value.autoPlayNextEpisode &&
-                    activeEpIdx >= 0 &&
-                    activeEpIdx + 1 < activePlaylist.size
-                ) {
-                    val nextEp = activePlaylist[activeEpIdx + 1]
-                    val epCode = formatEpisodeCode(nextEp, activeEpIdx + 2)
-                    val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
-                    showToast("本集已播完，正在自动播放下一集：$label")
-                    startPlayback(nextEp, -1, activePlaylist, fromBeginning = true)
-                }
+            }
+            if (!playerController.autoNextCancelledForSession && canAdvance()) {
+                val nextEp = activePlaylist[activeEpIdx + 1]
+                val epCode = formatEpisodeCode(nextEp, activeEpIdx + 2)
+                val label = listOf(epCode, nextEp.title).filter { it.isNotBlank() }.joinToString(" ")
+                showToast("本集已播完，正在自动播放下一集：$label")
+                startPlayback(nextEp, -1, activePlaylist, fromBeginning = true)
             }
         }
-
-        playerController.onEpisodeEndedOrOutroReached = endedCallback
         viewModelScope.launch { repository.reportStart(fullItem, source.id, persistedStreamUrl, startPos) }
         playerController.playMedia(
             streamUrl = source.streamUrl,
@@ -1531,18 +1557,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty()) return
         val instant = viewModelScope.launch {
             val hits = withContext(Dispatchers.Default) { repository.instantLocalSearch(trimmed, serverFilterId) }
-            if (hits.isNotEmpty()) _searchResults.value = hits
+            if (hits.isNotEmpty() && _searchResults.value.isEmpty()) _searchResults.value = hits
         }
         instantSearchJob = instant
         searchJob = viewModelScope.launch {
             delay(240L)
-            val hits = repository.globalSearch(trimmed, serverFilterId)
+            val hits = repository.globalSearch(trimmed, serverFilterId) { partial ->
+                withContext(Dispatchers.Main.immediate) {
+                    currentCoroutineContext().ensureActive()
+                    mergeSearchHits(partial)
+                }
+            }
             currentCoroutineContext().ensureActive()
             instant.cancel()
-            _searchResults.value = hits
-            if (hits.isNotEmpty()) settingsStore.recordSearchQuery(trimmed)
+            mergeSearchHits(hits)
             _isSearching.value = false
         }
+    }
+
+    private fun mergeSearchHits(hits: List<MediaItemModel>) {
+        // Update richer metadata in place so a focused card never moves between responses.
+        val merged = _searchResults.value.associateByTo(LinkedHashMap()) { it.serverId to it.id }
+        for (hit in hits) merged[hit.serverId to hit.id] = hit
+        _searchResults.value = merged.values.take(60)
+    }
+
+    fun openSearchResult(item: MediaItemModel) {
+        settingsStore.recordSearchQuery(_searchQuery.value.trim())
+        openItemDetail(item)
     }
 
     fun clearRecentSearches() {

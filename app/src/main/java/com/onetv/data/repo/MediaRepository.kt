@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
+import com.onetv.data.HistoryGroups
 import com.onetv.core.network.NetworkSecurityUtils
 import com.onetv.core.search.MediaSearchIndexManager
 import com.onetv.data.emby.EmbyJellyfinClient
@@ -300,6 +301,8 @@ class MediaRepository(
         }
     )
 
+    private val indexPages = Semaphore(2)
+
     private fun triggerBackgroundIndexWarmup(servers: List<MediaServerConfig>) {
         for (srv in servers) {
             when (srv.type) {
@@ -321,14 +324,10 @@ class MediaRepository(
                             val maxCatalogItems = 36_000
                             var completedCleanly = true
                             while (offset < maxCatalogItems) {
-                                while (isVideoPlaybackActive) {
-                                    delay(1_500L)
+                                val fetched = indexPages.withPermit {
+                                    while (isVideoPlaybackActive) delay(1_500L)
+                                    embyClient.fetchLightweightSearchCatalogPage(srv, offset, pageSize)
                                 }
-                                val fetched = embyClient.fetchLightweightSearchCatalogPage(
-                                    config = srv,
-                                    startIndex = offset,
-                                    limit = pageSize
-                                )
                                 if (fetched == null) {
                                     // Network error — do NOT mark complete so next reload retries
                                     completedCleanly = false
@@ -375,6 +374,7 @@ class MediaRepository(
      */
     suspend fun loadHomeDashboard(
         scopeOrServerId: String? = null,
+        emitPartials: Boolean = true,
         onPartial: suspend (HomeDashboardData) -> Unit = {}
     ): HomeDashboardData = withContext(catalogWorker) {
         val allServers = settingsStore.servers.value
@@ -412,6 +412,7 @@ class MediaRepository(
         suspend fun publish(srv: MediaServerConfig, update: (SingleServerSlice) -> SingleServerSlice) {
             mergeLock.withLock {
                 pending[srv.id] = update(pending[srv.id] ?: SingleServerSlice(srv))
+                if (!emitPartials) return@withLock
                 val available = targetServers.mapNotNull { pending[it.id] }
                 onPartial(assembleHome(resolvedScope, available, emptyList()))
             }
@@ -432,8 +433,9 @@ class MediaRepository(
                 result
             }
         }.awaitAll()
-        val first = assembleHome(resolvedScope, slices, emptyList())
-        onPartial(first)
+        if (emitPartials && otherGroups.isNotEmpty()) {
+            onPartial(assembleHome(resolvedScope, slices, emptyList()))
+        }
         val complete = assembleHome(resolvedScope, slices, otherGroups.awaitAll())
         searchIndex.ingestItems(complete.heroItems)
         searchIndex.ingestItems(complete.resumeItems)
@@ -622,28 +624,6 @@ class MediaRepository(
         ): List<MediaItemModel> {
             if (items.size <= 1) return items.take(limit)
 
-            val slots = ArrayList<MediaItemModel?>(items.size)
-            val byItemKey = HashMap<String, Int>(items.size * 2)
-            val bySeriesId = HashMap<String, Int>(items.size)
-            val bySeriesName = HashMap<String, Int>(items.size)
-
-            fun itemKeyOf(m: MediaItemModel): String = "${m.serverId}::${m.id}"
-            fun seriesIdKeyOf(m: MediaItemModel): String? {
-                val sid = m.seriesId?.takeIf { it.isNotBlank() }
-                    ?: if (m.type == MediaItemType.SERIES) m.id else null
-                return sid?.let { "${m.serverId}::$it" }
-            }
-            fun seriesNameKeyOf(m: MediaItemModel): String? {
-                val sname = (m.seriesName?.takeIf { it.isNotBlank() }
-                    ?: if (m.type == MediaItemType.SERIES) m.title else null)
-                    ?.trim()?.lowercase()
-                return sname?.let { "${m.serverId}::$it" }
-            }
-            fun registerKeys(m: MediaItemModel, slotIdx: Int) {
-                byItemKey[itemKeyOf(m)] = slotIdx
-                seriesIdKeyOf(m)?.let { bySeriesId[it] = slotIdx }
-                seriesNameKeyOf(m)?.let { bySeriesName[it] = slotIdx }
-            }
             fun pickWinner(cur: MediaItemModel, cand: MediaItemModel): MediaItemModel {
                 return if (shouldPreferCandidate(cur, cand)) {
                     if (cand.id == cur.id && cand.thumbUrl.isNullOrBlank() && !cur.thumbUrl.isNullOrBlank()) {
@@ -664,44 +644,7 @@ class MediaRepository(
                 }
             }
 
-            for (candidate in items) {
-                val iKey = itemKeyOf(candidate)
-                val sidKey = seriesIdKeyOf(candidate)
-                val snameKey = seriesNameKeyOf(candidate)
-
-                val matchedSlot1 = byItemKey[iKey]
-                val matchedSlot2 = sidKey?.let { bySeriesId[it] }
-                val matchedSlot3 = snameKey?.let { bySeriesName[it] }
-
-                val primarySlot = matchedSlot1 ?: matchedSlot2 ?: matchedSlot3
-                if (primarySlot == null) {
-                    val newIdx = slots.size
-                    slots.add(candidate)
-                    registerKeys(candidate, newIdx)
-                } else {
-                    var winner = pickWinner(slots[primarySlot]!!, candidate)
-                    // Handle rare transitive merge across two previously separate slots
-                    val extraSlots = intArrayOf(matchedSlot2 ?: -1, matchedSlot3 ?: -1)
-                    for (other in extraSlots) {
-                        if (other >= 0 && other != primarySlot) {
-                            val otherItem = slots[other]
-                            if (otherItem != null) {
-                                winner = pickWinner(winner, otherItem)
-                                slots[other] = null
-                                registerKeys(otherItem, primarySlot)
-                            }
-                        }
-                    }
-                    val prev = slots[primarySlot]!!
-                    slots[primarySlot] = winner
-                    registerKeys(prev, primarySlot)
-                    registerKeys(candidate, primarySlot)
-                    registerKeys(winner, primarySlot)
-                }
-            }
-
-            return slots.asSequence()
-                .filterNotNull()
+            return HistoryGroups.media(items, ::pickWinner).asSequence()
                 .sortedByDescending {
                     if (it.lastPlayedEpochMs > 0L) it.lastPlayedEpochMs else 1L
                 }
@@ -1116,7 +1059,10 @@ class MediaRepository(
         )
     }
 
-    suspend fun globalSearch(query: String, filterServerId: String? = null): List<MediaItemModel> = withContext(catalogWorker) {
+    suspend fun globalSearch(
+        query: String, filterServerId: String? = null,
+        onPartial: suspend (List<MediaItemModel>) -> Unit = {}
+    ): List<MediaItemModel> = withContext(catalogWorker) {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return@withContext emptyList()
 
@@ -1136,7 +1082,7 @@ class MediaRepository(
                     val res = embyClient.search(srv, cleanQuery, limit = 28)
                     if (res.isNotEmpty()) searchIndex.ingestItems(res)
                     res
-                }.orEmpty()
+                }.orEmpty().also { if (it.isNotEmpty()) onPartial(it) }
             }
         }
 
@@ -1215,7 +1161,11 @@ class MediaRepository(
         durationMs: Long,
         isPaused: Boolean
     ) {
-        recordLocalHistorySnapshot(item, streamUrl, positionMs, durationMs)
+        val last = settingsStore.history.value.firstOrNull()
+        if (last == null || last.itemId != item.id || last.serverId != item.serverId ||
+            last.positionMs != positionMs || last.durationMs != durationMs) {
+            recordLocalHistorySnapshot(item, streamUrl, positionMs, durationMs)
+        }
         val server = settingsStore.servers.value.firstOrNull { it.id == item.serverId }
         if (server != null && (server.type == ServerType.EMBY || server.type == ServerType.JELLYFIN)) {
             val sessionKey = "${item.serverId}::${item.id}"

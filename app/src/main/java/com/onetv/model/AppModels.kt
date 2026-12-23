@@ -375,6 +375,7 @@ data class PlayerSettings(
     val filterPgsTopSubtitles: Boolean = false,
     val autoSkipIntro: Boolean = true,
     val autoPlayNextEpisode: Boolean = true,
+    val resumeFirst: Boolean = false,
     val defaultIntroSkipSec: Int = 0,
     val defaultOutroSkipSec: Int = 0,
     val glassUiEnabled: Boolean = true,
